@@ -5,14 +5,6 @@ export interface CalendarDateFilter {
   end: string;
 }
 
-export interface CalendarCell {
-  ymd: string;
-  year: number;
-  month: number;
-  day: number;
-  inCurrentMonth: boolean;
-}
-
 export interface SessionDateLookup {
   countByDate: Map<string, number>;
   countByYm: Map<string, number>;
@@ -107,51 +99,6 @@ export function shiftYmd(ymd: string, deltaDays: number): string {
   return formatYmd(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
 }
 
-/**
- * Builds a stable 6-week (42-cell) Monday-first calendar grid for a given year and month.
- */
-export function buildMonthGrid(year: number, month: number): CalendarCell[] {
-  const firstWeekday = getMondayWeekday(year, month, 1);
-  const leadingDays = firstWeekday - 1;
-  const daysInCurr = getDaysInMonth(year, month);
-  const prevYm = shiftYearMonth(year, month, -1);
-  const daysInPrev = getDaysInMonth(prevYm.year, prevYm.month);
-  const nextYm = shiftYearMonth(year, month, 1);
-
-  const cells: CalendarCell[] = [];
-  for (let i = leadingDays - 1; i >= 0; i -= 1) {
-    const day = daysInPrev - i;
-    cells.push({
-      ymd: formatYmd(prevYm.year, prevYm.month, day),
-      year: prevYm.year,
-      month: prevYm.month,
-      day,
-      inCurrentMonth: false,
-    });
-  }
-  for (let day = 1; day <= daysInCurr; day += 1) {
-    cells.push({
-      ymd: formatYmd(year, month, day),
-      year,
-      month,
-      day,
-      inCurrentMonth: true,
-    });
-  }
-  let nextDay = 1;
-  while (cells.length < 42) {
-    cells.push({
-      ymd: formatYmd(nextYm.year, nextYm.month, nextDay),
-      year: nextYm.year,
-      month: nextYm.month,
-      day: nextDay,
-      inCurrentMonth: false,
-    });
-    nextDay += 1;
-  }
-  return cells;
-}
-
 export function normalizeDateRange(a: string, b: string): CalendarDateFilter {
   return a <= b ? { start: a, end: b } : { start: b, end: a };
 }
@@ -171,26 +118,6 @@ export function computeMonthPresetRange(year: number, month: number): CalendarDa
     start: formatYmd(year, month, 1),
     end: formatYmd(year, month, getDaysInMonth(year, month)),
   };
-}
-
-export function findAdjacentActiveDate(
-  dates: SessionDateCount[],
-  currentYmd: string,
-  direction: "prev" | "next"
-): string | null {
-  if (!currentYmd || dates.length === 0) return null;
-  let best: string | null = null;
-  for (const item of dates) {
-    if (item.count <= 0) continue;
-    if (direction === "prev") {
-      if (item.date < currentYmd && (!best || item.date > best)) {
-        best = item.date;
-      }
-    } else if (item.date > currentYmd && (!best || item.date < best)) {
-      best = item.date;
-    }
-  }
-  return best;
 }
 
 export function getHeatmapLevel(count: number, maxCount: number): HeatmapLevel {

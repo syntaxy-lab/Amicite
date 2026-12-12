@@ -16,7 +16,7 @@ import {
 import { API_CODE } from "../../constants.js";
 import { sendProblem } from "../../errors/appError.js";
 import { appLogStore } from "../../logger.js";
-import { BridgeUnavailableError } from "../../transport/httpBridgeDriver.js";
+import { BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { AccountLockedError, extractStringArray } from "./passwordAuthRoutes.js";
 import {
   extractWxidFromBodyOrQuery,

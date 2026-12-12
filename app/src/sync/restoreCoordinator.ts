@@ -116,7 +116,7 @@ export class RestoreCoordinator {
     if (running) return running.state;
 
     if (!this.driver.isConfigured()) {
-      throw new Error("未配置本地接入驱动 (WX_PROTOCOL_URL / WX_BRIDGE_URL)，无法执行传回手机");
+      throw new Error("未配置本地接入驱动 (WX_PROTOCOL_URL)，无法执行传回手机");
     }
     const conn = await this.sessions
       .refreshAccountConnection(wxid)

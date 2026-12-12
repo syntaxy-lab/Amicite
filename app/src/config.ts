@@ -12,10 +12,8 @@ export interface AppConfig {
   webDir: string;
   dataDir: string;
   version: string;
-  /** 可选直连协议容器地址（单体内嵌适配，优先于 bridgeUrl） */
+  /** 可选直连协议容器地址（单体内嵌适配） */
   protocolUrl?: string;
-  /** 可选外部本地传输驱动桥接地址（兼容 WX_BRIDGE_URL） */
-  bridgeUrl?: string;
   /** 可选本地媒体根目录（只读直出） */
   localMediaDir?: string;
   /** 本地有界媒体缓存目录 */
@@ -274,7 +272,6 @@ export function loadConfig(): AppConfig {
     dataDir,
     version: resolveAppVersion(),
     protocolUrl: envOr("WX_PROTOCOL_URL", "") || envOr("PROTOCOL_URL", ""),
-    bridgeUrl: envOr("WX_BRIDGE_URL", ""),
     localMediaDir: envOr("WX_LOCAL_MEDIA_DIR", "") || detectDefaultLocalMediaDir(),
     mediaCacheDir: envOr("WX_MEDIA_CACHE_DIR", path.join(dataDir, "media_cache")),
     mediaCacheMaxMb: Number.isFinite(cacheMbRaw) && cacheMbRaw >= 0 ? cacheMbRaw : 2048,

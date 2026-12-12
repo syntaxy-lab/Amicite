@@ -8,7 +8,6 @@ import {
   getAllSyncWatermarksRepo,
   getMaxMessageRowidRepo,
   getSyncWatermarkRepo,
-  recalculateSessionStarCountRepo,
   repairMessagesMetadataBatchRepo,
   sessionNeedsMetadataRepairRepo,
   syncWatermarksFromStoredSessionsRepo,
@@ -526,10 +525,6 @@ export class AccountDb {
 
   syncGatewayTotalToStoredCount(sessWxid: string): void {
     this.stmt("UPDATE sessions SET gateway_total = msg_count WHERE wxid = ?").run(sessWxid);
-  }
-
-  private recalculateSessionStarCount(sessWxid: string): void {
-    recalculateSessionStarCountRepo(this.getRepoContext(), sessWxid);
   }
 
   getContactsCount(): number {

@@ -358,7 +358,7 @@ export async function buildServer(
   console.log(
     driver.isConfigured()
       ? `[amicite] 已启用本地接入驱动 (${driver.driverName})`
-      : "[amicite] 本地归档模式已启动（未配置 WX_PROTOCOL_URL / WX_BRIDGE_URL，实时扫码需接入驱动）"
+      : "[amicite] 本地归档模式已启动（未配置 WX_PROTOCOL_URL，实时扫码需接入驱动）"
   );
   appLogStore.info("app", "业务服务已启动");
 

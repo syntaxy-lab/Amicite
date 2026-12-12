@@ -39,7 +39,6 @@ import { api, formatDateOnly } from "@/lib/api";
 import { isSingleDateFilter, type CalendarDateFilter } from "@/lib/calendar";
 import { isGroupSession, mergeUniqueByKey } from "@/lib/utils";
 import type {
-  AnalyticsTopSession,
   ChatMessage,
   SessionDateCount,
 } from "@/types/amicite";
@@ -55,18 +54,6 @@ export interface SessionChatDialogTarget {
   total?: number;
   sent?: number;
   received?: number;
-}
-
-export function topSessionToDialogTarget(s: AnalyticsTopSession): SessionChatDialogTarget {
-  return {
-    wxid: s.wxid,
-    name: s.name,
-    small_head: s.small_head,
-    isgroup: isGroupSession(s),
-    total: s.total,
-    sent: s.sent,
-    received: s.received,
-  };
 }
 
 interface SessionChatDialogProps {

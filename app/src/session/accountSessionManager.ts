@@ -2,7 +2,7 @@ import type { AccountConnState, LoginQrState } from "../constants.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { AppEventBus } from "../events/eventBus.js";
 import { appLogStore } from "../logger.js";
-import { BridgeUnavailableError } from "../transport/httpBridgeDriver.js";
+import { BridgeUnavailableError } from "../transport/resilientHttpClient.js";
 import type { RemoteAccountDescriptor, WeChatTransportDriver } from "../transport/types.js";
 
 const LOGIN_SESSION_TTL_MS = 10 * 60 * 1000;

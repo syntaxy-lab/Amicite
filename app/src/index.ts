@@ -12,7 +12,7 @@ function formatSafeError(err: unknown): string {
 async function main(): Promise<void> {
   assertSupportedNodeRuntime();
   const cfg = loadConfig();
-  if (!cfg.protocolUrl && !cfg.bridgeUrl && process.env.WX_DISABLE_AUTO_PROTOCOL !== "1") {
+  if (!cfg.protocolUrl && process.env.WX_DISABLE_AUTO_PROTOCOL !== "1") {
     const detected = await probeAutoProtocolUrl();
     if (detected) {
       cfg.protocolUrl = detected;

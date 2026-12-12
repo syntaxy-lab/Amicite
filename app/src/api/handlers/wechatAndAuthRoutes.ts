@@ -2,8 +2,7 @@ import { resolveDeviceNameInfo } from "../../config.js";
 import { API_CODE } from "../../constants.js";
 import { sendProblem } from "../../errors/appError.js";
 import { appLogStore } from "../../logger.js";
-import { BridgeUnavailableError } from "../../transport/httpBridgeDriver.js";
-import { BridgeRateLimitError } from "../../transport/resilientHttpClient.js";
+import { BridgeRateLimitError, BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { createBackupAndArchiveRoutes } from "./backupAndArchiveRoutes.js";
 import { createPasswordAuthRoutes } from "./passwordAuthRoutes.js";
 import {

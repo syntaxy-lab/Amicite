@@ -1,10 +1,10 @@
 # Amicite · 兰言 统一入口
-# 用法: make build / run / stop / test / build-client / bump [V=patch|minor|major|X.Y.Z] / fnos-fpk / publish / logs / clean
+# 用法: make build / run / stop / test / build-client / bump [V=patch|minor|major|X.Y.Z] / fnos-fpk / logs / clean
 
 SHELL := /bin/bash
 PORT ?= 20385
 
-.PHONY: build build-client bump sync-version fnos-fpk publish publish-all run stop lint test logs clean
+.PHONY: build build-client bump sync-version fnos-fpk run stop lint test logs clean
 
 build-client:
 	cd app/client && npm run typecheck && npm run build
@@ -27,12 +27,6 @@ test:
 
 build:
 	./scripts/build.sh
-
-publish:
-	./scripts/publish.sh
-
-publish-all:
-	PUBLISH_PROTOCOL=1 ./scripts/publish.sh
 
 run: build
 	./scripts/run.sh $(PORT)

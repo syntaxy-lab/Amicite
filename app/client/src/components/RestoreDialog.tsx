@@ -275,8 +275,8 @@ export function RestoreDialog({
                 <AlertCircle className="size-4" />
                 <AlertTitle>需要连接本地微信接入驱动</AlertTitle>
                 <AlertDescription className="text-xs">
-                  未检测到 <span className="font-mono">WX_BRIDGE_URL</span>{" "}
-                  传输桥接服务，暂时无法向手机端推送聊天记录。
+                  未检测到 <span className="font-mono">WX_PROTOCOL_URL</span>{" "}
+                  协议网关服务，暂时无法向手机端推送聊天记录。
                 </AlertDescription>
               </Alert>
             )}
