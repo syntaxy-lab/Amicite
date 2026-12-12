@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,9 @@ import { pipeline } from "node:stream/promises";
 import {
   exportAccountArchivePackage,
   importAccountArchiveFile,
+  isArchiveHeaderValid,
+  type ArchiveImportPhase,
+  type ImportArchiveResult,
 } from "../../backup/archivePackage.js";
 import {
   ensureWxBackupAccountShell,
@@ -34,10 +38,49 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     store,
     auth,
     mediaServer,
+    eventBus,
     sessionManager,
     backupCoordinator,
     restoreCoordinator,
   } = ctx;
+
+  type ArchiveImportJob = {
+    job_id: string;
+    status: "running" | "completed" | "error";
+    phase: ArchiveImportPhase | "completed" | "error";
+    proc: number;
+    msg: string;
+    wxid?: string;
+    nickname?: string;
+    imported?: ImportArchiveResult;
+    error?: string;
+    updated_at: number;
+  };
+  const archiveImportJobs = new Map<string, ArchiveImportJob>();
+
+  const pruneFinishedArchiveJobs = () => {
+    const cutoffSec = Math.floor(Date.now() / 1000) - 3600;
+    for (const [id, job] of archiveImportJobs.entries()) {
+      if (job.status !== "running" && job.updated_at < cutoffSec) {
+        archiveImportJobs.delete(id);
+      }
+    }
+  };
+
+  const emitArchiveJobEvent = (job: ArchiveImportJob) => {
+    eventBus.emit({
+      type: "archive_import_progress",
+      job_id: job.job_id,
+      status: job.status,
+      phase: job.phase,
+      proc: job.proc,
+      msg: job.msg,
+      ...(job.wxid ? { wxid: job.wxid } : {}),
+      ...(job.nickname ? { nickname: job.nickname } : {}),
+      ...(job.imported ? { imported: job.imported } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    });
+  };
 
   const handleBackupQuery: RouteHandler = async (req, reply) => {
     const w = requireAuthorizedWxid(req, reply, auth);
@@ -238,8 +281,10 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         return;
       }
       const overrideNickname = (q.nickname || "").trim() || undefined;
+      const runAsync = q.async === "1" || q.async === "true";
       const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "amicite-upload-"));
       const uploadPath = path.join(tmpDir, "upload.bin");
+      let handedOffToAsync = false;
       try {
         const bodyStream =
           req.body && typeof (req.body as NodeJS.ReadableStream).pipe === "function"
@@ -256,20 +301,118 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
             legacyCode: API_CODE.BAD_PARAMS,
           });
         }
-        const imported = await importAccountArchiveFile(cfg, store, uploadPath, {
-          overrideWxid,
-          overrideNickname,
-          authorizeAccount: (targetWxid) => {
-            if (store.hasPassword(targetWxid) && !auth.isUnlocked(req, targetWxid)) {
-              throw new AccountLockedError(targetWxid);
+
+        if (!runAsync) {
+          const imported = await importAccountArchiveFile(cfg, store, uploadPath, {
+            overrideWxid,
+            overrideNickname,
+            authorizeAccount: (targetWxid) => {
+              if (store.hasPassword(targetWxid) && !auth.isUnlocked(req, targetWxid)) {
+                throw new AccountLockedError(targetWxid);
+              }
+            },
+          });
+          appLogStore.info(
+            "backup",
+            `已导入备份账号 ${imported.nickname} (${imported.wxid}) · ${imported.sessions_count} 会话 · ${imported.messages_count} 条消息`
+          );
+          return reply.send({ code: API_CODE.OK, msg: "ok", imported });
+        }
+
+        if (!isArchiveHeaderValid(uploadPath)) {
+          return sendProblem(reply, {
+            status: 400,
+            title: "导入备份文件失败",
+            detail: "不支持的文件格式：请上传兰言迁移包（.tar.gz）或账号数据库（.db）",
+            errorCode: "ARCHIVE_IMPORT_FAILED",
+            legacyCode: API_CODE.BAD_PARAMS,
+          });
+        }
+
+        pruneFinishedArchiveJobs();
+        const unlockedMap = auth.getUnlockedMap(req);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const jobId = `imp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+        const job: ArchiveImportJob = {
+          job_id: jobId,
+          status: "running",
+          phase: "unpacking",
+          proc: 0.02,
+          msg: "已接收上传文件，准备开始解析...",
+          ...(overrideWxid ? { wxid: overrideWxid } : {}),
+          ...(overrideNickname ? { nickname: overrideNickname } : {}),
+          updated_at: nowSec,
+        };
+        archiveImportJobs.set(jobId, job);
+        emitArchiveJobEvent(job);
+        handedOffToAsync = true;
+
+        void (async () => {
+          try {
+            const imported = await importAccountArchiveFile(cfg, store, uploadPath, {
+              overrideWxid,
+              overrideNickname,
+              authorizeAccount: (targetWxid) => {
+                if (store.hasPassword(targetWxid)) {
+                  const exp = unlockedMap[targetWxid] ?? 0;
+                  if (exp <= Math.floor(Date.now() / 1000)) {
+                    throw new AccountLockedError(targetWxid);
+                  }
+                }
+              },
+              onProgress: (p) => {
+                job.phase = p.phase;
+                job.proc = Math.max(0.01, Math.min(0.99, p.proc));
+                job.msg = p.msg;
+                if (p.wxid) job.wxid = p.wxid;
+                if (p.nickname) job.nickname = p.nickname;
+                job.updated_at = Math.floor(Date.now() / 1000);
+                emitArchiveJobEvent(job);
+              },
+            });
+            job.status = "completed";
+            job.phase = "completed";
+            job.proc = 1;
+            job.wxid = imported.wxid;
+            job.nickname = imported.nickname;
+            job.imported = imported;
+            job.msg = `已导入备份账号 ${imported.nickname} (${imported.wxid})`;
+            job.updated_at = Math.floor(Date.now() / 1000);
+            emitArchiveJobEvent(job);
+            eventBus.emit({
+              type: "account_changed",
+              wxid: imported.wxid,
+              reason: "archive_import_completed",
+              status: 1,
+            });
+            appLogStore.info(
+              "backup",
+              `已导入备份账号 ${imported.nickname} (${imported.wxid}) · ${imported.sessions_count} 会话 · ${imported.messages_count} 条消息`
+            );
+          } catch (err) {
+            const errMsg =
+              err instanceof AccountLockedError
+                ? "该账号已设置访问口令，请先解锁后再导入迁移包"
+                : err instanceof Error
+                ? err.message
+                : "导入备份文件失败";
+            job.status = "error";
+            job.phase = "error";
+            job.error = errMsg;
+            job.msg = errMsg;
+            job.updated_at = Math.floor(Date.now() / 1000);
+            emitArchiveJobEvent(job);
+            appLogStore.warn("backup", "导入迁移包失败", errMsg);
+          } finally {
+            try {
+              await fs.promises.rm(tmpDir, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup failure
             }
-          },
-        });
-        appLogStore.info(
-          "backup",
-          `已导入备份账号 ${imported.nickname} (${imported.wxid}) · ${imported.sessions_count} 会话 · ${imported.messages_count} 条消息`
-        );
-        return reply.send({ code: API_CODE.OK, msg: "ok", imported });
+          }
+        })();
+
+        return reply.send({ code: API_CODE.OK, msg: "ok", started: true, job_id: jobId });
       } catch (err) {
         if (err instanceof AccountLockedError) {
           auth.ensureAccess(req, reply, err.wxid);
@@ -283,12 +426,30 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           legacyCode: API_CODE.BAD_PARAMS,
         });
       } finally {
-        try {
-          await fs.promises.rm(tmpDir, { recursive: true, force: true });
-        } catch {
-          // ignore cleanup failure
+        if (!handedOffToAsync) {
+          try {
+            await fs.promises.rm(tmpDir, { recursive: true, force: true });
+          } catch {
+            // ignore cleanup failure
+          }
         }
       }
+    },
+
+    "/api/backup/import_job": async (req, reply) => {
+      const q = req.query as Record<string, string | undefined>;
+      const jobId = (q.id || q.job_id || "").trim();
+      const job = jobId ? archiveImportJobs.get(jobId) : undefined;
+      if (!job) {
+        return sendProblem(reply, {
+          status: 404,
+          title: "导入任务不存在",
+          detail: "未找到对应的迁移包导入任务，可能已过期或服务已重启",
+          errorCode: "ARCHIVE_IMPORT_JOB_NOT_FOUND",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
+      return reply.send({ code: API_CODE.OK, msg: "ok", job });
     },
 
     "/api/backup/wxbackup/scan": async (req, reply) => {
@@ -447,6 +608,13 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           });
         }
         handles.set(destWxid, handle);
+        appLogStore.info(
+          "backup",
+          `开始微备份目录迁移：${target.nickname || destWxid} (${destWxid})`,
+          target.messages_count > 0
+            ? `预计 ${target.messages_count.toLocaleString()} 条消息 · 媒体模式: ${mediaMode}`
+            : `媒体模式: ${mediaMode}`
+        );
       }
 
       void (async () => {
@@ -468,6 +636,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
                   message_count: p.messagesTotal,
                   added_messages: p.addedMessages,
                   speed_bps: p.speedBps,
+                  eta_ms: p.etaMs,
                 });
               },
             });

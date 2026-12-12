@@ -13,6 +13,7 @@ import {
   syncWatermarksFromStoredSessionsRepo,
   upsertGroupMembersRepo,
   upsertMessagesBatchRepo,
+  upsertMessagesMultiSessionBatchRepo,
   upsertSyncWatermarkRepo,
 } from "./accountIngestRepo.js";
 import {
@@ -186,6 +187,10 @@ export class AccountDb {
   private readonly stmts = new Map<string, StatementSync>();
   private bulkIngestDepth = 0;
   private bulkIngestDirty = false;
+  private bulkIngestStartRowid = 0;
+  private bulkFtsFlushedUpToRowid = 0;
+  private bulkHasLegacyShortIds: boolean | null = null;
+  private bulkHasCanonicalIds: boolean | null = null;
   lastUsedAt = Date.now();
 
   constructor(filePath: string) {
@@ -241,9 +246,88 @@ export class AccountDb {
   beginBulkIngest(): void {
     if (this.bulkIngestDepth === 0) {
       this.bulkIngestDirty = false;
+      this.bulkIngestStartRowid = this.getMaxMessageRowid();
+      this.bulkFtsFlushedUpToRowid = this.bulkIngestStartRowid;
+      this.bulkHasLegacyShortIds = Boolean(
+        this.stmt(
+          "SELECT 1 AS hit FROM messages WHERE length(msg_id) <= 9 AND msg_id GLOB '[0-9]*' LIMIT 1"
+        ).get()
+      );
+      this.bulkHasCanonicalIds = Boolean(
+        this.stmt(
+          "SELECT 1 AS hit FROM messages WHERE length(msg_id) >= 10 OR msg_id LIKE 'h_%' LIMIT 1"
+        ).get()
+      );
       this.db.exec("DROP TRIGGER IF EXISTS trg_msg_ai;");
     }
     this.bulkIngestDepth += 1;
+  }
+
+  getBulkIngestStartRowid(): number {
+    return this.bulkIngestStartRowid;
+  }
+
+  getBulkFtsFlushedUpToRowid(): number {
+    return this.bulkFtsFlushedUpToRowid;
+  }
+
+  /**
+   * 增量刷新指定 rowid 区间 `(fromRowid, toRowid]` 的 FTS5 索引（带幂等边界保护）。
+   */
+  flushBulkFtsRange(fromRowid: number, toRowid: number): number {
+    const effectiveFrom = Math.max(fromRowid, this.bulkFtsFlushedUpToRowid);
+    if (toRowid <= effectiveFrom) return 0;
+    let indexed = 0;
+    withTransaction(this.db, () => {
+      const res = this.stmt(`
+        INSERT INTO messages_fts(rowid, search_text, speak_name)
+        SELECT rowid, search_text, speak_name
+        FROM messages
+        WHERE rowid > ? AND rowid <= ? AND length(search_text) > 0
+      `).run(effectiveFrom, toRowid);
+      indexed = Number(res.changes ?? 0);
+    });
+    if (toRowid > this.bulkFtsFlushedUpToRowid) {
+      this.bulkFtsFlushedUpToRowid = toRowid;
+    }
+    return indexed;
+  }
+
+  /**
+   * 分片异步构建大批量导入期间延迟写入的 FTS5 索引，块间让出事件循环以避免阻塞 HTTP 响应。
+   */
+  async flushBulkFtsChunked(
+    opts: {
+      chunkSize?: number;
+      signal?: AbortSignal;
+      onProgress?: (info: { processedRows: number; totalRows: number; indexedRows: number }) => void;
+    } = {}
+  ): Promise<number> {
+    const chunkSize = Math.max(1000, Math.min(50_000, Math.floor(opts.chunkSize ?? 15_000)));
+    const startFrom = this.bulkFtsFlushedUpToRowid;
+    const maxRowid = this.getMaxMessageRowid();
+    const totalRows = Math.max(0, maxRowid - startFrom);
+    if (totalRows <= 0) return 0;
+
+    let cursor = startFrom;
+    let indexedRows = 0;
+    while (cursor < maxRowid) {
+      if (opts.signal?.aborted) {
+        throw new DOMException("迁移任务已取消", "AbortError");
+      }
+      const nextCursor = Math.min(maxRowid, cursor + chunkSize);
+      indexedRows += this.flushBulkFtsRange(cursor, nextCursor);
+      cursor = nextCursor;
+      opts.onProgress?.({
+        processedRows: cursor - startFrom,
+        totalRows,
+        indexedRows,
+      });
+      if (cursor < maxRowid) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    return indexedRows;
   }
 
   endBulkIngest(): void {
@@ -251,11 +335,28 @@ export class AccountDb {
     this.bulkIngestDepth -= 1;
     if (this.bulkIngestDepth === 0) {
       try {
-        this.db.exec(MSG_AFTER_INSERT_TRIGGER_SQL);
+        const maxRowid = this.getMaxMessageRowid();
+        if (maxRowid > this.bulkFtsFlushedUpToRowid) {
+          let cursor = this.bulkFtsFlushedUpToRowid;
+          const chunk = 15_000;
+          while (cursor < maxRowid) {
+            const next = Math.min(maxRowid, cursor + chunk);
+            this.flushBulkFtsRange(cursor, next);
+            cursor = next;
+          }
+        }
       } finally {
-        if (this.bulkIngestDirty) {
-          this.bulkIngestDirty = false;
-          this.bumpDataVersion();
+        try {
+          this.db.exec(MSG_AFTER_INSERT_TRIGGER_SQL);
+        } finally {
+          this.bulkIngestStartRowid = 0;
+          this.bulkFtsFlushedUpToRowid = 0;
+          this.bulkHasLegacyShortIds = null;
+          this.bulkHasCanonicalIds = null;
+          if (this.bulkIngestDirty) {
+            this.bulkIngestDirty = false;
+            this.bumpDataVersion();
+          }
         }
       }
     }
@@ -513,6 +614,17 @@ export class AccountDb {
     opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
   ): number {
     return upsertMessagesBatchRepo(this.getRepoContext(), accountWxid, sessWxid, messages, opts);
+  }
+
+  /**
+   * 跨会话单事务批量写入消息，避免逐会话小事务带来的 WAL/fsync 写放大。
+   */
+  upsertMessagesMultiSessionBatch(
+    accountWxid: string,
+    bySession: Map<string, StoredMessage[]> | Iterable<[string, StoredMessage[]]>,
+    opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+  ): number {
+    return upsertMessagesMultiSessionBatchRepo(this.getRepoContext(), accountWxid, bySession, opts);
   }
 
   sessionNeedsMetadataRepair(sessWxid: string): boolean {
@@ -801,6 +913,14 @@ export class AccountDb {
       isBulkIngestActive: () => this.bulkIngestDepth > 0,
       markBulkIngestDirty: () => {
         this.bulkIngestDirty = true;
+      },
+      hasBulkLegacyShortIds: () => this.bulkHasLegacyShortIds ?? true,
+      hasBulkCanonicalIds: () => this.bulkHasCanonicalIds ?? true,
+      markBulkLegacyShortIdSeen: () => {
+        this.bulkHasLegacyShortIds = true;
+      },
+      markBulkCanonicalIdSeen: () => {
+        this.bulkHasCanonicalIds = true;
       },
       getMetaNumber: (key) => this.getMetaNumber(key),
       setMetaNumber: (key, val) => this.setMetaNumber(key, val),

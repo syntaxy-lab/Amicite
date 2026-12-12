@@ -3,17 +3,27 @@ import { afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MessageBubble } from "@/components/MessageBubble";
+import { AppShell } from "@/components/AppShell";
+import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
 import { ChatDateCalendar } from "@/components/chat/ChatDatePicker";
 import { ChatWorkbenchHeader } from "@/components/chat/ChatWorkbenchHeader";
 import { SessionInspectorPanel } from "@/components/chat/SessionInspectorPanel";
 import { SessionListSidebar } from "@/components/chat/SessionListSidebar";
 import { VoiceMessageBody } from "@/components/chat/VoiceMessageBody";
 import { DatePicker } from "@/components/ui/date-picker";
+import {
+  Sidebar,
+  SidebarProvider,
+  useSidebar,
+} from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ARCHIVE_IMPORT_PROGRESS_EVENT } from "@/hooks/useAppEnvironment";
+import { HomePage } from "@/pages/HomePage";
+import { LogsPage } from "@/pages/LogsPage";
 import { api } from "@/lib/api";
 import { API_CODE, MSG_TYPE, TASK_STATUS } from "@/lib/constants";
 import { getPlayableVoiceUrl, stopVoicePlayback, toggleVoicePlayback } from "@/lib/voicePlayer";
-import type { ChatMessage, ChatSession, WxAccount } from "@/types/amicite";
+import type { ArchiveImportProgressEvent, ChatMessage, ChatSession, WxAccount } from "@/types/amicite";
 
 before(() => {
   ensureTestDom();
@@ -560,6 +570,603 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       stopVoicePlayback();
       globalThis.Audio = origAudio;
       api.convertVoice = origConvertVoice;
+    }
+  });
+
+  it("LogsPage distinguishes loading, fetch error with retry, and genuinely empty logs", async () => {
+    const origGetAppLogs = api.getAppLogs;
+    let attempt = 0;
+
+    api.getAppLogs = async (_opts, signal) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true }
+          );
+        });
+      }
+      if (attempt === 2) {
+        throw new Error("请求超时");
+      }
+      return {
+        code: 1,
+        msg: "ok",
+        logs: [
+          {
+            id: 1,
+            ts: 1_797_106_227_266,
+            level: "info",
+            source: "app",
+            message: "业务服务已启动",
+          },
+        ],
+        live: {
+          bridgeConfigured: true,
+          driverName: "direct-protocol",
+          accounts: [],
+        },
+      };
+    };
+
+    try {
+      const { getByRole, queryByText, getByText } = render(
+        <TooltipProvider>
+          <LogsPage />
+        </TooltipProvider>
+      );
+
+      // Pending initial load must show loading indicator, not "暂无匹配的日志记录"
+      await waitFor(() => {
+        assert.ok(getByText("正在加载运行日志..."));
+      });
+      assert.equal(queryByText("暂无匹配的日志记录"), null);
+
+      // Manual refresh triggers attempt 2 (error), must display error alert instead of empty state
+      fireEvent.click(getByRole("button", { name: "立即刷新" }));
+      await waitFor(() => {
+        assert.ok(getByText("日志加载异常"));
+        assert.ok(getByText("请求超时"));
+      });
+      assert.equal(queryByText("暂无匹配的日志记录"), null);
+
+      // Retry succeeds (attempt 3) and clears error while displaying logs
+      fireEvent.click(getByRole("button", { name: "重试" }));
+      await waitFor(() => {
+        assert.ok(getByText("业务服务已启动"));
+      });
+      assert.equal(queryByText("日志加载异常"), null);
+
+      // Clear button requires AlertDialog confirmation before calling api.clearAppLogs
+      const origClearAppLogs = api.clearAppLogs;
+      let clearCalls = 0;
+      api.clearAppLogs = async () => {
+        clearCalls += 1;
+        return { code: 1, msg: "ok" };
+      };
+      try {
+        fireEvent.click(getByRole("button", { name: "清空" }));
+        assert.equal(clearCalls, 0);
+        await waitFor(() => {
+          assert.ok(getByText("确认清空业务运行日志？"));
+        });
+        fireEvent.click(getByRole("button", { name: "确认清空" }));
+        await waitFor(() => {
+          assert.equal(clearCalls, 1);
+        });
+      } finally {
+        api.clearAppLogs = origClearAppLogs;
+      }
+    } finally {
+      api.getAppLogs = origGetAppLogs;
+    }
+  });
+
+  it("SidebarProvider & AppShell suppress mobile sidebar Sheet and Cmd+B (<768px) while keeping desktop (>=768px) functional", async () => {
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
+    const origMatchMedia = window.matchMedia;
+
+    const setViewportWidth = (width: number) => {
+      Object.defineProperty(window, "innerWidth", {
+        value: width,
+        configurable: true,
+        writable: true,
+      });
+      window.matchMedia = ((query: string) => ({
+        matches: width < 768 && query.includes("767"),
+        media: query,
+        onchange: null,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => false,
+      })) as typeof window.matchMedia;
+    };
+
+    function SidebarProbe() {
+      const { openMobile, isMobile, disableMobileSheet, toggleSidebar } = useSidebar();
+      return (
+        <div>
+          <span data-testid="probe-state">
+            {`${isMobile}:${disableMobileSheet}:${openMobile}`}
+          </span>
+          <button type="button" onClick={toggleSidebar}>
+            probe-toggle
+          </button>
+        </div>
+      );
+    }
+
+    const demoAcc: WxAccount = {
+      wxid: "wxid_shell",
+      nickname: "侧栏测试号",
+      head: "",
+      status: 1,
+      conn_state: "online",
+    };
+
+    try {
+      // 1. Mobile viewport (<768px): Sidebar returns null, toggleSidebar & Cmd/Ctrl+B are no-ops, trigger hidden on mobile
+      setViewportWidth(390);
+      const mobileProbe = render(
+        <SidebarProvider defaultOpen disableMobileSheet>
+          <Sidebar>
+            <div>移动端不应出现的侧栏内容</div>
+          </Sidebar>
+          <SidebarProbe />
+        </SidebarProvider>
+      );
+      assert.equal(mobileProbe.getByTestId("probe-state").textContent, "true:true:false");
+      assert.equal(document.querySelector('[data-slot="sidebar"]'), null);
+      assert.equal(document.querySelector('[data-mobile="true"]'), null);
+
+      fireEvent.click(mobileProbe.getByRole("button", { name: "probe-toggle" }));
+      fireEvent.keyDown(window, { key: "b", metaKey: true });
+      fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+      assert.equal(mobileProbe.getByTestId("probe-state").textContent, "true:true:false");
+      assert.equal(document.querySelector('[data-mobile="true"]'), null);
+      cleanup();
+
+      const mobileShell = render(
+        <TooltipProvider>
+          <AppShell
+            activeTab="backup"
+            onChangeTab={() => undefined}
+            accounts={[demoAcc]}
+            activeChatAccount={null}
+            onSelectAccount={() => undefined}
+            onClearChat={() => undefined}
+            themeMode="system"
+            darkMode={false}
+            onChangeTheme={() => undefined}
+          >
+            <div>主内容</div>
+          </AppShell>
+        </TooltipProvider>
+      );
+      const mobileTrigger = document.querySelector('[data-sidebar="trigger"]');
+      assert.ok(mobileTrigger);
+      assert.ok(mobileTrigger.className.includes("hidden"));
+      assert.ok(mobileTrigger.className.includes("md:inline-flex"));
+      assert.equal(document.querySelector('[data-mobile="true"]'), null);
+      fireEvent.keyDown(window, { key: "b", metaKey: true });
+      assert.equal(document.querySelector('[data-mobile="true"]'), null);
+      assert.ok(mobileShell.getByLabelText("移动端底部导航"));
+      cleanup();
+
+      // 2. Desktop viewport (>=768px): Sidebar, trigger, and Cmd+B remain 100% functional
+      setViewportWidth(1280);
+      render(
+        <TooltipProvider>
+          <AppShell
+            activeTab="backup"
+            onChangeTab={() => undefined}
+            accounts={[demoAcc]}
+            activeChatAccount={null}
+            onSelectAccount={() => undefined}
+            onClearChat={() => undefined}
+            themeMode="system"
+            darkMode={false}
+            onChangeTheme={() => undefined}
+          >
+            <div>桌面主内容</div>
+          </AppShell>
+        </TooltipProvider>
+      );
+
+      const sidebarEl = document.querySelector('[data-slot="sidebar"]');
+      assert.ok(sidebarEl);
+      assert.equal(sidebarEl.getAttribute("data-state"), "expanded");
+
+      const desktopTrigger = document.querySelector('[data-sidebar="trigger"]') as HTMLElement | null;
+      assert.ok(desktopTrigger);
+      fireEvent.click(desktopTrigger);
+      assert.equal(sidebarEl.getAttribute("data-state"), "collapsed");
+
+      const desktopRail = document.querySelector('[data-sidebar="rail"]') as HTMLElement | null;
+      assert.ok(desktopRail);
+      fireEvent.click(desktopRail);
+      assert.equal(sidebarEl.getAttribute("data-state"), "expanded");
+
+      fireEvent.keyDown(window, { key: "b", metaKey: true });
+      assert.equal(sidebarEl.getAttribute("data-state"), "collapsed");
+      fireEvent.keyDown(window, { key: "b", metaKey: true });
+      assert.equal(sidebarEl.getAttribute("data-state"), "expanded");
+    } finally {
+      if (origInnerWidth) {
+        Object.defineProperty(window, "innerWidth", origInnerWidth);
+      }
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it("ImportArchiveDialog shows live wxbackup migration progress, cancel, and auto-observes active accounts on reopen", async () => {
+    const origScan = api.scanWxBackupFolder;
+    const origImport = api.importWxBackupFolder;
+    const origCancel = api.cancelBackup;
+
+    let cancelledWxid = "";
+    let closeCalls = 0;
+    let importedCalls = 0;
+
+    api.scanWxBackupFolder = async (folderPath) => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      folder_path: folderPath,
+      hints: [],
+      accounts: [
+        {
+          wxid: "wxid_mig_1",
+          nickname: "迁移测试号",
+          xb_path: "/protocol-shares/wxid_mig_1/test.xb",
+          account_dir: "/protocol-shares/wxid_mig_1",
+          media_root_dir: "/protocol-shares/wxid_mig_1",
+          sessions_count: 12,
+          friends_count: 8,
+          groups_count: 4,
+          messages_count: 15000,
+          first_msg_time: 1_700_000_000,
+          last_msg_time: 1_733_800_000,
+          estimated_size_bytes: 10 * 1024 * 1024,
+          has_backup_media: true,
+          has_migration_media: false,
+          already_exists: false,
+          existing_messages: 0,
+        },
+      ],
+    });
+    api.importWxBackupFolder = async (params) => {
+      assert.equal(params.async, true);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        started: true,
+        async: true,
+        folder_path: params.path,
+        media_mode: params.media_mode ?? "copy",
+        targets: [
+          {
+            wxid: "wxid_mig_1",
+            nickname: "迁移测试号",
+            messages_count: 15000,
+          },
+        ],
+      };
+    };
+    api.cancelBackup = async (wxid) => {
+      cancelledWxid = wxid;
+      return {
+        code: API_CODE.OK,
+        msg: "迁移已取消",
+        state: {
+          wxid,
+          status: TASK_STATUS.CANCELLED,
+          stage: "wxbackup_import",
+          proc: 0.48,
+          stage_fetch_proc: 0,
+          stage_sync_proc: 0,
+          stage_index_proc: 0,
+          msg: "迁移已取消",
+          session_count: 12,
+          sessions_done: 5,
+          message_count: 15000,
+          added_messages: 7200,
+          size_bytes: 1024,
+          speed_bps: 0,
+          eta_ms: 0,
+          updated_at: 1_733_800_100,
+        },
+      };
+    };
+
+    try {
+      const runningAccount: WxAccount = {
+        wxid: "wxid_mig_1",
+        nickname: "迁移测试号",
+        head: "",
+        status: 0,
+        conn_state: "offline",
+        backup_status: TASK_STATUS.RUNNING,
+        backup_stage: "wxbackup_import",
+        backup_proc: 0.48,
+        backup_msg: "正在构建全文检索索引 48%",
+        backup_sessions_count: 12,
+        backup_messages_count: 15000,
+        speed_bps: 2048,
+        eta_ms: 15000,
+      };
+
+      const { getAllByText, getByRole, getByText, rerender } = render(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[]}
+            onOpenChange={(next) => {
+              if (!next) closeCalls += 1;
+            }}
+            onImported={() => {
+              importedCalls += 1;
+            }}
+          />
+        </TooltipProvider>
+      );
+
+      fireEvent.click(getByRole("button", { name: "扫描识别" }));
+      await waitFor(() => {
+        assert.ok(getByText("迁移测试号"));
+      });
+
+      fireEvent.click(getByRole("button", { name: "开始迁移导入" }));
+      await waitFor(() => {
+        assert.ok(getByRole("button", { name: "转入后台继续" }));
+        assert.ok(getByRole("button", { name: "取消迁移" }));
+      });
+      // Must NOT auto-close after started: true
+      assert.equal(closeCalls, 0);
+
+      // Update live account progress via props
+      rerender(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[runningAccount]}
+            onOpenChange={(next) => {
+              if (!next) closeCalls += 1;
+            }}
+            onImported={() => {
+              importedCalls += 1;
+            }}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("48%"));
+        assert.ok(getByText("重建索引"));
+        assert.ok(getByText("正在构建全文检索索引 48%"));
+        assert.ok(getByText(/2\.0 KB\/s/));
+        assert.ok(getByText(/约 15 秒/));
+      });
+
+      // Transition to completed summary Alert
+      rerender(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[
+              {
+                ...runningAccount,
+                backup_status: TASK_STATUS.COMPLETED,
+                backup_stage: "completed",
+                backup_proc: 1,
+                backup_msg: "微备份数据迁移完成",
+                speed_bps: 0,
+                eta_ms: 0,
+              },
+            ]}
+            onOpenChange={(next) => {
+              if (!next) closeCalls += 1;
+            }}
+            onImported={() => {
+              importedCalls += 1;
+            }}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getAllByText("微备份数据迁移完成").length >= 1);
+        assert.ok(document.querySelector('[data-slot="alert-title"]')?.textContent?.includes("微备份数据迁移完成"));
+        assert.ok(importedCalls >= 2);
+      });
+      cleanup();
+
+      // Reopening while another account is actively migrating auto-enters live view & supports cancel
+      const reopenView = render(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[runningAccount]}
+            onOpenChange={() => undefined}
+            onImported={() => undefined}
+          />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(reopenView.getByText("48%"));
+        assert.ok(reopenView.getByRole("button", { name: "取消迁移" }));
+      });
+      fireEvent.click(reopenView.getByRole("button", { name: "取消迁移" }));
+      await waitFor(() => {
+        assert.equal(cancelledWxid, "wxid_mig_1");
+      });
+    } finally {
+      api.scanWxBackupFolder = origScan;
+      api.importWxBackupFolder = origImport;
+      api.cancelBackup = origCancel;
+    }
+  });
+
+  it("ImportArchiveDialog archive tab runs ?async=1 two-phase progress with SSE stage updates and completion", async () => {
+    const origImportPkg = api.importMigrationPackage;
+    const origGetImportJob = api.getImportJob;
+
+    api.importMigrationPackage = async (_file, opts) => {
+      assert.equal(opts?.async, true);
+      opts?.onProgress?.(65);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        started: true,
+        job_id: "job_arc_1",
+      };
+    };
+    api.getImportJob = async (jobId) => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      job: {
+        job_id: jobId,
+        status: "running",
+        phase: "unpacking",
+        proc: 0.15,
+        msg: "正在解压迁移包...",
+      },
+    });
+
+    try {
+      const { getByRole, getByText } = render(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[]}
+            onOpenChange={() => undefined}
+            onImported={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      const archiveTabTrigger = getByRole("tab", { name: /兰言迁移包/ });
+      fireEvent.pointerDown(archiveTabTrigger, { button: 0, ctrlKey: false });
+      fireEvent.mouseDown(archiveTabTrigger);
+      fireEvent.click(archiveTabTrigger);
+
+      const fileInput = await waitFor(() => {
+        const el = document.body.querySelector('input[type="file"]') as HTMLInputElement | null;
+        assert.ok(el);
+        return el;
+      });
+      const mockFile = new File(["mock-archive"], "backup.tar.gz", { type: "application/gzip" });
+      fireEvent.change(fileInput, { target: { files: [mockFile] } });
+
+      fireEvent.click(getByRole("button", { name: "开始导入" }));
+
+      await waitFor(() => {
+        assert.ok(getByText(/阶段 2 \/ 2/));
+        assert.ok(getByText("解压迁移包"));
+        assert.ok(getByText("校验数据库"));
+        assert.ok(getByText("恢复账号数据"));
+        assert.ok(getByText("恢复媒体缓存"));
+      });
+
+      const sseEvent = new CustomEvent<ArchiveImportProgressEvent>(ARCHIVE_IMPORT_PROGRESS_EVENT, {
+        detail: {
+          job_id: "job_arc_1",
+          status: "running",
+          phase: "restoring_media",
+          proc: 0.72,
+          msg: "正在恢复媒体缓存 72/100",
+        },
+      });
+      window.dispatchEvent(sseEvent);
+
+      await waitFor(() => {
+        assert.ok(getByText("72%"));
+        assert.ok(getByText("正在恢复媒体缓存 72/100"));
+      });
+
+      const doneEvent = new CustomEvent<ArchiveImportProgressEvent>(ARCHIVE_IMPORT_PROGRESS_EVENT, {
+        detail: {
+          job_id: "job_arc_1",
+          status: "completed",
+          phase: "completed",
+          proc: 1,
+          msg: "导入完成",
+          imported: {
+            wxid: "wxid_arc_1",
+            nickname: "归档测试号",
+            sessions_count: 6,
+            messages_count: 888,
+            media_files_restored: 34,
+          },
+        },
+      });
+      window.dispatchEvent(doneEvent);
+
+      await waitFor(() => {
+        assert.ok(getByText("导入完成，可直接浏览与导出"));
+        assert.ok(getByText("归档测试号"));
+      });
+    } finally {
+      api.importMigrationPackage = origImportPkg;
+      api.getImportJob = origGetImportJob;
+    }
+  });
+
+  it("HomePage renders ETA on active backup cards and allows clicking migrating button to reopen dialog", () => {
+    let importOpened = false;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ code: 1, msg: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    try {
+      const migratingAcc: WxAccount = {
+        wxid: "wxid_home_mig",
+        nickname: "首页进度号",
+        head: "",
+        status: 0,
+        conn_state: "offline",
+        backup_status: TASK_STATUS.RUNNING,
+        backup_stage: "wxbackup_import",
+        backup_proc: 0.42,
+        backup_msg: "正在导入消息",
+        speed_bps: 1024,
+        eta_ms: 12000,
+      };
+
+      const { getByRole, getByText } = render(
+        <TooltipProvider>
+          <HomePage
+            accounts={[migratingAcc]}
+            loading={false}
+            listReady={true}
+            onRefresh={async () => undefined}
+            onStartAddAccount={() => undefined}
+            onStartBackup={() => undefined}
+            onStartRestore={() => undefined}
+            onReloginAccount={() => undefined}
+            onLogoutAccount={async () => undefined}
+            onStartImport={() => {
+              importOpened = true;
+            }}
+            onOpenChat={() => undefined}
+            onOpenDelete={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      assert.ok(getByText(/1\.0 KB\/s · 约 12 秒 · 42%/));
+      const migBtn = getByRole("button", { name: /迁移中 42%/ }) as HTMLButtonElement;
+      assert.equal(migBtn.disabled, false);
+      fireEvent.click(migBtn);
+      assert.equal(importOpened, true);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

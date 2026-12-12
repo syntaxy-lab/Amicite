@@ -36,6 +36,7 @@ import { createWechatAndAuthRoutes } from "./handlers/wechatAndAuthRoutes.js";
 import { ROUTES } from "./routes.js";
 
 const QUIET_POLL_PATHS = new Set([
+  "/api/wx/list",
   "/api/wx/status",
   "/api/wx/backup",
   "/api/wx/backup_status",

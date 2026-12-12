@@ -43,6 +43,10 @@ export interface AccountRepoContext {
   bumpDataVersion(): number;
   isBulkIngestActive?(): boolean;
   markBulkIngestDirty?(): void;
+  hasBulkLegacyShortIds?(): boolean;
+  hasBulkCanonicalIds?(): boolean;
+  markBulkLegacyShortIdSeen?(): void;
+  markBulkCanonicalIdSeen?(): void;
   getMetaNumber(key: string): number;
   setMetaNumber(key: string, val: number): void;
   buildKeywordSearchClause(

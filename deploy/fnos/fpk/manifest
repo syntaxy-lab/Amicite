@@ -1,5 +1,5 @@
 appname               = amicite
-version               = 1.1.17
+version               = 1.1.18
 display_name          = Amicite · 兰言
 desc                  = 微信聊天记录本地持久化归档与安全管理服务（内置协议网关，支持增量备份、全文检索、多格式导出与跨设备迁移）。安装前请确保已停用飞牛原生「微备份」以避免 8015/20365 端口冲突。
 platform              = all

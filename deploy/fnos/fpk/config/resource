@@ -10,13 +10,28 @@
   "data-share": {
     "shares": [
       {
-        "name": "amicite"
+        "name": "amicite",
+        "permission": {
+          "rw": [
+            "docker-amicite"
+          ]
+        }
       },
       {
-        "name": "amicite/data"
+        "name": "amicite/data",
+        "permission": {
+          "rw": [
+            "docker-amicite"
+          ]
+        }
       },
       {
-        "name": "amicite/protocol-data"
+        "name": "amicite/protocol-data",
+        "permission": {
+          "rw": [
+            "docker-amicite"
+          ]
+        }
       }
     ]
   }

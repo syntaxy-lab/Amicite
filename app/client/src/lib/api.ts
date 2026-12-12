@@ -17,6 +17,7 @@ import type {
   FilePreviewResponse,
   FolderListResponse,
   GroupMemberItem,
+  ImportArchiveJobResponse,
   ImportArchiveResponse,
   RestoreReadinessResponse,
   RestoreStatusResponse,
@@ -575,6 +576,7 @@ export const api = {
     options?: {
       wxid?: string;
       nickname?: string;
+      async?: boolean;
       onProgress?: (pct: number) => void;
     }
   ): Promise<ImportArchiveResponse> =>
@@ -582,6 +584,7 @@ export const api = {
       const query = qs({
         wxid: options?.wxid?.trim() || undefined,
         nickname: options?.nickname?.trim() || undefined,
+        async: options?.async ? "1" : undefined,
       });
       const url = query
         ? `/api/backup/import_package?${query}`
@@ -631,6 +634,11 @@ export const api = {
       xhr.send(file);
     }),
 
+  getImportJob: (jobId: string) =>
+    requestJson<ImportArchiveJobResponse>(
+      `/api/backup/import_job?${qs({ id: jobId })}`
+    ),
+
   scanWxBackupFolder: (folderPath: string) =>
     postJson<WxBackupScanResponse>("/api/backup/wxbackup/scan", {
       path: folderPath.trim(),
@@ -679,19 +687,23 @@ export const api = {
   },
 
   // ---- 运行日志 ----
-  getAppLogs: (opts?: {
-    level?: string;
-    source?: string;
-    q?: string;
-    limit?: number;
-  }) =>
+  getAppLogs: (
+    opts?: {
+      level?: string;
+      source?: string;
+      q?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) =>
     requestJson<AppLogsResponse>(
       `/api/app/logs?${qs({
         level: opts?.level,
         source: opts?.source,
         q: opts?.q,
         limit: opts?.limit,
-      })}`
+      })}`,
+      signal ? { signal } : undefined
     ),
   clearAppLogs: () => postJson<ApiBaseResponse>("/api/app/logs", { action: "clear" }),
 };

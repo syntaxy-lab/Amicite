@@ -16,6 +16,32 @@ export type AppEventPayload =
       stage: string;
       proc: number;
       msg: string;
+      session_count?: number;
+      sessions_done?: number;
+      message_count?: number;
+      added_messages?: number;
+      size_bytes?: number;
+      speed_bps?: number;
+      eta_ms?: number;
+    }
+  | {
+      type: "archive_import_progress";
+      job_id: string;
+      status: "running" | "completed" | "error";
+      phase: string;
+      proc: number;
+      msg: string;
+      wxid?: string;
+      nickname?: string;
+      imported?: {
+        wxid: string;
+        nickname: string;
+        alias?: string;
+        sessions_count: number;
+        messages_count: number;
+        media_files_restored: number;
+      };
+      error?: string;
     }
   | {
       type: "restore_progress";

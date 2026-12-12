@@ -231,14 +231,37 @@ class TarChunkQueue {
 export async function unpackTarArchiveToDir(
   tarGzPath: string,
   destDir: string,
-  opts: { directMediaCacheDir?: string } = {}
+  opts: {
+    directMediaCacheDir?: string;
+    onProgress?: (info: { bytesRead: number; totalBytes: number; extractedFiles: number }) => void;
+  } = {}
 ): Promise<{ directMediaRestored: number }> {
   const resolvedDestDir = path.resolve(destDir);
   const resolvedDirectMediaDir = opts.directMediaCacheDir
     ? path.resolve(opts.directMediaCacheDir)
     : "";
+  const totalBytes = fs.existsSync(tarGzPath) ? fs.statSync(tarGzPath).size : 0;
+  let bytesRead = 0;
+  let extractedFiles = 0;
+  let lastProgressEmitAt = 0;
+  const emitProgress = (force = false) => {
+    if (!opts.onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastProgressEmitAt < 200) return;
+    lastProgressEmitAt = now;
+    opts.onProgress({
+      bytesRead: Math.min(bytesRead, totalBytes || bytesRead),
+      totalBytes,
+      extractedFiles,
+    });
+  };
+
   const gunzip = zlib.createGunzip();
   const input = fs.createReadStream(tarGzPath, { highWaterMark: 256 * 1024 });
+  input.on("data", (chunk: Buffer | string) => {
+    bytesRead += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+    emitProgress(false);
+  });
   input.on("error", (err) => {
     gunzip.destroy(err);
   });
@@ -272,11 +295,13 @@ export async function unpackTarArchiveToDir(
       const data =
         chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks);
       fs.writeFileSync(target, data);
+      extractedFiles += 1;
       if (curIsDirectMedia) {
         directMediaRestored += 1;
       }
       curIsDirectMedia = false;
       curSkipBody = false;
+      emitProgress(false);
       return;
     }
     if (curOut) {
@@ -299,9 +324,11 @@ export async function unpackTarArchiveToDir(
           resolve();
         });
       });
+      extractedFiles += 1;
       if (countMedia) {
         directMediaRestored += 1;
       }
+      emitProgress(false);
       return;
     }
     curIsDirectMedia = false;
@@ -428,10 +455,12 @@ export async function unpackTarArchiveToDir(
           remainingBody = size;
           if (remainingBody === 0) {
             fs.writeFileSync(targetPath, Buffer.alloc(0));
+            extractedFiles += 1;
             if (curIsDirectMedia) {
               directMediaRestored += 1;
               curIsDirectMedia = false;
             }
+            emitProgress(false);
             state = remainingPad > 0 ? "pad" : "header";
           } else if (remainingBody <= SMALL_TAR_ENTRY_LIMIT) {
             curSmallTargetPath = targetPath;
@@ -464,6 +493,7 @@ export async function unpackTarArchiveToDir(
       }
     }
     await closeCurrentOut();
+    emitProgress(true);
     return { directMediaRestored };
   } catch (err) {
     curSmallTargetPath = null;

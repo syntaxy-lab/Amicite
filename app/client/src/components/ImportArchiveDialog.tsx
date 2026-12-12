@@ -1,12 +1,14 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   FileArchive,
   FolderOpen,
   FolderSearch,
   HardDriveDownload,
   Loader2,
+  Square,
   Upload,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -29,21 +31,95 @@ import { Progress } from "@/components/ui/progress";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, formatBytes, formatUnixTime } from "@/lib/api";
+import { ARCHIVE_IMPORT_PROGRESS_EVENT } from "@/hooks/useAppEnvironment";
+import { api, formatBytes, formatEta, formatUnixTime } from "@/lib/api";
+import { TASK_STATUS } from "@/lib/constants";
 import type {
+  ArchiveImportJob,
+  ArchiveImportPhase,
+  ArchiveImportProgressEvent,
   ImportArchiveResult,
+  WxAccount,
   WxBackupImportResponse,
   WxBackupScanAccount,
 } from "@/types/amicite";
 
 interface ImportArchiveDialogProps {
   open: boolean;
+  accounts?: WxAccount[];
   onOpenChange: (open: boolean) => void;
   onImported: (result?: ImportArchiveResult) => Promise<void> | void;
 }
 
+interface TrackedWxBackupTarget {
+  wxid: string;
+  nickname: string;
+  messages_count: number;
+}
+
+interface TargetSnapshot {
+  status: number;
+  stage: string;
+  proc: number;
+  msg: string;
+  sessions_count: number;
+  messages_count: number;
+  speed_bps: number;
+  eta_ms: number;
+  sawRunning: boolean;
+}
+
+const ARCHIVE_STAGE_STEPS: Array<{
+  key: string;
+  label: string;
+  phases: ArchiveImportPhase[];
+}> = [
+  { key: "unpacking", label: "解压迁移包", phases: ["unpacking"] },
+  { key: "validating", label: "校验数据库", phases: ["validating"] },
+  { key: "restoring_db", label: "恢复账号数据", phases: ["restoring_db"] },
+  { key: "restoring_media", label: "恢复媒体缓存", phases: ["restoring_media"] },
+  { key: "completed", label: "完成", phases: ["finalizing", "completed"] },
+];
+
+function getWxBackupPhaseLabel(snapshot: TargetSnapshot): string {
+  if (snapshot.status === TASK_STATUS.COMPLETED) return "已完成";
+  if (snapshot.status === TASK_STATUS.ERROR) return "迁移失败";
+  if (snapshot.status === TASK_STATUS.CANCELLED) return "已取消";
+  const msg = snapshot.msg || "";
+  if (msg.includes("索引") || msg.includes("FTS")) return "重建索引";
+  if (msg.includes("媒体") || msg.includes("复制") || msg.includes("扫描")) return "整理媒体";
+  if (msg.includes("消息") || msg.includes("会话")) return "导入消息";
+  if (msg.includes("准备") || msg.includes("队列")) return "准备队列";
+  return "正在迁移";
+}
+
+function getArchivePhaseLabel(phase: ArchiveImportPhase): string {
+  switch (phase) {
+    case "unpacking":
+      return "解压迁移包";
+    case "validating":
+      return "校验数据库";
+    case "restoring_db":
+      return "恢复账号数据";
+    case "restoring_media":
+      return "恢复媒体缓存";
+    case "finalizing":
+      return "收尾完成";
+    case "completed":
+      return "完成";
+    case "error":
+      return "导入失败";
+  }
+}
+
+function getArchiveStageIndex(phase: ArchiveImportPhase): number {
+  const idx = ARCHIVE_STAGE_STEPS.findIndex((step) => step.phases.includes(phase));
+  return idx >= 0 ? idx : 0;
+}
+
 export function ImportArchiveDialog({
   open,
+  accounts = [],
   onOpenChange,
   onImported,
 }: ImportArchiveDialogProps) {
@@ -62,6 +138,10 @@ export function ImportArchiveDialog({
   const [migrating, setMigrating] = useState(false);
   const [migrateError, setMigrateError] = useState("");
   const [migrateResult, setMigrateResult] = useState<WxBackupImportResponse | null>(null);
+  const [trackedTargets, setTrackedTargets] = useState<TrackedWxBackupTarget[]>([]);
+  const [targetSnapshots, setTargetSnapshots] = useState<Record<string, TargetSnapshot>>({});
+  const [cancellingWxids, setCancellingWxids] = useState<Record<string, boolean>>({});
+  const notifiedWxBackupCompletionRef = useRef(false);
 
   // ---- Tab 2: 兰言迁移包 / .db ----
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -71,13 +151,299 @@ export function ImportArchiveDialog({
   const [nicknameOverride, setNicknameOverride] = useState("");
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
+  const [archiveJobId, setArchiveJobId] = useState<string | null>(null);
+  const [archiveJob, setArchiveJob] = useState<ArchiveImportJob | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [result, setResult] = useState<ImportArchiveResult | null>(null);
+  const handledArchiveJobsRef = useRef<Set<string>>(new Set());
+  const prevOpenRef = useRef(open);
 
   const isRawDbFile = Boolean(
     selectedFile && !/\.(tar\.gz|tgz)$/i.test(selectedFile.name)
   );
-  const isBusy = uploading || migrating || scanning;
+
+  const activeWxBackupAccounts = useMemo(
+    () =>
+      accounts.filter(
+        (acc) =>
+          acc.backup_status === TASK_STATUS.RUNNING &&
+          acc.backup_stage === "wxbackup_import"
+      ),
+    [accounts]
+  );
+
+  // Sync live account updates into tracked target snapshots
+  useEffect(() => {
+    if (trackedTargets.length === 0) return;
+    setTargetSnapshots((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const target of trackedTargets) {
+        const acc = accounts.find((a) => a.wxid === target.wxid);
+        if (!acc) continue;
+        const cur = prev[target.wxid];
+        const isLiveWxBackup =
+          acc.backup_status === TASK_STATUS.RUNNING &&
+          acc.backup_stage === "wxbackup_import";
+        const sawRunning = Boolean(cur?.sawRunning) || isLiveWxBackup;
+        const isTerminalFromBackend =
+          sawRunning ||
+          acc.backup_status === TASK_STATUS.ERROR ||
+          acc.backup_status === TASK_STATUS.CANCELLED ||
+          (acc.backup_status === TASK_STATUS.COMPLETED &&
+            acc.backup_msg === "微备份数据迁移完成");
+
+        if (!isLiveWxBackup && !isTerminalFromBackend) {
+          continue;
+        }
+
+        const nextSnap: TargetSnapshot = {
+          status: acc.backup_status ?? TASK_STATUS.RUNNING,
+          stage: acc.backup_stage || "wxbackup_import",
+          proc:
+            acc.backup_status === TASK_STATUS.COMPLETED
+              ? 1
+              : acc.backup_proc ?? cur?.proc ?? 0,
+          msg: acc.backup_msg || cur?.msg || "正在迁移微备份数据...",
+          sessions_count: acc.backup_sessions_count ?? cur?.sessions_count ?? 0,
+          messages_count:
+            acc.backup_messages_count ?? cur?.messages_count ?? target.messages_count ?? 0,
+          speed_bps: acc.speed_bps ?? 0,
+          eta_ms: acc.eta_ms ?? 0,
+          sawRunning,
+        };
+
+        if (
+          !cur ||
+          cur.status !== nextSnap.status ||
+          cur.stage !== nextSnap.stage ||
+          cur.proc !== nextSnap.proc ||
+          cur.msg !== nextSnap.msg ||
+          cur.sessions_count !== nextSnap.sessions_count ||
+          cur.messages_count !== nextSnap.messages_count ||
+          cur.speed_bps !== nextSnap.speed_bps ||
+          cur.eta_ms !== nextSnap.eta_ms ||
+          cur.sawRunning !== nextSnap.sawRunning
+        ) {
+          next[target.wxid] = nextSnap;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [accounts, trackedTargets]);
+
+  // Auto-attach to active wxbackup migration when dialog opens
+  useEffect(() => {
+    if (!open) return;
+    if (trackedTargets.length > 0) return;
+    if (activeWxBackupAccounts.length === 0) return;
+
+    setActiveTab("wxbackup");
+    setMigrateError("");
+    setMigrateResult(null);
+    notifiedWxBackupCompletionRef.current = false;
+    setTrackedTargets(
+      activeWxBackupAccounts.map((acc) => ({
+        wxid: acc.wxid,
+        nickname: acc.nickname || acc.wxid,
+        messages_count: acc.backup_messages_count ?? 0,
+      }))
+    );
+    const initial: Record<string, TargetSnapshot> = {};
+    for (const acc of activeWxBackupAccounts) {
+      initial[acc.wxid] = {
+        status: acc.backup_status ?? TASK_STATUS.RUNNING,
+        stage: acc.backup_stage || "wxbackup_import",
+        proc: acc.backup_proc ?? 0,
+        msg: acc.backup_msg || "正在迁移微备份数据...",
+        sessions_count: acc.backup_sessions_count ?? 0,
+        messages_count: acc.backup_messages_count ?? 0,
+        speed_bps: acc.speed_bps ?? 0,
+        eta_ms: acc.eta_ms ?? 0,
+        sawRunning: true,
+      };
+    }
+    setTargetSnapshots(initial);
+  }, [open, activeWxBackupAccounts, trackedTargets.length]);
+
+  const trackedRows = useMemo(
+    () =>
+      trackedTargets.map((target) => {
+        const acc = accounts.find((a) => a.wxid === target.wxid);
+        const snap = targetSnapshots[target.wxid] ?? {
+          status: TASK_STATUS.RUNNING,
+          stage: "wxbackup_import",
+          proc: 0.01,
+          msg: "正在准备微备份迁移队列...",
+          sessions_count: 0,
+          messages_count: target.messages_count,
+          speed_bps: 0,
+          eta_ms: 0,
+          sawRunning: false,
+        };
+        return {
+          wxid: target.wxid,
+          nickname: acc?.nickname || target.nickname || target.wxid,
+          snapshot: snap,
+        };
+      }),
+    [trackedTargets, accounts, targetSnapshots]
+  );
+
+  const hasRunningWxBackup =
+    trackedRows.length > 0 &&
+    trackedRows.some((row) => row.snapshot.status === TASK_STATUS.RUNNING);
+  const allWxBackupFinished =
+    trackedRows.length > 0 &&
+    trackedRows.every((row) => row.snapshot.status !== TASK_STATUS.RUNNING);
+  const wxBackupErrorRows = trackedRows.filter(
+    (row) => row.snapshot.status === TASK_STATUS.ERROR
+  );
+  const wxBackupCancelledRows = trackedRows.filter(
+    (row) => row.snapshot.status === TASK_STATUS.CANCELLED
+  );
+  const wxBackupCompletedRows = trackedRows.filter(
+    (row) => row.snapshot.status === TASK_STATUS.COMPLETED
+  );
+
+  useEffect(() => {
+    if (
+      allWxBackupFinished &&
+      wxBackupErrorRows.length === 0 &&
+      wxBackupCancelledRows.length === 0 &&
+      wxBackupCompletedRows.length > 0 &&
+      !notifiedWxBackupCompletionRef.current
+    ) {
+      notifiedWxBackupCompletionRef.current = true;
+      void Promise.resolve(onImported());
+    }
+  }, [
+    allWxBackupFinished,
+    wxBackupErrorRows.length,
+    wxBackupCancelledRows.length,
+    wxBackupCompletedRows.length,
+    onImported,
+  ]);
+
+  const isArchiveServerRunning = Boolean(
+    archiveJobId && archiveJob?.status === "running"
+  );
+
+  // If a background task finished while the dialog was closed, reset stale completed/error views upon reopen
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!wasOpen && open) {
+      if (trackedTargets.length > 0 && !hasRunningWxBackup && activeWxBackupAccounts.length === 0) {
+        setTrackedTargets([]);
+        setTargetSnapshots({});
+        setMigrateResult(null);
+        setMigrateError("");
+      }
+      if (archiveJob && archiveJob.status !== "running") {
+        setArchiveJobId(null);
+        setArchiveJob(null);
+        setSelectedFile(null);
+        setUploadPct(0);
+        setErrorMsg("");
+        setResult(null);
+      }
+    }
+  }, [
+    open,
+    trackedTargets.length,
+    hasRunningWxBackup,
+    activeWxBackupAccounts.length,
+    archiveJob,
+  ]);
+  const isBusy = uploading || isArchiveServerRunning || migrating || hasRunningWxBackup || scanning;
+
+  const applyArchiveJobUpdate = useCallback(
+    (job: ArchiveImportJob) => {
+      setArchiveJob((prev) => {
+        if (prev && prev.job_id === job.job_id) {
+          if (prev.status === "completed" || prev.status === "error") {
+            return prev;
+          }
+          if (
+            job.status === "running" &&
+            typeof prev.proc === "number" &&
+            typeof job.proc === "number" &&
+            job.proc < prev.proc &&
+            (job.updated_at ?? 0) <= (prev.updated_at ?? 0)
+          ) {
+            return prev;
+          }
+        }
+        return job;
+      });
+
+      if (job.status === "completed") {
+        if (!handledArchiveJobsRef.current.has(job.job_id)) {
+          handledArchiveJobsRef.current.add(job.job_id);
+          if (job.imported) {
+            setResult(job.imported);
+            toast.success(`已导入账号 ${job.imported.nickname || job.imported.wxid}`);
+            void Promise.resolve(onImported(job.imported));
+          } else {
+            toast.success(job.msg || "导入完成");
+            void Promise.resolve(onImported());
+          }
+        }
+      } else if (job.status === "error") {
+        if (!handledArchiveJobsRef.current.has(job.job_id)) {
+          handledArchiveJobsRef.current.add(job.job_id);
+          const msg = job.error || job.msg || "导入备份失败";
+          setErrorMsg(msg);
+          toast.error(msg);
+        }
+      }
+    },
+    [onImported]
+  );
+
+  // Listen to archive_import_progress SSE + 1s fallback poll on /api/backup/import_job
+  useEffect(() => {
+    if (!archiveJobId || archiveJob?.status !== "running") return;
+
+    let cancelled = false;
+    let pollTimer: number | null = null;
+
+    const handleSseProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<ArchiveImportProgressEvent>).detail;
+      if (!detail || detail.job_id !== archiveJobId) return;
+      applyArchiveJobUpdate(detail);
+    };
+
+    window.addEventListener(ARCHIVE_IMPORT_PROGRESS_EVENT, handleSseProgress);
+
+    const pollJob = async () => {
+      try {
+        const res = await api.getImportJob(archiveJobId);
+        if (cancelled) return;
+        if (res.code === 1 && res.job) {
+          applyArchiveJobUpdate(res.job);
+          if (res.job.status === "completed" || res.job.status === "error") {
+            return;
+          }
+        }
+      } catch {
+        // ignore transient polling error
+      }
+      if (!cancelled) {
+        pollTimer = window.setTimeout(pollJob, 1000);
+      }
+    };
+
+    pollTimer = window.setTimeout(pollJob, 1000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(ARCHIVE_IMPORT_PROGRESS_EVENT, handleSseProgress);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+    };
+  }, [archiveJobId, archiveJob?.status, applyArchiveJobUpdate]);
 
   const resetState = () => {
     setActiveTab("wxbackup");
@@ -93,6 +459,10 @@ export function ImportArchiveDialog({
     setMigrating(false);
     setMigrateError("");
     setMigrateResult(null);
+    setTrackedTargets([]);
+    setTargetSnapshots({});
+    setCancellingWxids({});
+    notifiedWxBackupCompletionRef.current = false;
 
     setSelectedFile(null);
     setDragOver(false);
@@ -100,16 +470,27 @@ export function ImportArchiveDialog({
     setNicknameOverride("");
     setUploading(false);
     setUploadPct(0);
+    setArchiveJobId(null);
+    setArchiveJob(null);
     setErrorMsg("");
     setResult(null);
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
     if ((uploading || migrating) && !nextOpen) return;
-    if (!nextOpen) {
+    if (!nextOpen && !hasRunningWxBackup && !isArchiveServerRunning) {
       resetState();
     }
     onOpenChange(nextOpen);
+  };
+
+  const handleBackgroundContinue = () => {
+    toast.info("已转入后台继续", {
+      description: hasRunningWxBackup
+        ? "可在「我的账号」卡片查看实时进度，或再次点击进度按钮回来管理。"
+        : "服务端正在后台处理迁移包，完成后将自动更新账号列表。",
+    });
+    onOpenChange(false);
   };
 
   const handleScanFolder = async (overridePath?: string) => {
@@ -166,6 +547,7 @@ export function ImportArchiveDialog({
     }
     setMigrating(true);
     setMigrateError("");
+    notifiedWxBackupCompletionRef.current = false;
     try {
       const res = await api.importWxBackupFolder({
         path: target,
@@ -177,12 +559,39 @@ export function ImportArchiveDialog({
         throw new Error(res.msg || "微备份数据迁移失败");
       }
       if (res.started) {
-        await Promise.resolve(onImported());
-        toast.info("已转入后台迁移", {
-          description: "可在「我的账号」卡片查看实时进度，期间可自由使用其他功能。",
-        });
-        resetState();
-        onOpenChange(false);
+        const targets: TrackedWxBackupTarget[] =
+          res.targets && res.targets.length > 0
+            ? res.targets.map((t) => ({
+                wxid: t.wxid,
+                nickname: t.nickname || t.wxid,
+                messages_count: t.messages_count ?? 0,
+              }))
+            : selectedWxids.map((wxid) => {
+                const found = scannedAccounts.find((a) => a.wxid === wxid);
+                return {
+                  wxid,
+                  nickname: found?.nickname || wxid,
+                  messages_count: found?.messages_count ?? 0,
+                };
+              });
+
+        const initialSnapshots: Record<string, TargetSnapshot> = {};
+        for (const t of targets) {
+          initialSnapshots[t.wxid] = {
+            status: TASK_STATUS.RUNNING,
+            stage: "wxbackup_import",
+            proc: 0.01,
+            msg: "微备份迁移：正在准备任务队列...",
+            sessions_count: 0,
+            messages_count: t.messages_count,
+            speed_bps: 0,
+            eta_ms: 0,
+            sawRunning: false,
+          };
+        }
+        setTargetSnapshots(initialSnapshots);
+        setTrackedTargets(targets);
+        void Promise.resolve(onImported());
         return;
       }
       setMigrateResult(res);
@@ -200,12 +609,61 @@ export function ImportArchiveDialog({
     }
   };
 
+  const handleCancelWxBackup = async (targetWxids?: string[]) => {
+    const wxidsToCancel =
+      targetWxids && targetWxids.length > 0
+        ? targetWxids
+        : trackedRows
+            .filter((row) => row.snapshot.status === TASK_STATUS.RUNNING)
+            .map((row) => row.wxid);
+
+    if (wxidsToCancel.length === 0) return;
+    setCancellingWxids((prev) => {
+      const next = { ...prev };
+      for (const id of wxidsToCancel) next[id] = true;
+      return next;
+    });
+    try {
+      await Promise.all(
+        wxidsToCancel.map(async (wxid) => {
+          const res = await api.cancelBackup(wxid);
+          setTargetSnapshots((prev) => {
+            const cur = prev[wxid];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [wxid]: {
+                ...cur,
+                status: res.state?.status ?? TASK_STATUS.CANCELLED,
+                msg: res.state?.msg || res.msg || "迁移已取消",
+                speed_bps: 0,
+                eta_ms: 0,
+              },
+            };
+          });
+        })
+      );
+      toast.info("已发送取消迁移请求");
+      void Promise.resolve(onImported());
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "取消迁移失败");
+    } finally {
+      setCancellingWxids((prev) => {
+        const next = { ...prev };
+        for (const id of wxidsToCancel) delete next[id];
+        return next;
+      });
+    }
+  };
+
   const handlePickFile = (file: File | undefined) => {
     if (!file) return;
     setSelectedFile(file);
     setErrorMsg("");
     setResult(null);
     setUploadPct(0);
+    setArchiveJobId(null);
+    setArchiveJob(null);
   };
 
   const handleStartArchiveImport = async () => {
@@ -217,13 +675,32 @@ export function ImportArchiveDialog({
     setUploading(true);
     setUploadPct(0);
     setErrorMsg("");
+    setResult(null);
+    setArchiveJobId(null);
+    setArchiveJob(null);
     try {
       const res = await api.importMigrationPackage(selectedFile, {
         wxid: isRawDbFile ? wxidOverride.trim() || undefined : undefined,
         nickname: isRawDbFile ? nicknameOverride.trim() || undefined : undefined,
+        async: true,
         onProgress: (pct) => setUploadPct(pct),
       });
-      if (res.code !== 1 || !res.imported) {
+      if (res.code !== 1) {
+        throw new Error(res.msg || "导入备份失败");
+      }
+      if (res.started && res.job_id) {
+        setUploadPct(100);
+        setArchiveJobId(res.job_id);
+        setArchiveJob({
+          job_id: res.job_id,
+          status: "running",
+          phase: "unpacking",
+          proc: 0.02,
+          msg: "文件上传完成，正在服务端解包与校验...",
+        });
+        return;
+      }
+      if (!res.imported) {
         throw new Error(res.msg || "导入备份失败");
       }
       setResult(res.imported);
@@ -237,6 +714,12 @@ export function ImportArchiveDialog({
       setUploading(false);
     }
   };
+
+  const inLiveWxBackupView = trackedRows.length > 0 && !migrateResult;
+  const archiveStageIndex = archiveJob ? getArchiveStageIndex(archiveJob.phase) : 0;
+  const archiveServerPct = archiveJob
+    ? Math.max(0, Math.min(100, Math.round((archiveJob.proc ?? 0) * 100)))
+    : 0;
 
   return (
     <>
@@ -260,235 +743,384 @@ export function ImportArchiveDialog({
             className="space-y-3"
           >
             <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="wxbackup" disabled={uploading || migrating}>
+              <TabsTrigger
+                value="wxbackup"
+                disabled={uploading || isArchiveServerRunning || migrating}
+              >
                 <FolderSearch className="size-3.5" />
                 微备份目录迁移
               </TabsTrigger>
-              <TabsTrigger value="archive" disabled={uploading || migrating}>
+              <TabsTrigger
+                value="archive"
+                disabled={uploading || isArchiveServerRunning || migrating || hasRunningWxBackup}
+              >
                 <FileArchive className="size-3.5" />
                 兰言迁移包 / .db
               </TabsTrigger>
             </TabsList>
 
             <TabsContent value="wxbackup" className="space-y-3.5">
-              <div className="space-y-1.5">
-                <Label htmlFor="wxbackup-folder-input" className="text-xs">
-                  原微备份文件夹路径（支持 shares、WeChatFiles 或单个 wxid 目录）
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="wxbackup-folder-input"
-                    value={folderPath}
-                    onChange={(e) => setFolderPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !isBusy) {
-                        e.preventDefault();
-                        void handleScanFolder();
-                      }
-                    }}
-                    placeholder="/protocol-shares 或 /path/to/WeChatFiles"
-                    className="font-mono text-xs"
-                    disabled={migrating || scanning}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={migrating || scanning}
-                    onClick={() => setFolderPickerOpen(true)}
-                  >
-                    <FolderOpen className="size-4" />
-                    浏览
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={migrating || scanning || !folderPath.trim()}
-                    onClick={() => void handleScanFolder()}
-                  >
-                    {scanning ? (
-                      <>
-                        <Loader2 className="size-4 animate-spin" />
-                        扫描中
-                      </>
-                    ) : (
-                      "扫描识别"
-                    )}
-                  </Button>
-                </div>
-              </div>
-
-              {scanError && (
-                <Alert variant="destructive">
-                  <AlertCircle className="size-4" />
-                  <AlertTitle>扫描失败</AlertTitle>
-                  <AlertDescription>{scanError}</AlertDescription>
-                </Alert>
-              )}
-
-              {scanHints.length > 0 && scannedAccounts.length === 0 && (
-                <Alert>
-                  <AlertCircle className="size-4" />
-                  <AlertTitle>未检测到可迁移账号</AlertTitle>
-                  <AlertDescription className="space-y-1">
-                    {scanHints.map((h) => (
-                      <p key={h}>{h}</p>
-                    ))}
-                  </AlertDescription>
-                </Alert>
-              )}
-
-              {scannedAccounts.length > 0 && !migrateResult && (
+              {inLiveWxBackupView ? (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>
-                      已识别 {scannedAccounts.length} 个账号（已选 {selectedWxids.length} 个）
-                    </span>
-                    <span className="font-mono truncate max-w-[260px]" title={scannedPath}>
-                      {scannedPath}
-                    </span>
-                  </div>
-
-                  <ScrollArea className="max-h-48 rounded-xl border p-2.5">
-                    <div className="space-y-2">
-                      {scannedAccounts.map((acc) => {
-                        const checked = selectedWxids.includes(acc.wxid);
-                        const checkboxId = `wxbackup-acc-${acc.wxid}`;
+                  <ScrollArea className="max-h-72 pr-1">
+                    <div className="space-y-2.5">
+                      {trackedRows.map((row) => {
+                        const { snapshot } = row;
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, Math.round((snapshot.proc ?? 0) * 100))
+                        );
+                        const isRowRunning = snapshot.status === TASK_STATUS.RUNNING;
+                        const isCancellingRow = Boolean(cancellingWxids[row.wxid]);
                         return (
                           <div
-                            key={acc.wxid}
-                            className="flex items-start gap-2.5 rounded-lg border bg-card p-2.5 transition-colors hover:bg-muted/30"
+                            key={row.wxid}
+                            className="rounded-xl border bg-primary/5 p-3.5 space-y-2.5"
                           >
-                            <Checkbox
-                              id={checkboxId}
-                              checked={checked}
-                              disabled={migrating}
-                              onCheckedChange={(v) => toggleWxid(acc.wxid, v === true)}
-                              className="mt-0.5"
-                            />
-                            <Label
-                              htmlFor={checkboxId}
-                              className="flex-1 min-w-0 cursor-pointer flex flex-col items-start gap-1 font-normal"
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5 w-full">
-                                <span className="text-sm font-medium text-foreground truncate">
-                                  {acc.nickname || acc.wxid}
-                                </span>
-                                <span className="font-mono text-[11px] text-muted-foreground">
-                                  {acc.wxid}
-                                </span>
-                                {acc.already_exists && (
-                                  <Badge variant="secondary" className="text-[10px]">
-                                    增量合并（已有 {acc.existing_messages.toLocaleString()} 条）
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-semibold text-foreground truncate">
+                                    {row.nickname}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-muted-foreground">
+                                    {row.wxid}
+                                  </span>
+                                  <Badge
+                                    variant={
+                                      snapshot.status === TASK_STATUS.ERROR
+                                        ? "destructive"
+                                        : snapshot.status === TASK_STATUS.COMPLETED
+                                        ? "default"
+                                        : "secondary"
+                                    }
+                                    className="text-[10px]"
+                                  >
+                                    {getWxBackupPhaseLabel(snapshot)}
                                   </Badge>
+                                </div>
+                                <p className="text-xs text-muted-foreground mt-1 truncate">
+                                  {snapshot.msg}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-sm font-bold text-primary tabular-nums">
+                                  {pct}%
+                                </span>
+                                {isRowRunning && trackedRows.length > 1 && (
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={isCancellingRow}
+                                    aria-label={`取消迁移 ${row.nickname}`}
+                                    onClick={() => void handleCancelWxBackup([row.wxid])}
+                                  >
+                                    {isCancellingRow ? (
+                                      <Loader2 className="size-3 animate-spin" />
+                                    ) : (
+                                      <Square className="size-3" />
+                                    )}
+                                    取消
+                                  </Button>
                                 )}
                               </div>
-                              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-                                <span>{acc.sessions_count.toLocaleString()} 个会话</span>
-                                <span>{acc.messages_count.toLocaleString()} 条消息</span>
-                                <span>约 {formatBytes(acc.estimated_size_bytes)}</span>
-                                {(acc.has_backup_media || acc.has_migration_media) && (
-                                  <span className="text-primary">含离线媒体文件</span>
-                                )}
-                                {acc.last_msg_time > 0 && (
-                                  <span>最新 {formatUnixTime(acc.last_msg_time)}</span>
-                                )}
-                              </div>
-                            </Label>
+                            </div>
+
+                            <Progress value={pct} />
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                              <span>
+                                {snapshot.sessions_count > 0
+                                  ? `${snapshot.sessions_count.toLocaleString()} 个会话 · `
+                                  : ""}
+                                {snapshot.messages_count.toLocaleString()} 条消息
+                              </span>
+                              <span>
+                                {snapshot.speed_bps > 0
+                                  ? `${formatBytes(snapshot.speed_bps)}/s`
+                                  : ""}
+                                {snapshot.speed_bps > 0 && snapshot.eta_ms > 0 ? " · " : ""}
+                                {snapshot.eta_ms > 0 ? formatEta(snapshot.eta_ms) : ""}
+                              </span>
+                            </div>
                           </div>
                         );
                       })}
                     </div>
                   </ScrollArea>
 
-                  <div className="rounded-xl border bg-muted/20 p-3 space-y-2">
-                    <p className="text-xs font-medium text-foreground">媒体文件整理方式</p>
-                    <RadioGroup
-                      value={mediaMode}
-                      onValueChange={(v) => setMediaMode(v === "reference" ? "reference" : "copy")}
-                      disabled={migrating}
-                      className="grid gap-2"
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <RadioGroupItem value="copy" id="wxbackup-media-copy" className="mt-0.5" />
-                        <Label
-                          htmlFor="wxbackup-media-copy"
-                          className="cursor-pointer flex flex-col items-start gap-0.5 font-normal"
-                        >
-                          <span className="text-xs font-medium text-foreground">
-                            复制到兰言独立存储目录（推荐）
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            仅提取聊天图片、语音、视频和文件，自动跳过加密临时块；后续可安全删除原微备份目录
-                          </span>
-                        </Label>
-                      </div>
-                      <div className="flex items-start gap-2.5">
-                        <RadioGroupItem
-                          value="reference"
-                          id="wxbackup-media-ref"
-                          className="mt-0.5"
-                        />
-                        <Label
-                          htmlFor="wxbackup-media-ref"
-                          className="cursor-pointer flex flex-col items-start gap-0.5 font-normal"
-                        >
-                          <span className="text-xs font-medium text-foreground">
-                            原地引用原目录媒体（零拷贝省空间）
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            仅迁移消息与通讯录到兰言数据库，附件继续直接读取原文件夹（适合大容量 NAS 原地挂载）
-                          </span>
-                        </Label>
-                      </div>
-                    </RadioGroup>
-                  </div>
+                  {allWxBackupFinished &&
+                    wxBackupErrorRows.length === 0 &&
+                    wxBackupCancelledRows.length === 0 &&
+                    wxBackupCompletedRows.length > 0 && (
+                      <Alert variant="success">
+                        <CheckCircle2 className="size-4" />
+                        <AlertTitle>微备份数据迁移完成</AlertTitle>
+                        <AlertDescription className="space-y-1">
+                          {wxBackupCompletedRows.map((row) => (
+                            <p key={row.wxid} className="text-xs tabular-nums">
+                              <strong className="text-foreground">{row.nickname}</strong>{" "}
+                              <span className="font-mono text-muted-foreground">
+                                ({row.wxid})
+                              </span>
+                              ：共{" "}
+                              {row.snapshot.sessions_count.toLocaleString()} 个会话、
+                              {row.snapshot.messages_count.toLocaleString()} 条消息
+                            </p>
+                          ))}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+
+                  {wxBackupErrorRows.length > 0 && (
+                    <Alert variant="destructive">
+                      <AlertCircle className="size-4" />
+                      <AlertTitle>迁移未成功</AlertTitle>
+                      <AlertDescription className="space-y-1 text-xs">
+                        {wxBackupErrorRows.map((row) => (
+                          <p key={row.wxid}>
+                            {row.nickname}：{row.snapshot.msg}
+                          </p>
+                        ))}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  {allWxBackupFinished &&
+                    wxBackupErrorRows.length === 0 &&
+                    wxBackupCancelledRows.length > 0 && (
+                      <Alert variant="warning">
+                        <AlertCircle className="size-4" />
+                        <AlertTitle>迁移已取消</AlertTitle>
+                        <AlertDescription className="text-xs">
+                          已取消当前微备份迁移任务，已完成写入的数据已安全保留。
+                        </AlertDescription>
+                      </Alert>
+                    )}
                 </div>
-              )}
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wxbackup-folder-input" className="text-xs">
+                      原微备份文件夹路径（支持 shares、WeChatFiles 或单个 wxid 目录）
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="wxbackup-folder-input"
+                        value={folderPath}
+                        onChange={(e) => setFolderPath(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !isBusy) {
+                            e.preventDefault();
+                            void handleScanFolder();
+                          }
+                        }}
+                        placeholder="/protocol-shares 或 /path/to/WeChatFiles"
+                        className="font-mono text-xs"
+                        disabled={migrating || scanning}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={migrating || scanning}
+                        onClick={() => setFolderPickerOpen(true)}
+                      >
+                        <FolderOpen className="size-4" />
+                        浏览
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={migrating || scanning || !folderPath.trim()}
+                        onClick={() => void handleScanFolder()}
+                      >
+                        {scanning ? (
+                          <>
+                            <Loader2 className="size-4 animate-spin" />
+                            扫描中
+                          </>
+                        ) : (
+                          "扫描识别"
+                        )}
+                      </Button>
+                    </div>
+                  </div>
 
-              {migrating && (
-                <Alert variant="info">
-                  <Loader2 className="size-4 animate-spin" />
-                  <AlertTitle>正在读取、解密并重建索引...</AlertTitle>
-                  <AlertDescription>
-                    正在解析微备份消息内容、整理联系人与媒体资源并构建全文检索索引，数据较多时请稍候。
-                  </AlertDescription>
-                </Alert>
-              )}
+                  {scanError && (
+                    <Alert variant="destructive">
+                      <AlertCircle className="size-4" />
+                      <AlertTitle>扫描失败</AlertTitle>
+                      <AlertDescription>{scanError}</AlertDescription>
+                    </Alert>
+                  )}
 
-              {migrateError && (
-                <Alert variant="destructive">
-                  <AlertCircle className="size-4" />
-                  <AlertTitle>迁移未成功</AlertTitle>
-                  <AlertDescription>{migrateError}</AlertDescription>
-                </Alert>
-              )}
+                  {scanHints.length > 0 && scannedAccounts.length === 0 && (
+                    <Alert>
+                      <AlertCircle className="size-4" />
+                      <AlertTitle>未检测到可迁移账号</AlertTitle>
+                      <AlertDescription className="space-y-1">
+                        {scanHints.map((h) => (
+                          <p key={h}>{h}</p>
+                        ))}
+                      </AlertDescription>
+                    </Alert>
+                  )}
 
-              {migrateResult && (
-                <Alert variant="success">
-                  <CheckCircle2 className="size-4" />
-                  <AlertTitle>微备份数据迁移完成</AlertTitle>
-                  <AlertDescription className="space-y-1.5">
-                    {(migrateResult.accounts ?? []).map((acc) => (
-                      <div key={acc.wxid} className="text-xs space-y-0.5">
-                        <p>
-                          账号：<strong className="text-foreground">{acc.nickname}</strong>{" "}
-                          <span className="font-mono text-muted-foreground">({acc.wxid})</span>
-                        </p>
-                        <p className="tabular-nums text-muted-foreground">
-                          共 {acc.sessions_count.toLocaleString()} 个会话、
-                          {acc.messages_count.toLocaleString()} 条消息（本次新增{" "}
-                          {acc.added_messages.toLocaleString()} 条
-                          {acc.media_files_copied > 0
-                            ? `，复制 ${acc.media_files_copied.toLocaleString()} 个媒体文件`
-                            : acc.media_mode === "reference"
-                            ? "，已关联原目录媒体"
-                            : ""}
-                          ）
-                        </p>
+                  {scannedAccounts.length > 0 && !migrateResult && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span>
+                          已识别 {scannedAccounts.length} 个账号（已选 {selectedWxids.length} 个）
+                        </span>
+                        <span className="font-mono truncate max-w-[260px]" title={scannedPath}>
+                          {scannedPath}
+                        </span>
                       </div>
-                    ))}
-                  </AlertDescription>
-                </Alert>
+
+                      <ScrollArea className="max-h-48 rounded-xl border p-2.5">
+                        <div className="space-y-2">
+                          {scannedAccounts.map((acc) => {
+                            const checked = selectedWxids.includes(acc.wxid);
+                            const checkboxId = `wxbackup-acc-${acc.wxid}`;
+                            return (
+                              <div
+                                key={acc.wxid}
+                                className="flex items-start gap-2.5 rounded-lg border bg-card p-2.5 transition-colors hover:bg-muted/30"
+                              >
+                                <Checkbox
+                                  id={checkboxId}
+                                  checked={checked}
+                                  disabled={migrating}
+                                  onCheckedChange={(v) => toggleWxid(acc.wxid, v === true)}
+                                  className="mt-0.5"
+                                />
+                                <Label
+                                  htmlFor={checkboxId}
+                                  className="flex-1 min-w-0 cursor-pointer flex flex-col items-start gap-1 font-normal"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5 w-full">
+                                    <span className="text-sm font-medium text-foreground truncate">
+                                      {acc.nickname || acc.wxid}
+                                    </span>
+                                    <span className="font-mono text-[11px] text-muted-foreground">
+                                      {acc.wxid}
+                                    </span>
+                                    {acc.already_exists && (
+                                      <Badge variant="secondary" className="text-[10px]">
+                                        增量合并（已有 {acc.existing_messages.toLocaleString()} 条）
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+                                    <span>{acc.sessions_count.toLocaleString()} 个会话</span>
+                                    <span>{acc.messages_count.toLocaleString()} 条消息</span>
+                                    <span>约 {formatBytes(acc.estimated_size_bytes)}</span>
+                                    {(acc.has_backup_media || acc.has_migration_media) && (
+                                      <span className="text-primary">含离线媒体文件</span>
+                                    )}
+                                    {acc.last_msg_time > 0 && (
+                                      <span>最新 {formatUnixTime(acc.last_msg_time)}</span>
+                                    )}
+                                  </div>
+                                </Label>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </ScrollArea>
+
+                      <div className="rounded-xl border bg-muted/20 p-3 space-y-2">
+                        <p className="text-xs font-medium text-foreground">媒体文件整理方式</p>
+                        <RadioGroup
+                          value={mediaMode}
+                          onValueChange={(v) => setMediaMode(v === "reference" ? "reference" : "copy")}
+                          disabled={migrating}
+                          className="grid gap-2"
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <RadioGroupItem value="copy" id="wxbackup-media-copy" className="mt-0.5" />
+                            <Label
+                              htmlFor="wxbackup-media-copy"
+                              className="cursor-pointer flex flex-col items-start gap-0.5 font-normal"
+                            >
+                              <span className="text-xs font-medium text-foreground">
+                                复制到兰言独立存储目录（推荐）
+                              </span>
+                              <span className="text-[11px] text-muted-foreground">
+                                仅提取聊天图片、语音、视频和文件，自动跳过加密临时块；后续可安全删除原微备份目录
+                              </span>
+                            </Label>
+                          </div>
+                          <div className="flex items-start gap-2.5">
+                            <RadioGroupItem
+                              value="reference"
+                              id="wxbackup-media-ref"
+                              className="mt-0.5"
+                            />
+                            <Label
+                              htmlFor="wxbackup-media-ref"
+                              className="cursor-pointer flex flex-col items-start gap-0.5 font-normal"
+                            >
+                              <span className="text-xs font-medium text-foreground">
+                                原地引用原目录媒体（零拷贝省空间）
+                              </span>
+                              <span className="text-[11px] text-muted-foreground">
+                                仅迁移消息与通讯录到兰言数据库，附件继续直接读取原文件夹（适合大容量 NAS 原地挂载）
+                              </span>
+                            </Label>
+                          </div>
+                        </RadioGroup>
+                      </div>
+                    </div>
+                  )}
+
+                  {migrating && (
+                    <Alert variant="info">
+                      <Loader2 className="size-4 animate-spin" />
+                      <AlertTitle>正在提交微备份迁移任务...</AlertTitle>
+                      <AlertDescription>
+                        正在校验目录与初始化迁移队列，请稍候。
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  {migrateError && (
+                    <Alert variant="destructive">
+                      <AlertCircle className="size-4" />
+                      <AlertTitle>迁移未成功</AlertTitle>
+                      <AlertDescription>{migrateError}</AlertDescription>
+                    </Alert>
+                  )}
+
+                  {migrateResult && (
+                    <Alert variant="success">
+                      <CheckCircle2 className="size-4" />
+                      <AlertTitle>微备份数据迁移完成</AlertTitle>
+                      <AlertDescription className="space-y-1.5">
+                        {(migrateResult.accounts ?? []).map((acc) => (
+                          <div key={acc.wxid} className="text-xs space-y-0.5">
+                            <p>
+                              账号：<strong className="text-foreground">{acc.nickname}</strong>{" "}
+                              <span className="font-mono text-muted-foreground">({acc.wxid})</span>
+                            </p>
+                            <p className="tabular-nums text-muted-foreground">
+                              共 {acc.sessions_count.toLocaleString()} 个会话、
+                              {acc.messages_count.toLocaleString()} 条消息（本次新增{" "}
+                              {acc.added_messages.toLocaleString()} 条
+                              {acc.media_files_copied > 0
+                                ? `，复制 ${acc.media_files_copied.toLocaleString()} 个媒体文件`
+                                : acc.media_mode === "reference"
+                                ? "，已关联原目录媒体"
+                                : ""}
+                              ）
+                            </p>
+                          </div>
+                        ))}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                </>
               )}
             </TabsContent>
 
@@ -507,22 +1139,22 @@ export function ImportArchiveDialog({
               <div
                 role="button"
                 tabIndex={0}
-                onClick={() => !uploading && inputRef.current?.click()}
+                onClick={() => !uploading && !isArchiveServerRunning && inputRef.current?.click()}
                 onKeyDown={(e) => {
-                  if ((e.key === "Enter" || e.key === " ") && !uploading) {
+                  if ((e.key === "Enter" || e.key === " ") && !uploading && !isArchiveServerRunning) {
                     e.preventDefault();
                     inputRef.current?.click();
                   }
                 }}
                 onDragOver={(e) => {
                   e.preventDefault();
-                  if (!uploading) setDragOver(true);
+                  if (!uploading && !isArchiveServerRunning) setDragOver(true);
                 }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOver(false);
-                  if (!uploading) {
+                  if (!uploading && !isArchiveServerRunning) {
                     handlePickFile(e.dataTransfer.files?.[0]);
                   }
                 }}
@@ -530,7 +1162,11 @@ export function ImportArchiveDialog({
                   dragOver
                     ? "border-primary bg-primary/5"
                     : "border-border bg-muted/20 hover:bg-muted/40"
-                } ${uploading ? "pointer-events-none opacity-60" : "cursor-pointer"}`}
+                } ${
+                  uploading || isArchiveServerRunning
+                    ? "pointer-events-none opacity-60"
+                    : "cursor-pointer"
+                }`}
               >
                 <div className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
                   <Upload className="size-5" />
@@ -560,7 +1196,7 @@ export function ImportArchiveDialog({
                 )}
               </div>
 
-              {isRawDbFile && !result && (
+              {isRawDbFile && !result && !isArchiveServerRunning && (
                 <div className="rounded-xl border bg-muted/20 p-3.5 space-y-3">
                   <p className="text-xs text-muted-foreground">
                     导入原始 <span className="font-mono">.db</span>{" "}
@@ -577,7 +1213,7 @@ export function ImportArchiveDialog({
                         onChange={(e) => setWxidOverride(e.target.value)}
                         placeholder="自动识别"
                         className="font-mono text-xs"
-                        disabled={uploading}
+                        disabled={uploading || isArchiveServerRunning}
                       />
                     </div>
                     <div className="space-y-1.5">
@@ -590,7 +1226,7 @@ export function ImportArchiveDialog({
                         onChange={(e) => setNicknameOverride(e.target.value)}
                         placeholder="自动识别"
                         className="text-xs"
-                        disabled={uploading}
+                        disabled={uploading || isArchiveServerRunning}
                       />
                     </div>
                   </div>
@@ -598,15 +1234,57 @@ export function ImportArchiveDialog({
               )}
 
               {uploading && (
-                <div className="rounded-xl border bg-primary/5 p-3.5 space-y-2">
+                <div className="rounded-xl border bg-primary/5 p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="flex items-center gap-1.5 font-medium text-primary">
                       <Loader2 className="size-3.5 animate-spin" />
-                      {uploadPct >= 100 ? "正在校验数据库并恢复索引..." : "正在上传迁移包..."}
+                      阶段 1 / 2 · 正在上传文件...
                     </span>
-                    <span className="tabular-nums text-muted-foreground">{uploadPct}%</span>
+                    <span className="tabular-nums font-semibold text-primary">{uploadPct}%</span>
                   </div>
                   <Progress value={uploadPct} />
+                </div>
+              )}
+
+              {!uploading && archiveJob && archiveJob.status === "running" && (
+                <div className="rounded-xl border bg-primary/5 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-1.5 font-medium text-primary min-w-0">
+                      <Loader2 className="size-3.5 animate-spin shrink-0" />
+                      <span className="truncate">
+                        阶段 2 / 2 · {getArchivePhaseLabel(archiveJob.phase)}
+                      </span>
+                    </span>
+                    <span className="tabular-nums font-semibold text-primary shrink-0">
+                      {archiveServerPct}%
+                    </span>
+                  </div>
+
+                  <Progress value={archiveServerPct} />
+
+                  <p className="text-xs text-muted-foreground">{archiveJob.msg}</p>
+
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {ARCHIVE_STAGE_STEPS.map((step, idx) => {
+                      const isDone = idx < archiveStageIndex;
+                      const isActive = idx === archiveStageIndex;
+                      return (
+                        <div
+                          key={step.key}
+                          className={`flex items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                            isActive
+                              ? "border-primary/40 bg-primary/10 text-primary"
+                              : isDone
+                              ? "border-border bg-muted text-foreground"
+                              : "border-border bg-background/60 text-muted-foreground"
+                          }`}
+                        >
+                          {isDone && <Check className="size-2.5 shrink-0 text-primary" />}
+                          <span className="truncate">{step.label}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -644,50 +1322,83 @@ export function ImportArchiveDialog({
           </Tabs>
 
           <DialogFooter className="gap-2 sm:justify-between">
-            <Button
-              variant="outline"
-              disabled={uploading || migrating}
-              onClick={() => handleOpenChange(false)}
-            >
-              {(activeTab === "wxbackup" ? migrateResult : result) ? "完成" : "关闭"}
-            </Button>
-
-            {activeTab === "wxbackup" && !migrateResult && (
-              <Button
-                disabled={migrating || scanning || selectedWxids.length === 0}
-                onClick={() => void handleStartWxBackupMigrate()}
-              >
-                {migrating ? (
-                  <>
+            {activeTab === "wxbackup" && hasRunningWxBackup ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="text-destructive border-destructive/30 hover:bg-destructive/10 hover:text-destructive"
+                  disabled={Object.keys(cancellingWxids).length > 0}
+                  onClick={() => void handleCancelWxBackup()}
+                >
+                  {Object.keys(cancellingWxids).length > 0 ? (
                     <Loader2 className="size-4 animate-spin" />
-                    迁移整理中...
-                  </>
-                ) : (
-                  <>
-                    <HardDriveDownload className="size-4" />
-                    开始迁移导入
-                  </>
-                )}
-              </Button>
-            )}
+                  ) : (
+                    <Square className="size-4" />
+                  )}
+                  取消迁移
+                </Button>
+                <Button type="button" onClick={handleBackgroundContinue}>
+                  转入后台继续
+                </Button>
+              </>
+            ) : activeTab === "archive" && isArchiveServerRunning ? (
+              <>
+                <div />
+                <Button type="button" onClick={handleBackgroundContinue}>
+                  转入后台继续
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={uploading || migrating}
+                  onClick={() => handleOpenChange(false)}
+                >
+                  {(activeTab === "wxbackup" ? migrateResult || allWxBackupFinished : result)
+                    ? "完成"
+                    : "关闭"}
+                </Button>
 
-            {activeTab === "archive" && !result && (
-              <Button
-                disabled={uploading || !selectedFile}
-                onClick={() => void handleStartArchiveImport()}
-              >
-                {uploading ? (
-                  <>
-                    <Loader2 className="size-4 animate-spin" />
-                    导入中...
-                  </>
-                ) : (
-                  <>
-                    <Upload className="size-4" />
-                    开始导入
-                  </>
+                {activeTab === "wxbackup" && !migrateResult && !inLiveWxBackupView && (
+                  <Button
+                    disabled={migrating || scanning || selectedWxids.length === 0}
+                    onClick={() => void handleStartWxBackupMigrate()}
+                  >
+                    {migrating ? (
+                      <>
+                        <Loader2 className="size-4 animate-spin" />
+                        提交任务中...
+                      </>
+                    ) : (
+                      <>
+                        <HardDriveDownload className="size-4" />
+                        开始迁移导入
+                      </>
+                    )}
+                  </Button>
                 )}
-              </Button>
+
+                {activeTab === "archive" && !result && !isArchiveServerRunning && (
+                  <Button
+                    disabled={uploading || !selectedFile}
+                    onClick={() => void handleStartArchiveImport()}
+                  >
+                    {uploading ? (
+                      <>
+                        <Loader2 className="size-4 animate-spin" />
+                        上传中...
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="size-4" />
+                        开始导入
+                      </>
+                    )}
+                  </Button>
+                )}
+              </>
             )}
           </DialogFooter>
         </DialogContent>

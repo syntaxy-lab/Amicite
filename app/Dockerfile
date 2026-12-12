@@ -1,21 +1,31 @@
 # 业务服务镜像：React (shadcn/ui) + Node.js + TypeScript 多阶段构建
-FROM node:26-alpine AS build
+ARG NODE_IMAGE=node:26-alpine
+FROM ${NODE_IMAGE} AS build
+ARG NPM_REGISTRY=
 WORKDIR /src
 
 # 1. 构建前端
 COPY client/package.json client/package-lock.json* ./client/
-RUN cd client && (npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund)
+RUN cd client && if [ -n "$NPM_REGISTRY" ]; then \
+      npm ci --registry="$NPM_REGISTRY" --no-audit --no-fund; \
+    else \
+      npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund; \
+    fi
 COPY client ./client
 RUN cd client && npm run build
 
 # 2. 构建后端
 COPY package.json package-lock.json* ./
-RUN npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund
+RUN if [ -n "$NPM_REGISTRY" ]; then \
+      npm ci --registry="$NPM_REGISTRY" --no-audit --no-fund; \
+    else \
+      npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund; \
+    fi
 COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:26-alpine
+FROM ${NODE_IMAGE}
 ARG APP_VERSION=
 ARG VCS_REF=dev
 ARG BUILD_DATE=unknown

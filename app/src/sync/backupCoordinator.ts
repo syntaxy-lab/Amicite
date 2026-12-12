@@ -150,7 +150,8 @@ export class BackupCoordinator {
       } else if (
         job.state.stage === "syncing" ||
         job.state.stage === "indexing" ||
-        job.state.stage === "wxbackup_import"
+        job.state.stage === "wxbackup_import" ||
+        job.state.stage === "archive_import"
       ) {
         hasLocalIngest = true;
       } else if (job.state.stage === "waiting_phone" || rp === "waiting") {
@@ -259,7 +260,7 @@ export class BackupCoordinator {
   tryStartExternalTask(
     wxid: string,
     opts: {
-      stage: "wxbackup_import";
+      stage: "wxbackup_import" | "archive_import";
       msg: string;
       sessionCount?: number;
       messageCount?: number;
@@ -455,7 +456,8 @@ export class BackupCoordinator {
       Math.round(prev.proc * 100) === Math.round(state.proc * 100) &&
       prev.sessions_done === state.sessions_done &&
       prev.added_messages === state.added_messages &&
-      prev.speed_bps === state.speed_bps
+      prev.speed_bps === state.speed_bps &&
+      prev.eta_ms === state.eta_ms
     ) {
       return;
     }
@@ -466,6 +468,13 @@ export class BackupCoordinator {
       stage: state.stage,
       proc: state.proc,
       msg: state.msg,
+      session_count: state.session_count,
+      sessions_done: state.sessions_done,
+      message_count: state.message_count,
+      added_messages: state.added_messages,
+      size_bytes: state.size_bytes,
+      speed_bps: state.speed_bps,
+      eta_ms: state.eta_ms,
     });
   }
 

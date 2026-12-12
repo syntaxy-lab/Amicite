@@ -452,6 +452,7 @@ export interface AppLogEntry {
   source: "app" | "api" | "backup";
   message: string;
   detail?: string;
+  request_id?: string;
 }
 
 export interface LiveAccountProgress {
@@ -492,8 +493,58 @@ export interface ImportArchiveResult {
   media_files_restored: number;
 }
 
+export type ArchiveImportPhase =
+  | "unpacking"
+  | "validating"
+  | "restoring_db"
+  | "restoring_media"
+  | "finalizing"
+  | "completed"
+  | "error";
+
+export type ArchiveImportJobStatus = "running" | "completed" | "error";
+
+export interface ArchiveImportJob {
+  job_id: string;
+  status: ArchiveImportJobStatus;
+  phase: ArchiveImportPhase;
+  proc: number;
+  msg: string;
+  wxid?: string;
+  nickname?: string;
+  imported?: ImportArchiveResult;
+  error?: string;
+  updated_at?: number;
+}
+
+export interface ArchiveImportProgressEvent extends ArchiveImportJob {
+  type?: "archive_import_progress";
+}
+
+export interface BackupProgressSseEvent {
+  type: "backup_progress";
+  wxid: string;
+  status: number;
+  stage: string;
+  proc: number;
+  msg: string;
+  session_count?: number;
+  sessions_done?: number;
+  message_count?: number;
+  added_messages?: number;
+  size_bytes?: number;
+  speed_bps?: number;
+  eta_ms?: number;
+}
+
 export interface ImportArchiveResponse extends ApiBaseResponse {
   imported?: ImportArchiveResult;
+  started?: boolean;
+  job_id?: string;
+}
+
+export interface ImportArchiveJobResponse extends ApiBaseResponse {
+  job: ArchiveImportJob;
 }
 
 export interface DeviceNameResponse extends ApiBaseResponse {

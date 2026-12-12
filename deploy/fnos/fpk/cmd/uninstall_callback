@@ -1,2 +1,12 @@
 #!/bin/bash
+
+# Never delete user-managed persistent data (${wizard_data_dir:-/vol1/1000/Amicite}).
+# Only remove app-managed share directory if explicitly requested on uninstall.
+if [ "${wizard_data_action:-keep}" = "delete" ]; then
+  SHARE_ROOT="/var/apps/amicite/shares/amicite"
+  if [ -d "$SHARE_ROOT" ]; then
+    rm -rf "$SHARE_ROOT" 2>/dev/null || true
+  fi
+fi
+
 exit 0

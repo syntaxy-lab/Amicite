@@ -3,6 +3,7 @@ import type { AppConfig } from "../config.js";
 import { CONTACT_TYPE } from "../constants.js";
 import type { UpsertSessionInput } from "../db/accountDb.js";
 import {
+  estimateMessageSize,
   formatSessionDisplayName,
   isDefinitePersonalWxid,
   isGroupWxid,
@@ -10,6 +11,7 @@ import {
 } from "../db/helpers.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { StoredGroupMember, StoredMessage } from "../db/types.js";
+import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
 import {
   copyWxBackupAccountMedia,
@@ -97,7 +99,8 @@ export async function importWxBackupFolder(
     throwIfImportAborted(opts.signal);
     const totalMessagesEstimate = Math.max(target.messages_count || 0, 0);
     const totalSessionsEstimate = Math.max(target.sessions_count || 0, 0);
-    const msgPhaseEnd = mediaMode === "copy" ? 0.55 : 0.95;
+    const msgPhaseEnd = mediaMode === "copy" ? 0.45 : 0.78;
+    const indexPhaseEnd = mediaMode === "copy" ? 0.6 : 0.95;
     let destWxid = resolveWxBackupTargetWxid(store, target.wxid, target.alias);
 
     opts.onProgress?.({
@@ -113,6 +116,7 @@ export async function importWxBackupFolder(
       mediaFilesTotal: 0,
       mediaFilesCopied: 0,
       speedBps: 0,
+      etaMs: 0,
     });
     await yieldToEventLoop();
 
@@ -401,8 +405,8 @@ export async function importWxBackupFolder(
         proc: 0.05,
         msg:
           totalMessagesEstimate > 0
-            ? `微备份迁移：正在解析消息与重建全文索引 (0 / ${totalMessagesEstimate.toLocaleString()} 条)`
-            : "微备份迁移：正在解析消息与重建全文索引...",
+            ? `微备份迁移：正在写入消息数据 (0 / ${totalMessagesEstimate.toLocaleString()} 条)`
+            : "微备份迁移：正在写入消息数据...",
         sessionsTotal: sessionsCountActual,
         sessionsDone: sessionsCountActual,
         messagesTotal: totalMessagesEstimate,
@@ -411,70 +415,118 @@ export async function importWxBackupFolder(
         mediaFilesTotal: 0,
         mediaFilesCopied: 0,
         speedBps: 0,
+        etaMs: 0,
       });
+
+      const msgPhaseStartAt = Date.now();
+      let processedBytes = 0;
 
       accountDb.beginBulkIngest();
       try {
-      while (true) {
-        throwIfImportAborted(opts.signal);
-        const rows = (
-          lastRowid === null
-            ? selectFirstChunk.all(BATCH_CHUNK_SIZE)
-            : selectNextChunk.all(lastRowid, BATCH_CHUNK_SIZE)
-        ) as unknown as Array<
-          WxBackupRawChatRow & { _cursor_rowid: bigint | number | string }
-        >;
-        if (rows.length === 0) break;
+        while (true) {
+          throwIfImportAborted(opts.signal);
+          const rows = (
+            lastRowid === null
+              ? selectFirstChunk.all(BATCH_CHUNK_SIZE)
+              : selectNextChunk.all(lastRowid, BATCH_CHUNK_SIZE)
+          ) as unknown as Array<
+            WxBackupRawChatRow & { _cursor_rowid: bigint | number | string }
+          >;
+          if (rows.length === 0) break;
 
-        const bySession = new Map<string, StoredMessage[]>();
-        for (const r of rows) {
-          const cursor = sqliteCursorValue(r._cursor_rowid);
-          if (cursor !== null) {
-            lastRowid = cursor;
+          const bySession = new Map<string, StoredMessage[]>();
+          for (const r of rows) {
+            const cursor = sqliteCursorValue(r._cursor_rowid);
+            if (cursor !== null) {
+              lastRowid = cursor;
+            }
+            const sessWxid = (r.session || "").trim();
+            if (!sessWxid) continue;
+            const rowForParse: WxBackupRawChatRow =
+              r.id === null || r.id === undefined ? { ...r, id: r._cursor_rowid } : r;
+            const parsed = parseWxBackupChatRow(
+              rowForParse,
+              destWxid,
+              friendsMap,
+              groupMembersMap,
+              target.wxid,
+              emojiMd5CdnMap
+            );
+            processedBytes += estimateMessageSize(parsed);
+            let list = bySession.get(sessWxid);
+            if (!list) {
+              list = [];
+              bySession.set(sessWxid, list);
+            }
+            list.push(parsed);
           }
-          const sessWxid = (r.session || "").trim();
-          if (!sessWxid) continue;
-          const rowForParse: WxBackupRawChatRow =
-            r.id === null || r.id === undefined ? { ...r, id: r._cursor_rowid } : r;
-          const parsed = parseWxBackupChatRow(
-            rowForParse,
-            destWxid,
-            friendsMap,
-            groupMembersMap,
-            target.wxid,
-            emojiMd5CdnMap
-          );
-          let list = bySession.get(sessWxid);
-          if (!list) {
-            list = [];
-            bySession.set(sessWxid, list);
-          }
-          list.push(parsed);
-        }
 
-        for (const [sessWxid, batch] of bySession.entries()) {
-          accountAdded += accountDb.upsertMessagesBatch(destWxid, sessWxid, batch, {
+          accountAdded += accountDb.upsertMessagesMultiSessionBatch(destWxid, bySession, {
             repairMediaAndMeta: true,
           });
-        }
-        messagesProcessed += rows.length;
+          messagesProcessed += rows.length;
 
-        const now = Date.now();
-        if (now - lastMsgProgressAt >= 250 || rows.length < BATCH_CHUNK_SIZE) {
-          lastMsgProgressAt = now;
-          const ratio =
-            totalMessagesEstimate > 0
-              ? Math.min(1, messagesProcessed / totalMessagesEstimate)
-              : 0.5;
-          const proc = 0.05 + ratio * (msgPhaseEnd - 0.05);
+          const now = Date.now();
+          if (now - lastMsgProgressAt >= 250 || rows.length < BATCH_CHUNK_SIZE) {
+            lastMsgProgressAt = now;
+            const elapsedMs = Math.max(1, now - msgPhaseStartAt);
+            const msgsPerSec = Math.round((messagesProcessed * 1000) / elapsedMs);
+            const speedBps =
+              processedBytes > 0 ? Math.round((processedBytes * 1000) / elapsedMs) : 0;
+            const etaMs =
+              totalMessagesEstimate > messagesProcessed && messagesProcessed > 0
+                ? Math.max(
+                    0,
+                    Math.round(
+                      ((totalMessagesEstimate - messagesProcessed) / messagesProcessed) * elapsedMs
+                    )
+                  )
+                : 0;
+            const ratio =
+              totalMessagesEstimate > 0
+                ? Math.min(1, messagesProcessed / totalMessagesEstimate)
+                : 0.5;
+            const proc = 0.05 + ratio * (msgPhaseEnd - 0.05);
+            opts.onProgress?.({
+              wxid: destWxid,
+              phase: "messages",
+              proc,
+              msg:
+                totalMessagesEstimate > 0
+                  ? `微备份迁移：正在写入消息数据 (${Math.min(messagesProcessed, totalMessagesEstimate).toLocaleString()} / ${totalMessagesEstimate.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`
+                  : `微备份迁移：正在写入消息数据 (${messagesProcessed.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`,
+              sessionsTotal: sessionsCountActual,
+              sessionsDone: sessionsCountActual,
+              messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
+              messagesProcessed,
+              addedMessages: accountAdded,
+              mediaFilesTotal: 0,
+              mediaFilesCopied: 0,
+              speedBps,
+              etaMs,
+            });
+          }
+
+          if (rows.length === BATCH_CHUNK_SIZE) {
+            await yieldToEventLoop();
+          }
+        }
+
+        const pendingFtsRows = Math.max(
+          0,
+          accountDb.getMaxMessageRowid() - accountDb.getBulkFtsFlushedUpToRowid()
+        );
+        if (pendingFtsRows > 0) {
+          appLogStore.info(
+            "backup",
+            `微备份迁移 [${destWxid}] 消息写入完成 (${messagesProcessed.toLocaleString()} 条，新增 ${accountAdded.toLocaleString()} 条)，开始分片构建全文索引`
+          );
+          const indexStartAt = Date.now();
           opts.onProgress?.({
             wxid: destWxid,
-            phase: "messages",
-            proc,
-            msg:
-              totalMessagesEstimate > 0
-                ? `微备份迁移：正在解析消息与重建全文索引 (${Math.min(messagesProcessed, totalMessagesEstimate).toLocaleString()} / ${totalMessagesEstimate.toLocaleString()} 条)`
-                : `微备份迁移：正在解析消息与重建全文索引 (${messagesProcessed.toLocaleString()} 条)`,
+            phase: "indexing",
+            proc: msgPhaseEnd,
+            msg: `微备份迁移：正在构建全文搜索索引 (0 / ${pendingFtsRows.toLocaleString()} 条)`,
             sessionsTotal: sessionsCountActual,
             sessionsDone: sessionsCountActual,
             messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
@@ -483,13 +535,40 @@ export async function importWxBackupFolder(
             mediaFilesTotal: 0,
             mediaFilesCopied: 0,
             speedBps: 0,
+            etaMs: 0,
+          });
+          await accountDb.flushBulkFtsChunked({
+            chunkSize: 15_000,
+            signal: opts.signal,
+            onProgress: ({ processedRows, totalRows }) => {
+              const ratio = totalRows > 0 ? Math.min(1, processedRows / totalRows) : 1;
+              const proc = msgPhaseEnd + ratio * (indexPhaseEnd - msgPhaseEnd);
+              const elapsedMs = Math.max(1, Date.now() - indexStartAt);
+              const etaMs =
+                totalRows > processedRows && processedRows > 0
+                  ? Math.max(
+                      0,
+                      Math.round(((totalRows - processedRows) / processedRows) * elapsedMs)
+                    )
+                  : 0;
+              opts.onProgress?.({
+                wxid: destWxid,
+                phase: "indexing",
+                proc,
+                msg: `微备份迁移：正在构建全文搜索索引 (${processedRows.toLocaleString()} / ${totalRows.toLocaleString()} 条)`,
+                sessionsTotal: sessionsCountActual,
+                sessionsDone: sessionsCountActual,
+                messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
+                messagesProcessed,
+                addedMessages: accountAdded,
+                mediaFilesTotal: 0,
+                mediaFilesCopied: 0,
+                speedBps: 0,
+                etaMs,
+              });
+            },
           });
         }
-
-        if (rows.length === BATCH_CHUNK_SIZE) {
-          await yieldToEventLoop();
-        }
-      }
       } finally {
         accountDb.endBulkIngest();
       }
@@ -500,10 +579,11 @@ export async function importWxBackupFolder(
       if (mediaMode === "copy") {
         const targetStorageDir = store.getAccountStorageDir(destWxid) || cfg.dataDir;
         effectiveMediaRoot = path.resolve(targetStorageDir);
+        appLogStore.info("backup", `微备份迁移 [${destWxid}] 开始扫描并整理离线媒体文件`);
         opts.onProgress?.({
           wxid: destWxid,
           phase: "media",
-          proc: msgPhaseEnd,
+          proc: indexPhaseEnd,
           msg: "微备份迁移：正在扫描离线媒体文件...",
           sessionsTotal: sessionsCountActual,
           sessionsDone: sessionsCountActual,
@@ -513,6 +593,7 @@ export async function importWxBackupFolder(
           mediaFilesTotal: 0,
           mediaFilesCopied: 0,
           speedBps: 0,
+          etaMs: 0,
         });
         mediaCopied = await copyWxBackupAccountMedia(
           target.account_dir,
@@ -520,14 +601,39 @@ export async function importWxBackupFolder(
           effectiveMediaRoot,
           {
             signal: opts.signal,
-            onProgress: ({ copiedFiles, totalFiles, copiedBytes, totalBytes, speedBps }) => {
+            onScanProgress: ({ discoveredFiles, discoveredBytes }) => {
+              const mb = (discoveredBytes / (1024 * 1024)).toFixed(1);
+              opts.onProgress?.({
+                wxid: destWxid,
+                phase: "media",
+                proc: indexPhaseEnd,
+                msg: `微备份迁移：正在扫描离线媒体文件 (已发现 ${discoveredFiles.toLocaleString()} 个 · ${mb} MB)...`,
+                sessionsTotal: sessionsCountActual,
+                sessionsDone: sessionsCountActual,
+                messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
+                messagesProcessed,
+                addedMessages: accountAdded,
+                mediaFilesTotal: discoveredFiles,
+                mediaFilesCopied: 0,
+                speedBps: 0,
+                etaMs: 0,
+              });
+            },
+            onProgress: ({
+              copiedFiles,
+              totalFiles,
+              copiedBytes,
+              totalBytes,
+              speedBps,
+              etaMs,
+            }) => {
               const byteRatio =
                 totalBytes > 0
                   ? Math.min(1, copiedBytes / totalBytes)
                   : totalFiles > 0
                   ? Math.min(1, copiedFiles / totalFiles)
                   : 1;
-              const proc = msgPhaseEnd + byteRatio * (0.96 - msgPhaseEnd);
+              const proc = indexPhaseEnd + byteRatio * (0.96 - indexPhaseEnd);
               opts.onProgress?.({
                 wxid: destWxid,
                 phase: "media",
@@ -541,6 +647,7 @@ export async function importWxBackupFolder(
                 mediaFilesTotal: totalFiles,
                 mediaFilesCopied: copiedFiles,
                 speedBps,
+                etaMs,
               });
             },
           }
@@ -548,6 +655,7 @@ export async function importWxBackupFolder(
       }
       store.setKV(`media_root:${destWxid}`, effectiveMediaRoot);
 
+      appLogStore.info("backup", `微备份迁移 [${destWxid}] 正在写入归档元数据与检查点`);
       opts.onProgress?.({
         wxid: destWxid,
         phase: "finalizing",
@@ -561,6 +669,7 @@ export async function importWxBackupFolder(
         mediaFilesTotal: mediaCopied,
         mediaFilesCopied: mediaCopied,
         speedBps: 0,
+        etaMs: 0,
       });
 
       // 7. Finalize metadata, history, and stats

@@ -10,7 +10,8 @@ import type { AppConfig } from "../src/config.js";
 import { computeLongestStreak, extractKeywordsFromTexts } from "../src/db/accountAnalytics.js";
 import { isSqliteBusyError } from "../src/db/accountDb.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
-import { AppLogStore } from "../src/logger.js";
+import { buildServer } from "../src/api/server.js";
+import { AppLogStore, appLogStore } from "../src/logger.js";
 import { MediaServer, readCachedMediaDataUri } from "../src/media/mediaServer.js";
 import { WECHAT_EMOJI_DEFS, getWeChatEmojiSearchVariants } from "../src/db/wechatEmojiTable.js";
 import { findWeChatEmojiByToken } from "../client/src/lib/wechatEmoji.js";
@@ -483,6 +484,53 @@ describe("AccountDb.checkpointWal & isSqliteBusyError", () => {
 
       accountDb.db.exec = origExec;
     } finally {
+      store.close();
+    }
+  });
+});
+
+describe("/api/app/logs & quiet poll filtering", () => {
+  it("suppresses fast /api/wx/list poll noise while returning startup and error logs", async () => {
+    const root = makeTempDir("amicite-logs-api-");
+    const webDir = path.join(root, "web");
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, "index.html"), "<!doctype html><html></html>");
+    const store = SqliteStore.open(root);
+    const cfg: AppConfig = {
+      addr: "127.0.0.1:0",
+      host: "127.0.0.1",
+      port: 0,
+      webDir,
+      dataDir: root,
+      version: "1.1.17-test",
+    };
+
+    appLogStore.clear();
+    const app = await buildServer(cfg, store, {
+      enableAccessLog: true,
+      remoteWatcherIntervalMs: 0,
+    });
+    try {
+      await app.inject({ method: "GET", url: "/api/wx/list" });
+      await app.inject({ method: "GET", url: "/api/app/device_name" });
+      const logsRes = await app.inject({
+        method: "GET",
+        url: "/api/app/logs?level=all&source=all&limit=50",
+      });
+      assert.equal(logsRes.statusCode, 200);
+      const body = logsRes.json() as {
+        code: number;
+        logs: Array<{ source: string; message: string }>;
+      };
+      assert.equal(body.code, 1);
+      assert.ok(body.logs.some((l) => l.source === "app" && l.message.includes("业务服务已启动")));
+      assert.ok(body.logs.some((l) => l.source === "api" && l.message.includes("/api/app/device_name")));
+      assert.equal(
+        body.logs.some((l) => l.source === "api" && l.message.includes("/api/wx/list")),
+        false
+      );
+    } finally {
+      await app.close();
       store.close();
     }
   });

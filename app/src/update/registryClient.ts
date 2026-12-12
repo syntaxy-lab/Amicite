@@ -1,8 +1,95 @@
 import {
+  DEFAULT_GHCR_MIRRORS,
   DEFAULT_IMAGE_REF,
+  DOCKER_CLIENT_USER_AGENT,
   type ParsedImageRef,
   type RegistryCredentials,
 } from "./types.js";
+
+const DISABLE_MIRROR_VALUES = new Set(["none", "off", "false", "0"]);
+
+export function normalizeMirrorHost(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+  if (!trimmed) return "";
+  return trimmed.split("/")[0]?.trim() || "";
+}
+
+export function resolveCandidateRegistries(
+  parsed: ParsedImageRef,
+  auth: RegistryCredentials | null = null,
+  preferredRegistry?: string
+): string[] {
+  const hasExplicitAuth = Boolean(
+    (auth?.username && auth?.password) ||
+      (process.env.AMICITE_REGISTRY_USERNAME && process.env.AMICITE_REGISTRY_PASSWORD)
+  );
+  if (hasExplicitAuth) {
+    return [parsed.registry];
+  }
+
+  const rawMirrors = process.env.AMICITE_REGISTRY_MIRRORS?.trim();
+  if (rawMirrors && DISABLE_MIRROR_VALUES.has(rawMirrors.toLowerCase())) {
+    return [parsed.registry];
+  }
+
+  const configuredMirrors = rawMirrors
+    ? rawMirrors
+        .split(",")
+        .map(normalizeMirrorHost)
+        .filter(Boolean)
+    : [...DEFAULT_GHCR_MIRRORS];
+
+  const preferredEnvMirror = normalizeMirrorHost(
+    process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || ""
+  );
+  if (preferredEnvMirror && !configuredMirrors.includes(preferredEnvMirror)) {
+    configuredMirrors.unshift(preferredEnvMirror);
+  }
+
+  const knownGhcrGroup = new Set<string>([
+    "ghcr.io",
+    ...DEFAULT_GHCR_MIRRORS,
+    ...configuredMirrors,
+  ]);
+  if (!knownGhcrGroup.has(parsed.registry)) {
+    return [parsed.registry];
+  }
+
+  const ordered: string[] = [];
+  const pushUnique = (host: string | undefined) => {
+    const normalized = host ? normalizeMirrorHost(host) : "";
+    if (normalized && !ordered.includes(normalized)) {
+      ordered.push(normalized);
+    }
+  };
+
+  if (preferredRegistry && knownGhcrGroup.has(normalizeMirrorHost(preferredRegistry))) {
+    pushUnique(preferredRegistry);
+  }
+  if (preferredEnvMirror) {
+    pushUnique(preferredEnvMirror);
+  }
+  pushUnique(parsed.registry);
+  for (const m of configuredMirrors) {
+    pushUnique(m);
+  }
+  if (parsed.registry !== "ghcr.io") {
+    pushUnique("ghcr.io");
+  }
+  return ordered;
+}
+
+export function withRegistryHost(parsed: ParsedImageRef, registry: string): ParsedImageRef {
+  const host = normalizeMirrorHost(registry) || parsed.registry;
+  return {
+    ...parsed,
+    registry: host,
+    scheme: isInsecureRegistryHost(host) ? "http" : "https",
+  };
+}
 
 function isInsecureRegistryHost(registry: string): boolean {
   if (process.env.AMICITE_REGISTRY_INSECURE === "true") return true;
@@ -99,7 +186,9 @@ export async function fetchRegistryToken(
   if (params.service) tokenUrl.searchParams.set("service", params.service);
   if (params.scope) tokenUrl.searchParams.set("scope", params.scope);
 
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    "User-Agent": DOCKER_CLIENT_USER_AGENT,
+  };
   const user = auth?.username || process.env.AMICITE_REGISTRY_USERNAME;
   const pass = auth?.password || process.env.AMICITE_REGISTRY_PASSWORD;
   if (user && pass) {
@@ -132,7 +221,10 @@ export async function fetchRegistryWithAuth(
   timeoutMs = 10_000
 ): Promise<Response> {
   const res = await fetch(url, {
-    headers: { Accept: accept },
+    headers: {
+      Accept: accept,
+      "User-Agent": DOCKER_CLIENT_USER_AGENT,
+    },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status !== 401) return res;
@@ -143,6 +235,7 @@ export async function fetchRegistryWithAuth(
     return fetch(url, {
       headers: {
         Accept: accept,
+        "User-Agent": DOCKER_CLIENT_USER_AGENT,
         Authorization: `Bearer ${token}`,
       },
       signal: AbortSignal.timeout(timeoutMs),
@@ -155,6 +248,7 @@ export async function fetchRegistryWithAuth(
     return fetch(url, {
       headers: {
         Accept: accept,
+        "User-Agent": DOCKER_CLIENT_USER_AGENT,
         Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`,
       },
       signal: AbortSignal.timeout(timeoutMs),
@@ -164,17 +258,31 @@ export async function fetchRegistryWithAuth(
   return res;
 }
 
-export async function fetchRemoteRegistryInfo(
-  parsed: ParsedImageRef,
-  auth: RegistryCredentials | null
-): Promise<{
+async function parseRegistryJson<T>(res: Response, label: string): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    const preview = text.trim().slice(0, 80);
+    throw new Error(`${label}返回了非 JSON 响应${preview ? `: ${preview}` : ""}`);
+  }
+}
+
+export interface RemoteRegistryInfo {
   version: string;
   digest: string;
   platformDigests: string[];
   vcsRef: string;
   buildDate: string;
   layers: Array<{ digest: string; size?: number }>;
-}> {
+  resolvedRegistry: string;
+}
+
+async function fetchRemoteRegistryInfoSingle(
+  parsed: ParsedImageRef,
+  auth: RegistryCredentials | null,
+  timeoutMs: number
+): Promise<RemoteRegistryInfo> {
   const accept = [
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -183,7 +291,7 @@ export async function fetchRemoteRegistryInfo(
   ].join(", ");
 
   const manifestUrl = `${parsed.scheme}://${parsed.registry}/v2/${parsed.repository}/manifests/${encodeURIComponent(parsed.tag)}`;
-  const res = await fetchRegistryWithAuth(manifestUrl, accept, auth);
+  const res = await fetchRegistryWithAuth(manifestUrl, accept, auth, timeoutMs);
   if (res.status === 401 || res.status === 403) {
     throw new RegistryAuthError("镜像仓库需要登录认证（私有仓库）");
   }
@@ -192,14 +300,14 @@ export async function fetchRemoteRegistryInfo(
   }
 
   const topDigest = res.headers.get("docker-content-digest") || "";
-  const body = (await res.json().catch(() => null)) as {
+  const body = await parseRegistryJson<{
     manifests?: Array<{
       digest?: string;
       platform?: { architecture?: string; os?: string };
     }>;
     config?: { digest?: string };
     layers?: Array<{ digest?: string; size?: number }>;
-  } | null;
+  }>(res, "镜像清单");
 
   const platformDigests: string[] = [];
   if (topDigest) platformDigests.push(topDigest);
@@ -230,12 +338,12 @@ export async function fetchRemoteRegistryInfo(
 
   if (!configDigest && targetManifestDigest && targetManifestDigest !== topDigest) {
     const subUrl = `${parsed.scheme}://${parsed.registry}/v2/${parsed.repository}/manifests/${encodeURIComponent(targetManifestDigest)}`;
-    const subRes = await fetchRegistryWithAuth(subUrl, accept, auth);
+    const subRes = await fetchRegistryWithAuth(subUrl, accept, auth, timeoutMs);
     if (subRes.ok) {
-      const subBody = (await subRes.json().catch(() => null)) as {
+      const subBody = await parseRegistryJson<{
         config?: { digest?: string };
         layers?: Array<{ digest?: string; size?: number }>;
-      } | null;
+      }>(subRes, "平台清单").catch(() => null);
       configDigest = subBody?.config?.digest || "";
       if (Array.isArray(subBody?.layers)) {
         layers = subBody.layers.filter(
@@ -253,13 +361,14 @@ export async function fetchRemoteRegistryInfo(
     const blobRes = await fetchRegistryWithAuth(
       blobUrl,
       "application/vnd.oci.image.config.v1+json, application/json",
-      auth
+      auth,
+      timeoutMs
     );
     if (blobRes.ok) {
-      const cfgJson = (await blobRes.json().catch(() => null)) as {
+      const cfgJson = await parseRegistryJson<{
         created?: string;
         config?: { Labels?: Record<string, string>; Env?: string[] };
-      } | null;
+      }>(blobRes, "镜像配置");
       const labels = cfgJson?.config?.Labels ?? {};
       vcsRef = labels["org.opencontainers.image.revision"] || "";
       buildDate =
@@ -283,7 +392,40 @@ export async function fetchRemoteRegistryInfo(
     vcsRef,
     buildDate,
     layers,
+    resolvedRegistry: parsed.registry,
   };
+}
+
+export async function fetchRemoteRegistryInfo(
+  parsed: ParsedImageRef,
+  auth: RegistryCredentials | null,
+  options?: {
+    preferredRegistry?: string;
+    timeoutMs?: number;
+  }
+): Promise<RemoteRegistryInfo> {
+  const candidates = resolveCandidateRegistries(
+    parsed,
+    auth,
+    options?.preferredRegistry
+  );
+  let lastError: unknown = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const registry = candidates[i]!;
+    const candidateParsed = withRegistryHost(parsed, registry);
+    const hasMoreCandidates = i < candidates.length - 1;
+    const timeoutMs =
+      options?.timeoutMs ?? (hasMoreCandidates && registry === "ghcr.io" ? 5_000 : 10_000);
+    try {
+      return await fetchRemoteRegistryInfoSingle(candidateParsed, auth, timeoutMs);
+    } catch (err) {
+      if (err instanceof RegistryAuthError && candidates.length === 1) {
+        throw err;
+      }
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || "无法连接镜像仓库"));
 }
 
 export function isRemoteBuildOlder(

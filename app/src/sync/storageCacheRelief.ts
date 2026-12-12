@@ -10,6 +10,37 @@ const ENCRYPTED_OR_TEMP_FILE_RE =
 const BUCKET_NAMES = ["MigrationFiles", "BackupFiles"] as const;
 const LOW_DISK_FREE_BYTES = 12 * 1024 * 1024 * 1024;
 const LOW_DISK_FREE_RATIO = 0.06;
+const TEMP_CACHE_TTL_MS = 30_000;
+
+const tempCacheReportCache = new Map<
+  string,
+  { report: StorageTempCacheReport; expiresAt: number }
+>();
+const tempCacheInFlight = new Map<string, Promise<StorageTempCacheReport>>();
+
+function buildTempCacheKey(cfg: AppConfig, store: SqliteStore): string {
+  return [
+    cfg.dataDir ? path.resolve(cfg.dataDir) : "",
+    cfg.localMediaDir ? path.resolve(cfg.localMediaDir) : "",
+    cfg.mediaCacheDir ? path.resolve(cfg.mediaCacheDir) : "",
+    store.metaDbPath ? path.resolve(store.metaDbPath) : "",
+  ].join("|");
+}
+
+export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore): void {
+  if (cfg && store) {
+    const key = buildTempCacheKey(cfg, store);
+    tempCacheReportCache.delete(key);
+    tempCacheInFlight.delete(key);
+    return;
+  }
+  tempCacheReportCache.clear();
+  tempCacheInFlight.clear();
+}
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
 
 export interface StorageTempCacheReport {
   disk_free_bytes: number;
@@ -175,7 +206,11 @@ interface ScannedCleanupTargets {
   scannedRoots: string[];
 }
 
-async function sumDirectoryBytes(dirPath: string, depth = 0): Promise<number> {
+async function sumDirectoryBytes(
+  dirPath: string,
+  depth = 0,
+  counter = { walked: 0 }
+): Promise<number> {
   if (depth > 5) return 0;
   let total = 0;
   let entries: fs.Dirent[];
@@ -185,9 +220,13 @@ async function sumDirectoryBytes(dirPath: string, depth = 0): Promise<number> {
     return 0;
   }
   for (const entry of entries) {
+    counter.walked += 1;
+    if (counter.walked % 100 === 0) {
+      await yieldToEventLoop();
+    }
     const full = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
-      total += await sumDirectoryBytes(full, depth + 1);
+      total += await sumDirectoryBytes(full, depth + 1, counter);
     } else if (entry.isFile()) {
       try {
         const st = await fs.promises.stat(full);
@@ -210,9 +249,11 @@ async function scanSubtreeTargets(params: {
   encryptedOut: Array<{ path: string; size: number }>;
   abortedOut: Array<{ path: string; size: number }>;
   depth?: number;
+  counter?: { walked: number };
 }): Promise<void> {
   const depth = params.depth ?? 0;
   if (depth > 5) return;
+  const counter = params.counter ?? { walked: 0 };
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(params.dirPath, { withFileTypes: true });
@@ -221,6 +262,10 @@ async function scanSubtreeTargets(params: {
   }
 
   for (const entry of entries) {
+    counter.walked += 1;
+    if (counter.walked % 100 === 0) {
+      await yieldToEventLoop();
+    }
     const full = path.join(params.dirPath, entry.name);
     const nextRel = params.relFromBucket
       ? `${params.relFromBucket}/${entry.name}`
@@ -232,6 +277,7 @@ async function scanSubtreeTargets(params: {
         dirPath: full,
         relFromBucket: nextRel,
         depth: depth + 1,
+        counter,
       });
       continue;
     }
@@ -387,43 +433,73 @@ export async function inspectStorageTempCache(params: {
   cfg: AppConfig;
   store: SqliteStore;
   mediaServer?: MediaServer;
+  forceRefresh?: boolean;
 }): Promise<StorageTempCacheReport> {
-  const { cfg, store, mediaServer } = params;
-  const targets = await scanAllCleanupTargets(cfg, store);
-  const disk = await readDiskSpace([
-    ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
-    ...targets.scannedRoots,
-    cfg.dataDir,
-  ]);
+  const { cfg, store, mediaServer, forceRefresh } = params;
+  const cacheKey = buildTempCacheKey(cfg, store);
 
-  const encryptedTempBytes = targets.encryptedFiles.reduce((acc, f) => acc + f.size, 0);
-  const abortedUnreferencedBytes = targets.abortedUnreferencedFiles.reduce(
-    (acc, f) => acc + f.size,
-    0
-  );
-  const updateStagingBytes = targets.stagingPaths.reduce((acc, f) => acc + f.size, 0);
-  const mediaCacheBytes = mediaServer?.getCacheBytes() ?? 0;
-  // Only app-owned staging files are automatically reclaimable. Files in the protocol share,
-  // including encrypted chunks and media without a current DB reference, may be pending import.
-  const reclaimableBytes = updateStagingBytes;
-  const diskLowSpace =
-    disk.totalBytes > 0 &&
-    (disk.freeBytes < LOW_DISK_FREE_BYTES ||
-      disk.freeBytes / disk.totalBytes < LOW_DISK_FREE_RATIO);
+  if (!forceRefresh) {
+    const cached = tempCacheReportCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.report;
+    }
+    const pending = tempCacheInFlight.get(cacheKey);
+    if (pending) {
+      return pending;
+    }
+  }
 
-  return {
-    disk_free_bytes: disk.freeBytes,
-    disk_total_bytes: disk.totalBytes,
-    disk_low_space: diskLowSpace,
-    encrypted_temp_bytes: encryptedTempBytes,
-    encrypted_temp_files: targets.encryptedFiles.length,
-    aborted_unreferenced_bytes: abortedUnreferencedBytes,
-    aborted_unreferenced_files: targets.abortedUnreferencedFiles.length,
-    update_staging_bytes: updateStagingBytes,
-    media_cache_bytes: mediaCacheBytes,
-    reclaimable_bytes: reclaimableBytes,
-    scanned_roots: targets.scannedRoots,
-  };
+  const task = (async (): Promise<StorageTempCacheReport> => {
+    const targets = await scanAllCleanupTargets(cfg, store);
+    const disk = await readDiskSpace([
+      ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
+      ...targets.scannedRoots,
+      cfg.dataDir,
+    ]);
+
+    const encryptedTempBytes = targets.encryptedFiles.reduce((acc, f) => acc + f.size, 0);
+    const abortedUnreferencedBytes = targets.abortedUnreferencedFiles.reduce(
+      (acc, f) => acc + f.size,
+      0
+    );
+    const updateStagingBytes = targets.stagingPaths.reduce((acc, f) => acc + f.size, 0);
+    const mediaCacheBytes = mediaServer?.getCacheBytes() ?? 0;
+    // Only app-owned staging files are automatically reclaimable. Files in the protocol share,
+    // including encrypted chunks and media without a current DB reference, may be pending import.
+    const reclaimableBytes = updateStagingBytes;
+    const diskLowSpace =
+      disk.totalBytes > 0 &&
+      (disk.freeBytes < LOW_DISK_FREE_BYTES ||
+        disk.freeBytes / disk.totalBytes < LOW_DISK_FREE_RATIO);
+
+    const report: StorageTempCacheReport = {
+      disk_free_bytes: disk.freeBytes,
+      disk_total_bytes: disk.totalBytes,
+      disk_low_space: diskLowSpace,
+      encrypted_temp_bytes: encryptedTempBytes,
+      encrypted_temp_files: targets.encryptedFiles.length,
+      aborted_unreferenced_bytes: abortedUnreferencedBytes,
+      aborted_unreferenced_files: targets.abortedUnreferencedFiles.length,
+      update_staging_bytes: updateStagingBytes,
+      media_cache_bytes: mediaCacheBytes,
+      reclaimable_bytes: reclaimableBytes,
+      scanned_roots: targets.scannedRoots,
+    };
+    tempCacheReportCache.set(cacheKey, {
+      report,
+      expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
+    });
+    return report;
+  })().finally(() => {
+    if (tempCacheInFlight.get(cacheKey) === task) {
+      tempCacheInFlight.delete(cacheKey);
+    }
+  });
+
+  if (!forceRefresh) {
+    tempCacheInFlight.set(cacheKey, task);
+  }
+  return task;
 }
 
 export async function executeDeepTempCacheCleanup(params: {
@@ -473,7 +549,13 @@ export async function executeDeepTempCacheCleanup(params: {
     }
   }
 
-  const afterReport = await inspectStorageTempCache({ cfg, store, mediaServer });
+  invalidateStorageTempCache(cfg, store);
+  const afterReport = await inspectStorageTempCache({
+    cfg,
+    store,
+    mediaServer,
+    forceRefresh: true,
+  });
   const actualDiskFreedBytes = Math.max(
     0,
     afterReport.disk_free_bytes - diskBefore.freeBytes

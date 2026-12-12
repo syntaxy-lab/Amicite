@@ -7,6 +7,8 @@ import {
 import {
   buildUpdaterHelperScript,
   dockerPullImage,
+  dockerTagImage,
+  dockerUntagImage,
   inspectSelfContainer,
   recreateSelfContainerViaHelper,
   sanitizeInheritedContainerEnv,
@@ -20,6 +22,8 @@ import {
   isRemoteBuildOlder,
   parseImageRef,
   RegistryAuthError,
+  resolveCandidateRegistries,
+  withRegistryHost,
 } from "./registryClient.js";
 import {
   DEFAULT_IMAGE_REF,
@@ -28,6 +32,7 @@ import {
   LAYER_DOWNLOAD_TIMEOUT_MS,
   MAX_BUNDLE_LAYER_BYTES,
   type ParsedImageRef,
+  REGISTRY_MIRROR_CACHE_TTL_MS,
   type RegistryCredentials,
   type SelfUpdateOptions,
   SHA256_DIGEST_RE,
@@ -56,10 +61,11 @@ export {
 
 export function shouldFallbackToBundleOnPullError(
   errMsg: string,
-  scheme: "http" | "https"
+  scheme: "http" | "https",
+  isFinalCandidate = false
 ): boolean {
   if (/http:\s*server gave HTTP response to HTTPS client/i.test(errMsg)) {
-    return true;
+    return scheme === "http" || isFinalCandidate;
   }
   return scheme === "http" && /(?:x509:|tls:|certificate|https:\/\/)/i.test(errMsg);
 }
@@ -82,6 +88,11 @@ export class SelfUpdateManager {
     progress: 0,
     message: "",
   };
+  private preferredRegistryCache: {
+    imageRef: string;
+    registry: string;
+    at: number;
+  } | null = null;
 
   constructor(
     private readonly appVersion: string,
@@ -89,6 +100,21 @@ export class SelfUpdateManager {
     private readonly getRegistryAuth: () => RegistryCredentials | null = () => null,
     private readonly options: SelfUpdateOptions = {}
   ) {}
+
+  private getCachedPreferredRegistry(imageRef: string): string | undefined {
+    const cached = this.preferredRegistryCache;
+    if (!cached || cached.imageRef !== imageRef) return undefined;
+    if (Date.now() - cached.at > REGISTRY_MIRROR_CACHE_TTL_MS) return undefined;
+    return cached.registry;
+  }
+
+  private setCachedPreferredRegistry(imageRef: string, registry: string): void {
+    this.preferredRegistryCache = {
+      imageRef,
+      registry,
+      at: Date.now(),
+    };
+  }
 
   private getDockerSockPath(): string {
     return this.options.dockerSockPath ?? DOCKER_SOCK;
@@ -133,6 +159,7 @@ export class SelfUpdateManager {
     const repoDigests = selfInfo?.image?.RepoDigests ?? [];
     const matchedDigestEntry =
       repoDigests.find((d) => d.startsWith(`${parsed.registry}/${parsed.repository}@`)) ??
+      repoDigests.find((d) => d.includes(`/${parsed.repository}@`)) ??
       repoDigests[0] ??
       "";
     const activeUpdateDigest =
@@ -163,7 +190,10 @@ export class SelfUpdateManager {
     );
 
     try {
-      const info = await fetchRemoteRegistryInfo(parsed, savedAuth);
+      const info = await fetchRemoteRegistryInfo(parsed, savedAuth, {
+        preferredRegistry: this.getCachedPreferredRegistry(imageRef),
+      });
+      this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
       const baseVer = this.appVersion.split("+")[0] || "dev";
       const remoteVersion = info.version || baseVer;
       remote = {
@@ -283,7 +313,10 @@ export class SelfUpdateManager {
       message: "正在获取最新镜像清单...",
     });
 
-    const info = await fetchRemoteRegistryInfo(parsed, auth);
+    const info = await fetchRemoteRegistryInfo(parsed, auth, {
+      preferredRegistry: this.getCachedPreferredRegistry(imageRef),
+    });
+    this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
     const candidateLayers = info.layers
       .slice(-6)
       .filter(
@@ -304,6 +337,12 @@ export class SelfUpdateManager {
     await fs.promises.mkdir(tmpDir, { recursive: true });
 
     try {
+      let activeRegistry = info.resolvedRegistry;
+      const registryCandidates = resolveCandidateRegistries(
+        parsed,
+        auth,
+        activeRegistry
+      );
       let doneLayers = 0;
       for (const layer of candidateLayers) {
         doneLayers += 1;
@@ -314,18 +353,39 @@ export class SelfUpdateManager {
           message: `正在下载并校验更新层 (${doneLayers}/${candidateLayers.length})...`,
         });
 
-        const blobUrl = `${parsed.scheme}://${parsed.registry}/v2/${parsed.repository}/blobs/${encodeURIComponent(layer.digest)}`;
-        const blobRes = await fetchRegistryWithAuth(
-          blobUrl,
-          "application/octet-stream, */*",
-          auth,
-          LAYER_DOWNLOAD_TIMEOUT_MS
-        );
-        if (!blobRes.ok) {
-          throw new Error(`下载镜像层失败 (HTTP ${blobRes.status})`);
-        }
         const tarPath = path.join(tmpDir, `layer_${doneLayers}.tar.gz`);
-        await downloadAndVerifyLayerBlob(blobRes, tarPath, layer.digest);
+        const tryRegistries = [
+          activeRegistry,
+          ...registryCandidates.filter((r) => r !== activeRegistry),
+        ];
+        let lastLayerErr: unknown = null;
+        let downloaded = false;
+        for (const reg of tryRegistries) {
+          const targetParsed = withRegistryHost(parsed, reg);
+          const blobUrl = `${targetParsed.scheme}://${targetParsed.registry}/v2/${targetParsed.repository}/blobs/${encodeURIComponent(layer.digest)}`;
+          try {
+            const blobRes = await fetchRegistryWithAuth(
+              blobUrl,
+              "application/octet-stream, */*",
+              auth,
+              LAYER_DOWNLOAD_TIMEOUT_MS
+            );
+            if (!blobRes.ok) {
+              throw new Error(`下载镜像层失败 (HTTP ${blobRes.status})`);
+            }
+            await downloadAndVerifyLayerBlob(blobRes, tarPath, layer.digest);
+            activeRegistry = reg;
+            downloaded = true;
+            break;
+          } catch (err) {
+            lastLayerErr = err;
+          }
+        }
+        if (!downloaded) {
+          throw lastLayerErr instanceof Error
+            ? lastLayerErr
+            : new Error(String(lastLayerErr || "下载镜像层失败"));
+        }
         try {
           await applyVerifiedBundleLayerTarGz(tarPath, stagingDir);
         } finally {
@@ -433,80 +493,141 @@ export class SelfUpdateManager {
         ? rawContainerImage
         : envImage || rawContainerImage || DEFAULT_IMAGE_REF;
     const parsed = parseImageRef(imageRef);
+    const auth = this.getRegistryAuth();
     const fromImage =
       parsed.registry === "registry-1.docker.io"
         ? parsed.repository
         : `${parsed.registry}/${parsed.repository}`;
 
-    this.setState({
-      phase: "pulling",
-      progress: 15,
-      message: `正在拉取 ${fromImage}:${parsed.tag}...`,
-    });
+    let preferredRegistry = this.getCachedPreferredRegistry(imageRef);
+    const initialCandidates = resolveCandidateRegistries(parsed, auth, preferredRegistry);
+    if (!preferredRegistry && initialCandidates.length > 1) {
+      this.setState({
+        phase: "pulling",
+        progress: 12,
+        message: "正在探测可用镜像加速节点...",
+      });
+      try {
+        const probeInfo = await fetchRemoteRegistryInfo(parsed, auth);
+        preferredRegistry = probeInfo.resolvedRegistry;
+        this.setCachedPreferredRegistry(imageRef, preferredRegistry);
+      } catch {
+        // fallback to sequential docker pull candidates
+      }
+    }
 
-    try {
-      await dockerPullImage(
-        fromImage,
-        parsed.tag,
-        this.getRegistryAuth(),
-        parsed.registry,
-        (progress, detail) => {
-          this.setState({
-            phase: "pulling",
-            progress,
-            message: detail,
-          });
-        },
-        undefined,
-        sockPath
-      );
-    } catch (pullErr) {
-      const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
-      if (/no matching manifest/i.test(msg)) {
-        this.setState({
-          phase: "pulling",
-          progress: 15,
-          message: `未找到当前架构镜像，尝试拉取 linux/amd64 版本...`,
-        });
-        try {
-          await dockerPullImage(
-            fromImage,
-            parsed.tag,
-            this.getRegistryAuth(),
-            parsed.registry,
-            (progress, detail) => {
-              this.setState({
-                phase: "pulling",
-                progress,
-                message: detail,
-              });
-            },
-            "linux/amd64",
-            sockPath
-          );
-        } catch (retryErr) {
-          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-          if (shouldFallbackToBundleOnPullError(retryMsg, parsed.scheme)) {
+    const candidateRegistries = resolveCandidateRegistries(
+      parsed,
+      auth,
+      preferredRegistry
+    );
+    const stallTimeoutMs = this.options.pullStallTimeoutMs;
+
+    let pulledRegistry = "";
+    let lastPullErr: unknown = null;
+
+    for (let i = 0; i < candidateRegistries.length; i += 1) {
+      const candidateReg = candidateRegistries[i]!;
+      const isFinalCandidate = i === candidateRegistries.length - 1;
+      const candidateParsed = withRegistryHost(parsed, candidateReg);
+      const candidateFromImage =
+        candidateParsed.registry === "registry-1.docker.io"
+          ? candidateParsed.repository
+          : `${candidateParsed.registry}/${candidateParsed.repository}`;
+      const isMirror = candidateReg !== parsed.registry;
+
+      this.setState({
+        phase: "pulling",
+        progress: 15,
+        message: isMirror
+          ? `正在通过加速源拉取 ${candidateFromImage}:${candidateParsed.tag}...`
+          : `正在拉取 ${candidateFromImage}:${candidateParsed.tag}...`,
+      });
+
+      const pullOne = (platform?: string) =>
+        dockerPullImage(
+          candidateFromImage,
+          candidateParsed.tag,
+          auth,
+          candidateParsed.registry,
+          (progress, detail) => {
             this.setState({
               phase: "pulling",
-              progress: 15,
-              message: "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+              progress,
+              message: detail,
             });
-            await this.runBundleUpdate(imageRef);
-            return;
+          },
+          platform,
+          sockPath,
+          stallTimeoutMs
+        );
+
+      try {
+        await pullOne();
+        pulledRegistry = candidateReg;
+        break;
+      } catch (pullErr) {
+        const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
+        if (/no matching manifest/i.test(msg)) {
+          this.setState({
+            phase: "pulling",
+            progress: 15,
+            message: "未找到当前架构镜像，尝试拉取 linux/amd64 版本...",
+          });
+          try {
+            await pullOne("linux/amd64");
+            pulledRegistry = candidateReg;
+            break;
+          } catch (retryErr) {
+            const retryMsg =
+              retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (shouldFallbackToBundleOnPullError(retryMsg, candidateParsed.scheme, isFinalCandidate)) {
+              this.setState({
+                phase: "pulling",
+                progress: 15,
+                message:
+                  "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+              });
+              await this.runBundleUpdate(imageRef);
+              return;
+            }
+            lastPullErr = retryErr;
           }
-          throw retryErr;
+        } else if (shouldFallbackToBundleOnPullError(msg, candidateParsed.scheme, isFinalCandidate)) {
+          this.setState({
+            phase: "pulling",
+            progress: 15,
+            message:
+              "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+          });
+          await this.runBundleUpdate(imageRef);
+          return;
+        } else {
+          lastPullErr = pullErr;
         }
-      } else if (shouldFallbackToBundleOnPullError(msg, parsed.scheme)) {
+      }
+
+      const nextReg = candidateRegistries[i + 1];
+      if (nextReg) {
         this.setState({
           phase: "pulling",
           progress: 15,
-          message: "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+          message: `镜像源 ${candidateReg} 拉取受阻，正在切换至 ${nextReg}...`,
         });
-        await this.runBundleUpdate(imageRef);
-        return;
-      } else {
-        throw pullErr;
+      }
+    }
+
+    if (!pulledRegistry) {
+      throw lastPullErr instanceof Error
+        ? lastPullErr
+        : new Error(String(lastPullErr || "拉取镜像失败"));
+    }
+
+    if (pulledRegistry !== parsed.registry) {
+      const pulledRef = `${pulledRegistry}/${parsed.repository}:${parsed.tag}`;
+      if (pulledRef !== `${fromImage}:${parsed.tag}`) {
+        await dockerTagImage(pulledRef, fromImage, parsed.tag, sockPath);
+        await dockerUntagImage(pulledRef, sockPath);
       }
     }
 

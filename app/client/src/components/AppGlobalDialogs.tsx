@@ -123,6 +123,7 @@ export function AppGlobalDialogs({
 
       <ImportArchiveDialog
         open={importDialogOpen}
+        accounts={accounts}
         onOpenChange={onImportDialogOpenChange}
         onImported={async () => {
           await onFetchAccounts({ silent: true });

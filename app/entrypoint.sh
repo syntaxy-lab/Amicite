@@ -4,6 +4,30 @@ cd /opt/amicite || exit 1
 DATA_DIR="${WX_DATA:-/data}"
 mkdir -p "$DATA_DIR" "$DATA_DIR/accounts" "$DATA_DIR/media_cache"
 
+LEGACY_SHARE_DATA="/legacy-fpk-share/data"
+MIGRATE_MARKER="$DATA_DIR/.legacy_fpk_migrated"
+if [ ! -e "$MIGRATE_MARKER" ] && [ -f "$LEGACY_SHARE_DATA/meta.db" ]; then
+  HAS_EXISTING_ACCOUNTS="$(find "$DATA_DIR/accounts" -maxdepth 1 -type f -name '*.db' 2>/dev/null | head -n 1 || true)"
+  HAS_LEGACY_ACCOUNTS="$(find "$LEGACY_SHARE_DATA/accounts" -maxdepth 1 -type f -name '*.db' 2>/dev/null | head -n 1 || true)"
+  if [ -z "$HAS_EXISTING_ACCOUNTS" ] && [ -n "$HAS_LEGACY_ACCOUNTS" ]; then
+    echo "[entrypoint] migrating legacy FPK data from $LEGACY_SHARE_DATA to $DATA_DIR..."
+    if node -e '
+      const fs = require("node:fs");
+      fs.cpSync(process.argv[1], process.argv[2], {
+        recursive: true,
+        force: false,
+        errorOnExist: false,
+        preserveTimestamps: true
+      });
+    ' "$LEGACY_SHARE_DATA" "$DATA_DIR"; then
+      printf 'migrated_at=%s\nsource=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" "$LEGACY_SHARE_DATA" > "$MIGRATE_MARKER"
+      echo "[entrypoint] legacy FPK data migration completed ($MIGRATE_MARKER)"
+    else
+      echo "[entrypoint] WARNING: legacy FPK data migration failed; continuing startup without overwriting" >&2
+    fi
+  fi
+fi
+
 IMAGE_PKG_VERSION="$(node -e 'try{const p=require("/opt/amicite/package.json");process.stdout.write(String(p.version||"").trim())}catch{}' 2>/dev/null || true)"
 IMAGE_VERSION="${IMAGE_PKG_VERSION:-${AMICITE_VERSION:-}}"
 IMAGE_VCS_REF="${AMICITE_VCS_REF:-dev}"

@@ -30,6 +30,7 @@ type SidebarContextValue = {
   openMobile: boolean;
   setOpenMobile: (open: boolean) => void;
   isMobile: boolean;
+  disableMobileSheet: boolean;
   toggleSidebar: () => void;
 };
 
@@ -63,12 +64,14 @@ export interface SidebarProviderProps extends React.ComponentProps<"div"> {
   defaultOpen?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  disableMobileSheet?: boolean;
 }
 
 export function SidebarProvider({
   defaultOpen = true,
   open: openProp,
   onOpenChange: setOpenProp,
+  disableMobileSheet = false,
   className,
   style,
   children,
@@ -91,24 +94,32 @@ export function SidebarProvider({
     [open, setOpenProp]
   );
 
+  React.useEffect(() => {
+    if (isMobile && disableMobileSheet) {
+      setOpenMobile(false);
+    }
+  }, [isMobile, disableMobileSheet]);
+
   const toggleSidebar = React.useCallback(() => {
     if (isMobile) {
+      if (disableMobileSheet) return;
       setOpenMobile((prev) => !prev);
     } else {
       setOpen((prev) => !prev);
     }
-  }, [isMobile, setOpen]);
+  }, [isMobile, disableMobileSheet, setOpen]);
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "b" && (e.metaKey || e.ctrlKey)) {
+        if (isMobile && disableMobileSheet) return;
         e.preventDefault();
         toggleSidebar();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [toggleSidebar]);
+  }, [isMobile, disableMobileSheet, toggleSidebar]);
 
   const state = open ? "expanded" : "collapsed";
 
@@ -120,9 +131,10 @@ export function SidebarProvider({
       openMobile,
       setOpenMobile,
       isMobile,
+      disableMobileSheet,
       toggleSidebar,
     }),
-    [state, open, setOpen, openMobile, isMobile, toggleSidebar]
+    [state, open, setOpen, openMobile, isMobile, disableMobileSheet, toggleSidebar]
   );
 
   return (
@@ -164,7 +176,7 @@ export function Sidebar({
   children,
   ...props
 }: SidebarProps) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
+  const { isMobile, disableMobileSheet, state, openMobile, setOpenMobile } = useSidebar();
 
   if (collapsible === "none") {
     return (
@@ -182,6 +194,9 @@ export function Sidebar({
   }
 
   if (isMobile) {
+    if (disableMobileSheet) {
+      return null;
+    }
     return (
       <Sheet open={openMobile} onOpenChange={setOpenMobile}>
         <SheetContent

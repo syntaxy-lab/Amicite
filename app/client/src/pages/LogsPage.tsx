@@ -1,12 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   Copy,
   Info,
+  Loader2,
   RefreshCw,
   Search,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,7 +30,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader } from "@/components/ui/empty";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -30,6 +44,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { copyTextWithToast } from "@/lib/browser";
+import { getErrorMessage } from "@/lib/utils";
 import type { AppLogEntry, AppLogsResponse } from "@/types/amicite";
 
 function formatLogTime(ms: number): string {
@@ -76,48 +91,120 @@ function SourceBadge({ source }: { source: AppLogEntry["source"] }) {
   );
 }
 
+const LOG_POLL_INTERVAL_MS = 2000;
+const LOG_REQUEST_TIMEOUT_MS = 12_000;
+
 export function LogsPage() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const [levelFilter, setLevelFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [appData, setAppData] = useState<AppLogsResponse | null>(null);
 
-  const fetchAppLogs = useCallback(async () => {
-    try {
-      const res = await api.getAppLogs({
-        level: levelFilter,
-        source: sourceFilter,
-        q: query.trim() || undefined,
-        limit: 250,
-      });
-      setAppData(res);
-    } catch {
-      // ignore transient poll errors
+  const inFlightRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
     }
-  }, [levelFilter, sourceFilter, query]);
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmed);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const fetchAppLogs = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (!opts?.force && inFlightRef.current) {
+        return;
+      }
+      if (opts?.force) {
+        abortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+      inFlightRef.current = true;
+      const seq = ++reqSeqRef.current;
+
+      const timeoutId = window.setTimeout(() => {
+        controller.abort(new DOMException("请求运行日志超时", "TimeoutError"));
+      }, LOG_REQUEST_TIMEOUT_MS);
+
+      try {
+        const res = await api.getAppLogs(
+          {
+            level: levelFilter,
+            source: sourceFilter,
+            q: debouncedQuery || undefined,
+            limit: 250,
+          },
+          controller.signal
+        );
+        if (seq !== reqSeqRef.current) return;
+        setAppData(res);
+        setFetchError(null);
+      } catch (err) {
+        if (seq !== reqSeqRef.current) return;
+        const errName = err instanceof Error ? err.name : "";
+        const reason = controller.signal.reason;
+        const isTimeout =
+          errName === "TimeoutError" ||
+          (reason instanceof Error && reason.name === "TimeoutError");
+        if (errName === "AbortError" && !isTimeout) {
+          return;
+        }
+        setFetchError(
+          isTimeout
+            ? "获取运行日志超时，后台可能正在处理大批量数据"
+            : getErrorMessage(err, "获取运行日志失败")
+        );
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          inFlightRef.current = false;
+        }
+        if (seq === reqSeqRef.current) {
+          setInitialLoading(false);
+        }
+      }
+    },
+    [levelFilter, sourceFilter, debouncedQuery]
+  );
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      await fetchAppLogs();
+      await fetchAppLogs({ force: true });
     } finally {
       setLoading(false);
     }
   }, [fetchAppLogs]);
 
   useEffect(() => {
-    void fetchAppLogs();
+    void fetchAppLogs({ force: true });
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      inFlightRef.current = false;
+    };
   }, [fetchAppLogs]);
 
   useEffect(() => {
     if (!autoRefresh) return;
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || inFlightRef.current) return;
       void fetchAppLogs();
-    }, 2000);
+    }, LOG_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [autoRefresh, fetchAppLogs]);
 
@@ -125,7 +212,7 @@ export function LogsPage() {
     try {
       await api.clearAppLogs();
       toast.success("已清空业务运行日志");
-      await fetchAppLogs();
+      await fetchAppLogs({ force: true });
     } catch {
       toast.error("清空日志失败");
     }
@@ -248,22 +335,70 @@ export function LogsPage() {
                 <Copy className="size-3.5" />
                 复制
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void handleClearAppLogs()}
-              >
-                <Trash2 className="size-3.5" />
-                清空
-              </Button>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button variant="outline" size="sm">
+                    <Trash2 className="size-3.5" />
+                    清空
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>确认清空业务运行日志？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      清空后将移除当前记录的业务与接口运行日志，此操作不可撤销。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant="destructive"
+                      onClick={() => void handleClearAppLogs()}
+                    >
+                      确认清空
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </div>
           </div>
 
+          {fetchError && (
+            <Alert variant="destructive">
+              <AlertCircle />
+              <AlertTitle>日志加载异常</AlertTitle>
+              <AlertDescription className="flex w-full flex-wrap items-center justify-between gap-2">
+                <span>{fetchError}</span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => void refreshAll()}
+                  disabled={loading}
+                >
+                  重试
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
           <ScrollArea className="h-[520px] rounded-lg border bg-muted/20 p-2 font-mono text-xs">
-            {(appData?.logs ?? []).length === 0 ? (
+            {appData === null && initialLoading ? (
               <Empty className="h-80 p-6 font-sans">
                 <EmptyHeader>
-                  <EmptyDescription className="text-xs">暂无匹配的日志记录</EmptyDescription>
+                  <EmptyMedia variant="icon">
+                    <Loader2 className="size-4 animate-spin text-primary" />
+                  </EmptyMedia>
+                  <EmptyDescription className="text-xs">正在加载运行日志...</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (appData?.logs ?? []).length === 0 ? (
+              <Empty className="h-80 p-6 font-sans">
+                <EmptyHeader>
+                  <EmptyDescription className="text-xs">
+                    {fetchError && appData === null
+                      ? "无法获取日志记录，请点击重试或稍后再试"
+                      : "暂无匹配的日志记录"}
+                  </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : (

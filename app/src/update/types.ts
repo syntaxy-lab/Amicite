@@ -1,9 +1,13 @@
 export const DOCKER_SOCK = "/var/run/docker.sock";
 export const DEFAULT_IMAGE_REF = "ghcr.io/syntaxy-lab/amicite-app:latest";
+export const DEFAULT_GHCR_MIRRORS = ["ghcr.1ms.run", "ghcr.nju.edu.cn"] as const;
+export const DOCKER_CLIENT_USER_AGENT =
+  "docker/27.3.1 go/go1.22.7 git-commit/41ca978 kernel/6.8.0 os/linux arch/amd64";
 export const MAX_BUNDLE_LAYER_BYTES = 80 * 1024 * 1024;
 export const TAR_BLOCK_SIZE = 512;
 export const SHA256_DIGEST_RE = /^sha256:([0-9a-f]{64})$/i;
 export const LAYER_DOWNLOAD_TIMEOUT_MS = 120_000;
+export const REGISTRY_MIRROR_CACHE_TTL_MS = 15 * 60_000;
 
 export interface ParsedImageRef {
   raw: string;
@@ -92,6 +96,7 @@ export interface SelfUpdateOptions {
   watchtowerUrl?: string;
   inspectSelf?: () => Promise<InspectedSelfContainer | null>;
   onRestartRequested?: (exitCode: number) => void;
+  pullStallTimeoutMs?: number;
   canStartUpdate?: () =>
     | Promise<{ allowed: boolean; reason?: string }>
     | { allowed: boolean; reason?: string };

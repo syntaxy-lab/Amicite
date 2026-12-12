@@ -1,2 +1,9 @@
 #!/bin/bash
+
+SHARE_ROOT="/var/apps/amicite/shares/amicite"
+mkdir -p "$SHARE_ROOT/data" "$SHARE_ROOT/protocol-data/dbs" "$SHARE_ROOT/protocol-data/shares" "$SHARE_ROOT/protocol-data/log2" 2>/dev/null || true
+
+DATA_ROOT="${wizard_data_dir:-/vol1/1000/Amicite}"
+mkdir -p "$DATA_ROOT/data" "$DATA_ROOT/protocol-data/dbs" "$DATA_ROOT/protocol-data/shares" "$DATA_ROOT/protocol-data/log2" 2>/dev/null || true
+
 exit 0

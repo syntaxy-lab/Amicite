@@ -62,7 +62,8 @@ export function dockerPullImage(
   serverAddress: string,
   onProgress: (progress: number, detail: string) => void,
   platform?: string,
-  sockPath = DOCKER_SOCK
+  sockPath = DOCKER_SOCK,
+  stallTimeoutMs = 45_000
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const platformParam = platform ? `&platform=${encodeURIComponent(platform)}` : "";
@@ -77,6 +78,26 @@ export function dockerPullImage(
         })
       ).toString("base64");
     }
+    let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStallTimer = () => {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      clearStallTimer();
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearStallTimer();
+      reject(err);
+    };
     const req = http.request(
       {
         socketPath: sockPath,
@@ -85,81 +106,152 @@ export function dockerPullImage(
         headers: Object.keys(headers).length > 0 ? headers : undefined,
       },
       (res) => {
+        const armStallTimer = () => {
+          clearStallTimer();
+          if (stallTimeoutMs <= 0) return;
+          stallTimer = setTimeout(() => {
+            const err = new Error(`拉取镜像响应超时 (${Math.round(stallTimeoutMs / 1000)}s 无数据返回)`);
+            res.destroy(err);
+            req.destroy(err);
+            finishReject(err);
+          }, stallTimeoutMs);
+        };
+        armStallTimer();
+
         if ((res.statusCode ?? 500) >= 400) {
           const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("data", (c: Buffer) => {
+            armStallTimer();
+            chunks.push(c);
+          });
           res.on("end", () => {
-            reject(
+            finishReject(
               new Error(
                 `Docker 拉取镜像失败 (HTTP ${res.statusCode}): ${Buffer.concat(chunks).toString("utf8").slice(0, 240)}`
               )
             );
           });
+          res.on("error", (err) => finishReject(err instanceof Error ? err : new Error(String(err))));
           return;
         }
 
         const layerStates = new Map<string, { current: number; total: number; done: boolean }>();
         let buffer = "";
 
+        const processNdjsonLine = (trimmed: string): boolean => {
+          try {
+            const evt = JSON.parse(trimmed) as {
+              id?: string;
+              status?: string;
+              error?: string;
+              progressDetail?: { current?: number; total?: number };
+            };
+            if (evt.error) {
+              res.destroy();
+              req.destroy();
+              finishReject(new Error(evt.error));
+              return false;
+            }
+            if (evt.id) {
+              const prev = layerStates.get(evt.id) ?? {
+                current: 0,
+                total: 0,
+                done: false,
+              };
+              const st = (evt.status ?? "").toLowerCase();
+              if (st.includes("complete") || st.includes("already exists")) {
+                prev.done = true;
+                if (prev.total > 0) prev.current = prev.total;
+              } else if (evt.progressDetail?.total) {
+                prev.total = evt.progressDetail.total;
+                prev.current = evt.progressDetail.current ?? prev.current;
+              }
+              layerStates.set(evt.id, prev);
+            }
+            let pct = 20;
+            if (layerStates.size > 0) {
+              let doneCount = 0;
+              for (const item of layerStates.values()) {
+                if (item.done) doneCount += 1;
+              }
+              pct = 15 + Math.round((doneCount / layerStates.size) * 60);
+            }
+            const detail = evt.status
+              ? `${evt.status}${evt.id ? ` (${evt.id})` : ""}`
+              : "正在拉取镜像层...";
+            onProgress(Math.min(75, pct), detail);
+          } catch {
+            // ignore partial json line
+          }
+          return true;
+        };
+
         res.on("data", (chunk: Buffer) => {
+          armStallTimer();
           buffer += chunk.toString("utf8");
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
-            try {
-              const evt = JSON.parse(trimmed) as {
-                id?: string;
-                status?: string;
-                error?: string;
-                progressDetail?: { current?: number; total?: number };
-              };
-              if (evt.error) {
-                reject(new Error(evt.error));
-                return;
-              }
-              if (evt.id) {
-                const prev = layerStates.get(evt.id) ?? {
-                  current: 0,
-                  total: 0,
-                  done: false,
-                };
-                const st = (evt.status ?? "").toLowerCase();
-                if (st.includes("complete") || st.includes("already exists")) {
-                  prev.done = true;
-                  if (prev.total > 0) prev.current = prev.total;
-                } else if (evt.progressDetail?.total) {
-                  prev.total = evt.progressDetail.total;
-                  prev.current = evt.progressDetail.current ?? prev.current;
-                }
-                layerStates.set(evt.id, prev);
-              }
-              let pct = 20;
-              if (layerStates.size > 0) {
-                let doneCount = 0;
-                for (const item of layerStates.values()) {
-                  if (item.done) doneCount += 1;
-                }
-                pct = 15 + Math.round((doneCount / layerStates.size) * 60);
-              }
-              const detail = evt.status
-                ? `${evt.status}${evt.id ? ` (${evt.id})` : ""}`
-                : "正在拉取镜像层...";
-              onProgress(Math.min(75, pct), detail);
-            } catch {
-              // ignore partial json line
-            }
+            if (!processNdjsonLine(trimmed)) return;
           }
         });
 
-        res.on("end", () => resolve());
-        res.on("error", reject);
+        res.on("end", () => {
+          const trailing = buffer.trim();
+          buffer = "";
+          if (trailing && !processNdjsonLine(trailing)) {
+            return;
+          }
+          finishResolve();
+        });
+        res.on("error", (err) => finishReject(err instanceof Error ? err : new Error(String(err))));
       }
     );
-    req.on("error", reject);
+    if (stallTimeoutMs > 0) {
+      stallTimer = setTimeout(() => {
+        const err = new Error(`连接 Docker 拉取镜像超时 (${Math.round(stallTimeoutMs / 1000)}s)`);
+        req.destroy(err);
+        finishReject(err);
+      }, stallTimeoutMs);
+    }
+    req.on("error", (err) => finishReject(err instanceof Error ? err : new Error(String(err))));
     req.end();
   });
+}
+
+export async function dockerTagImage(
+  sourceImageRef: string,
+  targetRepo: string,
+  targetTag: string,
+  sockPath = DOCKER_SOCK
+): Promise<void> {
+  const res = await dockerRequest<{ message?: string }>(
+    "POST",
+    `/images/${encodeURIComponent(sourceImageRef)}/tag?repo=${encodeURIComponent(targetRepo)}&tag=${encodeURIComponent(targetTag)}`,
+    undefined,
+    15_000,
+    sockPath
+  );
+  if (res.status >= 300) {
+    throw new Error(
+      `标记镜像别名失败 (HTTP ${res.status}): ${res.data?.message || ""}`
+    );
+  }
+}
+
+export async function dockerUntagImage(
+  imageRef: string,
+  sockPath = DOCKER_SOCK
+): Promise<void> {
+  await dockerRequest(
+    "DELETE",
+    `/images/${encodeURIComponent(imageRef)}?noprune=1`,
+    undefined,
+    10_000,
+    sockPath
+  ).catch(() => undefined);
 }
 
 export async function inspectSelfContainer(

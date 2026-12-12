@@ -35,6 +35,7 @@ export const ROUTES: RouteDef[] = [
   // 跨设备迁移包与微备份目录导入导出
   { method: "GET", path: "/api/backup/export_package", handler: "backupExportPackageHandle" },
   { method: "POST", path: "/api/backup/import_package", handler: "backupImportPackageHandle" },
+  { method: "GET", path: "/api/backup/import_job", handler: "backupImportJobHandle" },
   { method: "POST", path: "/api/backup/wxbackup/scan", handler: "wxBackupScanHandle" },
   { method: "POST", path: "/api/backup/wxbackup/import", handler: "wxBackupImportHandle" },
 

@@ -85,6 +85,28 @@ export function upsertMessagesBatchRepo(
   opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
 ): number {
   if (!sessWxid || messages.length === 0) return 0;
+  return upsertMessagesMultiSessionBatchRepo(ctx, accountWxid, [[sessWxid, messages]], opts);
+}
+
+/**
+ * 跨会话单事务批量写入消息：
+ * - 在活跃 bulk scope 内跳过逐批次 FTS5 插入（延迟至分片索引阶段统一刷新），且仅在存在历史短 ID 时执行 legacy 回溯查询；
+ * - 对非 bulk scope 的 >=100 条大批次仍保留单事务延迟触发器并一次性补齐 FTS5，消除逐行 trigram 合并开销。
+ */
+export function upsertMessagesMultiSessionBatchRepo(
+  ctx: AccountRepoContext,
+  accountWxid: string,
+  bySession: Map<string, StoredMessage[]> | Iterable<[string, StoredMessage[]]>,
+  opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+): number {
+  const sessionEntries: Array<[string, StoredMessage[]]> = [];
+  let totalIncoming = 0;
+  for (const [sessWxid, msgs] of bySession) {
+    if (!sessWxid || msgs.length === 0) continue;
+    sessionEntries.push([sessWxid, msgs]);
+    totalIncoming += msgs.length;
+  }
+  if (totalIncoming === 0) return 0;
 
   const ensureSession = ctx.stmt(`
     INSERT OR IGNORE INTO sessions (wxid, nickname, contact_type, isgroup, updated_at)
@@ -180,314 +202,385 @@ export function upsertMessagesBatchRepo(
     UPDATE messages SET starred = ? WHERE sess_wxid = ? AND msg_id = ?
   `);
 
+  const updateSessionStats = ctx.stmt(`
+    UPDATE sessions SET
+      msg_count = msg_count + ?,
+      size_bytes = size_bytes + ?,
+      starred_count = starred_count + ?,
+      first_msg_time = CASE WHEN first_msg_time = 0 OR ? < first_msg_time THEN ? ELSE first_msg_time END,
+      last_msg_time = CASE WHEN ? >= last_msg_time THEN ? ELSE last_msg_time END,
+      last_msg_content = CASE WHEN ? >= last_msg_time AND ? != '' THEN ? ELSE last_msg_content END,
+      last_msg_type = CASE WHEN ? >= last_msg_time THEN ? ELSE last_msg_type END,
+      updated_at = ?
+    WHERE wxid = ?
+  `);
+
   const inBulkScope = ctx.isBulkIngestActive?.() === true;
-  const useBulkFts = inBulkScope || messages.length >= 100;
-  let inserted = 0;
-  let repaired = 0;
+  const useInlineBulkFts = !inBulkScope && totalIncoming >= 100;
+  let totalInserted = 0;
+  let totalRepaired = 0;
 
   withTransaction(ctx.db, () => {
-    const ensureIsGroup = isGroupWxid(sessWxid);
-    const ensureContactType = ensureIsGroup
-      ? CONTACT_TYPE.GROUP
-      : isWecomWxid(sessWxid)
-      ? CONTACT_TYPE.WECOM
-      : CONTACT_TYPE.FRIEND;
-    ensureSession.run(
-      sessWxid,
-      sessWxid,
-      ensureContactType,
-      ensureIsGroup ? 1 : 0,
-      Math.floor(Date.now() / 1000)
-    );
-
-    let addedSize = 0;
-    let addedStarred = 0;
-    let minNewTime = Number.MAX_SAFE_INTEGER;
-    let maxNewTime = 0;
-    let latestContent = "";
-    let latestMsgType = 1;
-
-    const dailyBuckets = new Map<
-      string,
-      {
-        ymd: string;
-        year: number;
-        ym: string;
-        hour: number;
-        weekday: number;
-        category: string;
-        msgType: number;
-        total: number;
-        sent: number;
-        received: number;
-        chars: number;
-        mediaBytes: number;
-        sentChars: number;
-        sentMediaBytes: number;
-        minTime: number;
-        maxTime: number;
-      }
-    >();
-
+    const nowSec = Math.floor(Date.now() / 1000);
     let maxRowidBefore = 0;
-    if (useBulkFts) {
+    if (useInlineBulkFts) {
       const maxRow = ctx.stmt("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get() as
         | { m: number }
         | undefined;
       maxRowidBefore = Number(maxRow?.m ?? 0);
-      if (!inBulkScope) {
-        ctx.db.exec("DROP TRIGGER IF EXISTS trg_msg_ai;");
-      }
+      ctx.db.exec("DROP TRIGGER IF EXISTS trg_msg_ai;");
     }
 
     try {
-      for (const m of messages) {
-        const msgId = String(m.id || `${m.create_time}|${m.speak}|${m.msg_type}|${m.content}`);
-        let effectiveMsgId = msgId;
-        const cat = classifyMessageCategory(m);
-        const parts = getBjtParts(m.create_time);
-        const isSent = m.speak === accountWxid ? 1 : 0;
-        const isReceived = m.speak !== accountWxid && m.speak !== "system" ? 1 : 0;
-        const searchText = buildSearchText(m);
-        const extraJson = serializeExtraFields(m);
-        const starred = m.starred ? 1 : 0;
+      for (const [sessWxid, messages] of sessionEntries) {
+        const ensureIsGroup = isGroupWxid(sessWxid);
+        const ensureContactType = ensureIsGroup
+          ? CONTACT_TYPE.GROUP
+          : isWecomWxid(sessWxid)
+          ? CONTACT_TYPE.WECOM
+          : CONTACT_TYPE.FRIEND;
+        ensureSession.run(sessWxid, sessWxid, ensureContactType, ensureIsGroup ? 1 : 0, nowSec);
 
-        if (/^\d{10,}$/.test(msgId) || /^h_[0-9a-f]{20}$/.test(msgId)) {
-          const legacy = findLegacyRowIdMatch.get(
+        let sessInserted = 0;
+        let sessRepaired = 0;
+        let addedSize = 0;
+        let addedStarred = 0;
+        let minNewTime = Number.MAX_SAFE_INTEGER;
+        let maxNewTime = 0;
+        let latestContent = "";
+        let latestMsgType = 1;
+
+        const dailyBuckets = new Map<
+          string,
+          {
+            ymd: string;
+            year: number;
+            ym: string;
+            hour: number;
+            weekday: number;
+            category: string;
+            msgType: number;
+            total: number;
+            sent: number;
+            received: number;
+            chars: number;
+            mediaBytes: number;
+            sentChars: number;
+            sentMediaBytes: number;
+            minTime: number;
+            maxTime: number;
+          }
+        >();
+
+        for (const m of messages) {
+          const msgId = String(m.id || `${m.create_time}|${m.speak}|${m.msg_type}|${m.content}`);
+          let effectiveMsgId = msgId;
+          const cat = classifyMessageCategory(m);
+          const parts = getBjtParts(m.create_time);
+          const isSent = m.speak === accountWxid ? 1 : 0;
+          const isReceived = m.speak !== accountWxid && m.speak !== "system" ? 1 : 0;
+          const searchText = buildSearchText(m);
+          const extraJson = serializeExtraFields(m);
+          const starred = m.starred ? 1 : 0;
+
+          const isCanonicalIncoming = /^\d{10,}$/.test(msgId) || /^h_[0-9a-f]{20}$/.test(msgId);
+          const isShortNumericIncoming = !isCanonicalIncoming && /^\d{1,9}$/.test(msgId);
+          if (isCanonicalIncoming && (!inBulkScope || (ctx.hasBulkLegacyShortIds?.() ?? true))) {
+            const legacy = findLegacyRowIdMatch.get(
+              sessWxid,
+              m.create_time,
+              m.msg_type,
+              m.speak ?? "",
+              m.content ?? ""
+            ) as { rowid: number; msg_id: string } | undefined;
+            if (legacy && legacy.msg_id !== msgId) {
+              upgradeLegacyMsgId.run(msgId, Number(legacy.rowid));
+            }
+          } else if (
+            isShortNumericIncoming &&
+            (!inBulkScope || (ctx.hasBulkCanonicalIds?.() ?? true))
+          ) {
+            const canonical = findCanonicalMsgMatch.get(
+              sessWxid,
+              m.create_time,
+              m.msg_type,
+              m.speak ?? "",
+              m.content ?? ""
+            ) as { rowid: number; msg_id: string } | undefined;
+            if (canonical?.msg_id) {
+              effectiveMsgId = canonical.msg_id;
+            }
+          }
+
+          const res = insertMsg.run(
             sessWxid,
-            m.create_time,
+            effectiveMsgId,
             m.msg_type,
-            m.speak ?? "",
-            m.content ?? ""
-          ) as { rowid: number; msg_id: string } | undefined;
-          if (legacy && legacy.msg_id !== msgId) {
-            upgradeLegacyMsgId.run(msgId, Number(legacy.rowid));
-          }
-        } else if (/^\d{1,9}$/.test(msgId)) {
-          const canonical = findCanonicalMsgMatch.get(
-            sessWxid,
+            m.sub_type ?? "",
+            cat,
             m.create_time,
-            m.msg_type,
+            parts.ymd,
+            parts.ym,
+            parts.year,
+            parts.hour,
+            parts.weekday,
+            isSent,
             m.speak ?? "",
-            m.content ?? ""
-          ) as { rowid: number; msg_id: string } | undefined;
-          if (canonical?.msg_id) {
-            effectiveMsgId = canonical.msg_id;
-          }
-        }
+            m.speak_name ?? "",
+            m.speak_display ?? "",
+            m.speak_head ?? "",
+            m.content ?? "",
+            searchText,
+            m.media_url ?? "",
+            m.thumb_url ?? "",
+            m.file_name ?? "",
+            m.file_size ?? 0,
+            starred,
+            extraJson ? 1 : 0
+          );
 
-        const res = insertMsg.run(
-          sessWxid,
-          effectiveMsgId,
-          m.msg_type,
-          m.sub_type ?? "",
-          cat,
-          m.create_time,
-          parts.ymd,
-          parts.ym,
-          parts.year,
-          parts.hour,
-          parts.weekday,
-          isSent,
-          m.speak ?? "",
-          m.speak_name ?? "",
-          m.speak_display ?? "",
-          m.speak_head ?? "",
-          m.content ?? "",
-          searchText,
-          m.media_url ?? "",
-          m.thumb_url ?? "",
-          m.file_name ?? "",
-          m.file_size ?? 0,
-          starred,
-          extraJson ? 1 : 0
-        );
+          if (Number(res.changes) > 0) {
+            sessInserted += 1;
+            if (inBulkScope) {
+              if (/^\d{1,9}$/.test(effectiveMsgId)) {
+                ctx.markBulkLegacyShortIdSeen?.();
+              } else if (
+                /^\d{10,}$/.test(effectiveMsgId) ||
+                /^h_[0-9a-f]{20}$/.test(effectiveMsgId)
+              ) {
+                ctx.markBulkCanonicalIdSeen?.();
+              }
+            }
+            if (extraJson) {
+              insertExtra.run(Number(res.lastInsertRowid), extraJson);
+            }
+            const estSize = estimateMessageSize(m);
+            addedSize += estSize;
+            if (starred) addedStarred += 1;
+            if (m.create_time < minNewTime) minNewTime = m.create_time;
+            if (m.create_time >= maxNewTime) {
+              maxNewTime = m.create_time;
+              latestContent = m.content ?? "";
+              latestMsgType = m.msg_type;
+            }
 
-        if (Number(res.changes) > 0) {
-          inserted += 1;
-          if (extraJson) {
-            insertExtra.run(Number(res.lastInsertRowid), extraJson);
-          }
-          const estSize = estimateMessageSize(m);
-          addedSize += estSize;
-          if (starred) addedStarred += 1;
-          if (m.create_time < minNewTime) minNewTime = m.create_time;
-          if (m.create_time >= maxNewTime) {
-            maxNewTime = m.create_time;
-            latestContent = m.content ?? "";
-            latestMsgType = m.msg_type;
-          }
+            const bKey = `${parts.ymd}|${parts.hour}|${cat}|${m.msg_type}`;
+            let b = dailyBuckets.get(bKey);
+            if (!b) {
+              b = {
+                ymd: parts.ymd,
+                year: parts.year,
+                ym: parts.ym,
+                hour: parts.hour,
+                weekday: parts.weekday,
+                category: cat,
+                msgType: m.msg_type,
+                total: 0,
+                sent: 0,
+                received: 0,
+                chars: 0,
+                mediaBytes: 0,
+                sentChars: 0,
+                sentMediaBytes: 0,
+                minTime: m.create_time,
+                maxTime: m.create_time,
+              };
+              dailyBuckets.set(bKey, b);
+            }
+            b.total += 1;
+            b.sent += isSent;
+            b.received += isReceived;
+            if (m.msg_type === 1) {
+              const len = (m.content ?? "").length;
+              b.chars += len;
+              if (isSent) b.sentChars += len;
+            }
+            if (m.msg_type !== 1 && m.msg_type !== 10000) {
+              b.mediaBytes += estSize;
+              if (isSent) b.sentMediaBytes += estSize;
+            }
+            if (m.create_time < b.minTime) b.minTime = m.create_time;
+            if (m.create_time > b.maxTime) b.maxTime = m.create_time;
+          } else {
+            if (opts.replaceStars && m.starred !== undefined) {
+              upsertStar.run(starred, sessWxid, effectiveMsgId);
+            }
+            if (opts.repairMediaAndMeta && selectExistingForRepair && updateExistingRepair) {
+              const incomingMedia = m.media_url ?? "";
+              const incomingThumb = m.thumb_url ?? "";
+              const incomingSpeakName = m.speak_name ?? "";
+              const incomingSpeakHead = m.speak_head ?? "";
+              const incomingFileName = m.file_name ?? "";
+              const incomingFileSize = m.file_size ?? 0;
+              const incomingSubType = m.sub_type ?? "";
+              const shouldCheckRepair =
+                opts.repairMediaAndMeta === "media_only"
+                  ? Boolean(
+                      incomingMedia ||
+                        incomingThumb ||
+                        incomingFileName ||
+                        incomingFileSize > 0
+                    )
+                  : Boolean(
+                      incomingMedia ||
+                        incomingThumb ||
+                        incomingSpeakName ||
+                        incomingSpeakHead ||
+                        incomingFileName ||
+                        incomingFileSize > 0 ||
+                        incomingSubType ||
+                        extraJson
+                    );
+              if (shouldCheckRepair) {
+                const ex = selectExistingForRepair.get(sessWxid, effectiveMsgId) as
+                  | {
+                      rowid: number;
+                      sub_type: string;
+                      speak_name: string;
+                      speak_head: string;
+                      media_url: string;
+                      thumb_url: string;
+                      file_name: string;
+                      file_size: number;
+                      has_extra: number;
+                      extra_json: string | null;
+                    }
+                  | undefined;
+                if (ex) {
+                  const nextMedia =
+                    !hasValidLocalOrHttpMediaUrl(ex.media_url) && incomingMedia
+                      ? incomingMedia
+                      : ex.media_url;
+                  const nextThumb =
+                    !hasValidLocalOrHttpMediaUrl(ex.thumb_url) && incomingThumb
+                      ? incomingThumb
+                      : ex.thumb_url;
+                  const nextSpeakName =
+                    !ex.speak_name && incomingSpeakName ? incomingSpeakName : ex.speak_name;
+                  const nextSpeakHead =
+                    !hasValidLocalOrHttpMediaUrl(ex.speak_head) && incomingSpeakHead
+                      ? incomingSpeakHead
+                      : ex.speak_head;
+                  const nextFileName =
+                    !ex.file_name && incomingFileName ? incomingFileName : ex.file_name;
+                  const nextFileSize =
+                    ex.file_size <= 0 && incomingFileSize > 0 ? incomingFileSize : ex.file_size;
+                  const nextSubType =
+                    !ex.sub_type && incomingSubType ? incomingSubType : ex.sub_type;
 
-          const bKey = `${parts.ymd}|${parts.hour}|${cat}|${m.msg_type}`;
-          let b = dailyBuckets.get(bKey);
-          if (!b) {
-            b = {
-              ymd: parts.ymd,
-              year: parts.year,
-              ym: parts.ym,
-              hour: parts.hour,
-              weekday: parts.weekday,
-              category: cat,
-              msgType: m.msg_type,
-              total: 0,
-              sent: 0,
-              received: 0,
-              chars: 0,
-              mediaBytes: 0,
-              sentChars: 0,
-              sentMediaBytes: 0,
-              minTime: m.create_time,
-              maxTime: m.create_time,
-            };
-            dailyBuckets.set(bKey, b);
-          }
-          b.total += 1;
-          b.sent += isSent;
-          b.received += isReceived;
-          if (m.msg_type === 1) {
-            const len = (m.content ?? "").length;
-            b.chars += len;
-            if (isSent) b.sentChars += len;
-          }
-          if (m.msg_type !== 1 && m.msg_type !== 10000) {
-            b.mediaBytes += estSize;
-            if (isSent) b.sentMediaBytes += estSize;
-          }
-          if (m.create_time < b.minTime) b.minTime = m.create_time;
-          if (m.create_time > b.maxTime) b.maxTime = m.create_time;
-        } else {
-          if (opts.replaceStars && m.starred !== undefined) {
-            upsertStar.run(starred, sessWxid, effectiveMsgId);
-          }
-          if (opts.repairMediaAndMeta && selectExistingForRepair && updateExistingRepair) {
-            const incomingMedia = m.media_url ?? "";
-            const incomingThumb = m.thumb_url ?? "";
-            const incomingSpeakName = m.speak_name ?? "";
-            const incomingSpeakHead = m.speak_head ?? "";
-            const incomingFileName = m.file_name ?? "";
-            const incomingFileSize = m.file_size ?? 0;
-            const incomingSubType = m.sub_type ?? "";
-            const shouldCheckRepair =
-              opts.repairMediaAndMeta === "media_only"
-                ? Boolean(
-                    incomingMedia ||
-                      incomingThumb ||
-                      incomingFileName ||
-                      incomingFileSize > 0
-                  )
-                : Boolean(
-                    incomingMedia ||
-                      incomingThumb ||
-                      incomingSpeakName ||
-                      incomingSpeakHead ||
-                      incomingFileName ||
-                      incomingFileSize > 0 ||
-                      incomingSubType ||
-                      extraJson
-                  );
-            if (shouldCheckRepair) {
-              const ex = selectExistingForRepair.get(sessWxid, effectiveMsgId) as
-                | {
-                    rowid: number;
-                    sub_type: string;
-                    speak_name: string;
-                    speak_head: string;
-                    media_url: string;
-                    thumb_url: string;
-                    file_name: string;
-                    file_size: number;
-                    has_extra: number;
-                    extra_json: string | null;
-                  }
-                | undefined;
-              if (ex) {
-                const nextMedia =
-                  !hasValidLocalOrHttpMediaUrl(ex.media_url) && incomingMedia
-                    ? incomingMedia
-                    : ex.media_url;
-                const nextThumb =
-                  !hasValidLocalOrHttpMediaUrl(ex.thumb_url) && incomingThumb
-                    ? incomingThumb
-                    : ex.thumb_url;
-                const nextSpeakName =
-                  !ex.speak_name && incomingSpeakName ? incomingSpeakName : ex.speak_name;
-                const nextSpeakHead =
-                  !hasValidLocalOrHttpMediaUrl(ex.speak_head) && incomingSpeakHead
-                    ? incomingSpeakHead
-                    : ex.speak_head;
-                const nextFileName =
-                  !ex.file_name && incomingFileName ? incomingFileName : ex.file_name;
-                const nextFileSize =
-                  ex.file_size <= 0 && incomingFileSize > 0 ? incomingFileSize : ex.file_size;
-                const nextSubType =
-                  !ex.sub_type && incomingSubType ? incomingSubType : ex.sub_type;
-
-                let nextExtraJson: string | null = null;
-                if (extraJson) {
-                  if (!ex.extra_json) {
-                    nextExtraJson = extraJson;
-                  } else {
-                    try {
-                      const prevObj = JSON.parse(ex.extra_json) as Record<string, unknown>;
-                      const incObj = JSON.parse(extraJson) as Record<string, unknown>;
-                      let extraUpdated = false;
-                      for (const [k, v] of Object.entries(incObj)) {
-                        if (v === undefined || v === null || v === "") continue;
-                        const prevVal = prevObj[k];
-                        if (
-                          prevVal === undefined ||
-                          prevVal === null ||
-                          prevVal === "" ||
-                          ((k === "voice_src") &&
-                            typeof prevVal === "string" &&
-                            !hasValidLocalOrHttpMediaUrl(prevVal))
-                        ) {
-                          prevObj[k] = v;
-                          extraUpdated = true;
-                        }
-                      }
-                      if (extraUpdated) {
-                        nextExtraJson = JSON.stringify(prevObj);
-                      }
-                    } catch {
+                  let nextExtraJson: string | null = null;
+                  if (extraJson) {
+                    if (!ex.extra_json) {
                       nextExtraJson = extraJson;
+                    } else {
+                      try {
+                        const prevObj = JSON.parse(ex.extra_json) as Record<string, unknown>;
+                        const incObj = JSON.parse(extraJson) as Record<string, unknown>;
+                        let extraUpdated = false;
+                        for (const [k, v] of Object.entries(incObj)) {
+                          if (v === undefined || v === null || v === "") continue;
+                          const prevVal = prevObj[k];
+                          if (
+                            prevVal === undefined ||
+                            prevVal === null ||
+                            prevVal === "" ||
+                            (k === "voice_src" &&
+                              typeof prevVal === "string" &&
+                              !hasValidLocalOrHttpMediaUrl(prevVal))
+                          ) {
+                            prevObj[k] = v;
+                            extraUpdated = true;
+                          }
+                        }
+                        if (extraUpdated) {
+                          nextExtraJson = JSON.stringify(prevObj);
+                        }
+                      } catch {
+                        nextExtraJson = extraJson;
+                      }
                     }
                   }
-                }
-                const nextHasExtra = nextExtraJson ? 1 : ex.has_extra;
-                if (
-                  nextMedia !== ex.media_url ||
-                  nextThumb !== ex.thumb_url ||
-                  nextSpeakName !== ex.speak_name ||
-                  nextSpeakHead !== ex.speak_head ||
-                  nextFileName !== ex.file_name ||
-                  nextFileSize !== ex.file_size ||
-                  nextSubType !== ex.sub_type ||
-                  nextExtraJson !== null
-                ) {
-                  updateExistingRepair.run(
-                    nextSubType,
-                    nextSpeakName,
-                    nextSpeakHead,
-                    nextMedia,
-                    nextThumb,
-                    nextFileName,
-                    nextFileSize,
-                    nextHasExtra,
-                    Number(ex.rowid)
-                  );
-                  if (nextExtraJson) {
-                    insertExtra.run(Number(ex.rowid), nextExtraJson);
+                  const nextHasExtra = nextExtraJson ? 1 : ex.has_extra;
+                  if (
+                    nextMedia !== ex.media_url ||
+                    nextThumb !== ex.thumb_url ||
+                    nextSpeakName !== ex.speak_name ||
+                    nextSpeakHead !== ex.speak_head ||
+                    nextFileName !== ex.file_name ||
+                    nextFileSize !== ex.file_size ||
+                    nextSubType !== ex.sub_type ||
+                    nextExtraJson !== null
+                  ) {
+                    updateExistingRepair.run(
+                      nextSubType,
+                      nextSpeakName,
+                      nextSpeakHead,
+                      nextMedia,
+                      nextThumb,
+                      nextFileName,
+                      nextFileSize,
+                      nextHasExtra,
+                      Number(ex.rowid)
+                    );
+                    if (nextExtraJson) {
+                      insertExtra.run(Number(ex.rowid), nextExtraJson);
+                    }
+                    sessRepaired += 1;
                   }
-                  repaired += 1;
                 }
               }
             }
           }
         }
+
+        if (sessInserted > 0) {
+          for (const b of dailyBuckets.values()) {
+            upsertDaily.run(
+              sessWxid,
+              b.ymd,
+              b.year,
+              b.ym,
+              b.hour,
+              b.weekday,
+              b.category,
+              b.msgType,
+              b.total,
+              b.sent,
+              b.received,
+              b.chars,
+              b.mediaBytes,
+              b.sentChars,
+              b.sentMediaBytes,
+              b.minTime,
+              b.maxTime
+            );
+          }
+
+          updateSessionStats.run(
+            sessInserted,
+            addedSize,
+            addedStarred,
+            minNewTime,
+            minNewTime,
+            maxNewTime,
+            maxNewTime,
+            maxNewTime,
+            latestContent,
+            latestContent,
+            maxNewTime,
+            latestMsgType,
+            nowSec,
+            sessWxid
+          );
+        } else if (opts.replaceStars) {
+          recalculateSessionStarCountRepo(ctx, sessWxid);
+        }
+
+        totalInserted += sessInserted;
+        totalRepaired += sessRepaired;
       }
 
-      if (useBulkFts && inserted > 0) {
+      if (useInlineBulkFts && totalInserted > 0) {
         ctx.stmt(`
           INSERT INTO messages_fts(rowid, search_text, speak_name)
           SELECT rowid, search_text, speak_name
@@ -496,82 +589,21 @@ export function upsertMessagesBatchRepo(
         `).run(maxRowidBefore);
       }
     } finally {
-      if (useBulkFts && !inBulkScope) {
+      if (useInlineBulkFts) {
         ctx.db.exec(MSG_AFTER_INSERT_TRIGGER_SQL);
       }
     }
 
-    if (inserted > 0) {
-      for (const b of dailyBuckets.values()) {
-        upsertDaily.run(
-          sessWxid,
-          b.ymd,
-          b.year,
-          b.ym,
-          b.hour,
-          b.weekday,
-          b.category,
-          b.msgType,
-          b.total,
-          b.sent,
-          b.received,
-          b.chars,
-          b.mediaBytes,
-          b.sentChars,
-          b.sentMediaBytes,
-          b.minTime,
-          b.maxTime
-        );
-      }
-
-      ctx.stmt(`
-        UPDATE sessions SET
-          msg_count = msg_count + ?,
-          size_bytes = size_bytes + ?,
-          starred_count = starred_count + ?,
-          first_msg_time = CASE WHEN first_msg_time = 0 OR ? < first_msg_time THEN ? ELSE first_msg_time END,
-          last_msg_time = CASE WHEN ? >= last_msg_time THEN ? ELSE last_msg_time END,
-          last_msg_content = CASE WHEN ? >= last_msg_time AND ? != '' THEN ? ELSE last_msg_content END,
-          last_msg_type = CASE WHEN ? >= last_msg_time THEN ? ELSE last_msg_type END,
-          updated_at = ?
-        WHERE wxid = ?
-      `).run(
-        inserted,
-        addedSize,
-        addedStarred,
-        minNewTime,
-        minNewTime,
-        maxNewTime,
-        maxNewTime,
-        maxNewTime,
-        latestContent,
-        latestContent,
-        maxNewTime,
-        latestMsgType,
-        Math.floor(Date.now() / 1000),
-        sessWxid
-      );
-
+    if (totalInserted > 0 || totalRepaired > 0) {
       if (inBulkScope && ctx.markBulkIngestDirty) {
         ctx.markBulkIngestDirty();
       } else {
         ctx.bumpDataVersion();
       }
-    } else {
-      if (opts.replaceStars) {
-        recalculateSessionStarCountRepo(ctx, sessWxid);
-      }
-      if (repaired > 0) {
-        if (inBulkScope && ctx.markBulkIngestDirty) {
-          ctx.markBulkIngestDirty();
-        } else {
-          ctx.bumpDataVersion();
-        }
-      }
     }
   });
 
-  return inserted;
+  return totalInserted;
 }
 
 /** Check whether a session still has placeholder message metadata needing backfill repair. */

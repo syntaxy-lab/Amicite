@@ -47,19 +47,24 @@ export function throwIfImportAborted(signal?: AbortSignal): void {
   }
 }
 
-export async function yieldToEventLoop(): Promise<void> {
-  await new Promise<void>((resolve) => setImmediate(resolve));
+export async function yieldToEventLoop(delayMs = 0): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
 }
 
-async function collectCopyTasksSkippingEncryptedBlobs(
+const MEDIA_COPY_CONCURRENCY = 6;
+const SCAN_PROGRESS_INTERVAL_MS = 300;
+
+export async function collectCopyTasksSkippingEncryptedBlobs(
   srcDir: string,
   dstDir: string,
   tasks: MediaCopyTask[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onScanProgress?: (info: { discoveredFiles: number; discoveredBytes: number }) => void
 ): Promise<number> {
   if (!fs.existsSync(srcDir)) return 0;
   let totalBytes = 0;
   let walkedEntries = 0;
+  let lastScanEmitAt = Date.now();
   const stack: Array<{ src: string; dst: string }> = [{ src: srcDir, dst: dstDir }];
 
   while (stack.length > 0) {
@@ -76,6 +81,14 @@ async function collectCopyTasksSkippingEncryptedBlobs(
       walkedEntries += 1;
       if (walkedEntries % 100 === 0) {
         throwIfImportAborted(signal);
+        const now = Date.now();
+        if (onScanProgress && now - lastScanEmitAt >= SCAN_PROGRESS_INTERVAL_MS) {
+          lastScanEmitAt = now;
+          onScanProgress({
+            discoveredFiles: tasks.length,
+            discoveredBytes: totalBytes,
+          });
+        }
         await yieldToEventLoop();
       }
       const srcPath = path.join(current.src, entry.name);
@@ -115,12 +128,14 @@ export async function copyWxBackupAccountMedia(
   targetMediaRoot: string,
   opts?: {
     signal?: AbortSignal;
+    onScanProgress?: (info: { discoveredFiles: number; discoveredBytes: number }) => void;
     onProgress?: (info: {
       copiedFiles: number;
       totalFiles: number;
       copiedBytes: number;
       totalBytes: number;
       speedBps: number;
+      etaMs: number;
     }) => void;
   }
 ): Promise<number> {
@@ -146,7 +161,8 @@ export async function copyWxBackupAccountMedia(
         srcMediaDir,
         dstMediaDir,
         tasks,
-        opts?.signal
+        opts?.signal,
+        opts?.onScanProgress
       );
     }
   }
@@ -155,11 +171,35 @@ export async function copyWxBackupAccountMedia(
     return 0;
   }
 
-  const madeDirs = new Set<string>();
+  const dirPromises = new Map<string, Promise<void>>();
+  const ensureDirOnce = (dirPath: string): Promise<void> => {
+    let pending = dirPromises.get(dirPath);
+    if (!pending) {
+      pending = fs.promises.mkdir(dirPath, { recursive: true }).then(() => undefined);
+      dirPromises.set(dirPath, pending);
+    }
+    return pending;
+  };
+
+  let nextIdx = 0;
   let copiedFiles = 0;
   let copiedBytes = 0;
   let lastEmitAt = 0;
   const startedAt = Date.now();
+
+  const computeStats = (now: number) => {
+    const elapsedMs = Math.max(1, now - startedAt);
+    const speedBps = copiedBytes > 0 ? Math.round((copiedBytes * 1000) / elapsedMs) : 0;
+    let etaMs = 0;
+    if (copiedFiles < tasks.length) {
+      if (totalBytes > 0 && copiedBytes > 0 && speedBps > 0) {
+        etaMs = Math.max(0, Math.round(((totalBytes - copiedBytes) / speedBps) * 1000));
+      } else if (copiedFiles > 0) {
+        etaMs = Math.max(0, Math.round(((tasks.length - copiedFiles) / copiedFiles) * elapsedMs));
+      }
+    }
+    return { speedBps, etaMs };
+  };
 
   opts?.onProgress?.({
     copiedFiles: 0,
@@ -167,34 +207,42 @@ export async function copyWxBackupAccountMedia(
     copiedBytes: 0,
     totalBytes,
     speedBps: 0,
+    etaMs: 0,
   });
 
-  for (const task of tasks) {
-    throwIfImportAborted(opts?.signal);
-    const dstDir = path.dirname(task.dst);
-    if (!madeDirs.has(dstDir)) {
-      await fs.promises.mkdir(dstDir, { recursive: true });
-      madeDirs.add(dstDir);
-    }
-    await linkOrCopyFile(task.src, task.dst);
-    copiedFiles += 1;
-    copiedBytes += task.size;
+  const workerCount = Math.min(MEDIA_COPY_CONCURRENCY, tasks.length);
+  const runWorker = async () => {
+    while (true) {
+      throwIfImportAborted(opts?.signal);
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= tasks.length) break;
+      const task = tasks[idx]!;
+      await ensureDirOnce(path.dirname(task.dst));
+      await linkOrCopyFile(task.src, task.dst);
+      copiedFiles += 1;
+      copiedBytes += task.size;
 
-    const now = Date.now();
-    if (now - lastEmitAt >= 250 || copiedFiles === tasks.length) {
-      lastEmitAt = now;
-      const elapsedSec = Math.max(0.25, (now - startedAt) / 1000);
-      const speedBps = copiedBytes > 0 ? Math.round(copiedBytes / elapsedSec) : 0;
-      opts?.onProgress?.({
-        copiedFiles,
-        totalFiles: tasks.length,
-        copiedBytes,
-        totalBytes,
-        speedBps,
-      });
-      await yieldToEventLoop();
+      const now = Date.now();
+      if (now - lastEmitAt >= 250 || copiedFiles === tasks.length) {
+        lastEmitAt = now;
+        const { speedBps, etaMs } = computeStats(now);
+        opts?.onProgress?.({
+          copiedFiles,
+          totalFiles: tasks.length,
+          copiedBytes,
+          totalBytes,
+          speedBps,
+          etaMs,
+        });
+      }
+      if (copiedFiles % 16 === 0) {
+        await yieldToEventLoop();
+      }
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   return copiedFiles;
 }

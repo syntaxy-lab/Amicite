@@ -540,17 +540,25 @@ export async function trySyncFromSharedXb(opts: {
           list.push(parsed);
         }
 
+        let sliceStartMs = Date.now();
         for (const [sessWxid, batch] of bySession.entries()) {
-          const added = accountDb.upsertMessagesBatch(wxid, sessWxid, batch, {
-            repairMediaAndMeta: mode === "full" ? true : "media_only",
-          });
-          touchedSessions.add(sessWxid);
-          if (added > 0) {
-            addedMessages += added;
-            for (const m of batch) {
-              addedBytes += estimateMessageSize(m);
-              if (m.media_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.media_url);
-              if (m.thumb_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.thumb_url);
+          for (let offset = 0; offset < batch.length; offset += 250) {
+            const subBatch = batch.length > 250 ? batch.slice(offset, offset + 250) : batch;
+            const added = accountDb.upsertMessagesBatch(wxid, sessWxid, subBatch, {
+              repairMediaAndMeta: mode === "full" ? true : "media_only",
+            });
+            touchedSessions.add(sessWxid);
+            if (added > 0) {
+              addedMessages += added;
+              for (const m of subBatch) {
+                addedBytes += estimateMessageSize(m);
+                if (m.media_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.media_url);
+                if (m.thumb_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.thumb_url);
+              }
+            }
+            if (Date.now() - sliceStartMs >= 25) {
+              await yieldToEventLoop();
+              sliceStartMs = Date.now();
             }
           }
         }

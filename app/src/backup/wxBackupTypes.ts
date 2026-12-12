@@ -51,7 +51,7 @@ export interface WxBackupImportResult {
 
 export interface WxBackupImportProgress {
   wxid: string;
-  phase: "preparing" | "messages" | "media" | "finalizing";
+  phase: "preparing" | "messages" | "indexing" | "media" | "finalizing";
   proc: number;
   msg: string;
   sessionsTotal: number;
@@ -62,6 +62,7 @@ export interface WxBackupImportProgress {
   mediaFilesTotal: number;
   mediaFilesCopied: number;
   speedBps: number;
+  etaMs: number;
 }
 
 export interface WxBackupFriendRecord {

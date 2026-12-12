@@ -40,6 +40,21 @@ export interface ArchiveManifest {
   };
 }
 
+export type ArchiveImportPhase =
+  | "unpacking"
+  | "validating"
+  | "restoring_db"
+  | "restoring_media"
+  | "finalizing";
+
+export interface ArchiveImportProgress {
+  phase: ArchiveImportPhase;
+  proc: number;
+  msg: string;
+  wxid?: string;
+  nickname?: string;
+}
+
 export interface ImportArchiveResult {
   wxid: string;
   nickname: string;
@@ -361,35 +376,111 @@ function isSqliteFile(filePath: string): boolean {
   }
 }
 
-function moveOrCopyDirContents(srcDir: string, destDir: string, overwrite = true): number {
-  if (!fs.existsSync(srcDir)) return 0;
+export function isArchiveHeaderValid(filePath: string): boolean {
+  try {
+    return isGzipFile(filePath) || isSqliteFile(filePath);
+  } catch {
+    return false;
+  }
+}
+
+async function yieldArchiveEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+async function countFilesRecursiveAsync(dirPath: string): Promise<number> {
+  if (!fs.existsSync(dirPath)) return 0;
   let count = 0;
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const src = path.join(srcDir, entry.name);
-    const dst = path.join(destDir, entry.name);
-    if (entry.isSymbolicLink()) {
+  let walked = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(cur, { withFileTypes: true });
+    } catch {
       continue;
     }
-    if (entry.isDirectory()) {
-      fs.mkdirSync(dst, { recursive: true });
-      count += moveOrCopyDirContents(src, dst, overwrite);
-    } else if (entry.isFile()) {
-      if (!overwrite && fs.existsSync(dst)) continue;
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      try {
-        fs.renameSync(src, dst);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === "EXDEV") {
-          fs.copyFileSync(src, dst);
-        } else {
-          throw err;
-        }
+    for (const entry of entries) {
+      walked += 1;
+      if (walked % 200 === 0) {
+        await yieldArchiveEventLoop();
       }
-      count += 1;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        stack.push(path.join(cur, entry.name));
+      } else if (entry.isFile()) {
+        count += 1;
+      }
     }
   }
   return count;
+}
+
+async function moveOrCopyDirContentsAsync(
+  srcDir: string,
+  destDir: string,
+  overwrite = true,
+  onProgress?: (copied: number, total: number) => void
+): Promise<number> {
+  if (!fs.existsSync(srcDir)) return 0;
+  const totalFiles = await countFilesRecursiveAsync(srcDir);
+  if (totalFiles === 0) return 0;
+
+  let copied = 0;
+  let lastEmitAt = 0;
+  const createdDirs = new Set<string>();
+  const stack: Array<{ src: string; dst: string }> = [{ src: srcDir, dst: destDir }];
+
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(cur.src, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const src = path.join(cur.src, entry.name);
+      const dst = path.join(cur.dst, entry.name);
+      if (entry.isDirectory()) {
+        if (!createdDirs.has(dst)) {
+          await fs.promises.mkdir(dst, { recursive: true });
+          createdDirs.add(dst);
+        }
+        stack.push({ src, dst });
+      } else if (entry.isFile()) {
+        if (overwrite || !fs.existsSync(dst)) {
+          const dstParent = path.dirname(dst);
+          if (!createdDirs.has(dstParent)) {
+            await fs.promises.mkdir(dstParent, { recursive: true });
+            createdDirs.add(dstParent);
+          }
+          try {
+            await fs.promises.rename(src, dst);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "EXDEV") {
+              await fs.promises.copyFile(src, dst);
+            } else {
+              throw err;
+            }
+          }
+          copied += 1;
+          const now = Date.now();
+          if (now - lastEmitAt >= 200 || copied === totalFiles) {
+            lastEmitAt = now;
+            onProgress?.(copied, totalFiles);
+          }
+          if (copied % 16 === 0) {
+            await yieldArchiveEventLoop();
+          }
+        }
+      }
+    }
+  }
+  return copied;
 }
 
 export async function importAccountArchiveFile(
@@ -400,6 +491,7 @@ export async function importAccountArchiveFile(
     overrideWxid?: string;
     overrideNickname?: string;
     authorizeAccount?: (wxid: string) => void;
+    onProgress?: (progress: ArchiveImportProgress) => void;
   } = {}
 ): Promise<ImportArchiveResult> {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-import-"));
@@ -409,7 +501,28 @@ export async function importAccountArchiveFile(
     let mediaDir = "";
 
     if (isGzipFile(uploadedFilePath)) {
-      await unpackTarArchiveToDir(uploadedFilePath, workDir);
+      opts.onProgress?.({
+        phase: "unpacking",
+        proc: 0.05,
+        msg: "正在流式解压迁移包...",
+      });
+      await unpackTarArchiveToDir(uploadedFilePath, workDir, {
+        onProgress: ({ bytesRead, totalBytes, extractedFiles }) => {
+          const ratio = totalBytes > 0 ? Math.min(1, bytesRead / totalBytes) : 0.5;
+          const proc = 0.05 + ratio * 0.5;
+          const pct = Math.round(ratio * 100);
+          opts.onProgress?.({
+            phase: "unpacking",
+            proc,
+            msg: `正在流式解压迁移包 (${pct}% · 已提取 ${extractedFiles.toLocaleString()} 个文件)...`,
+          });
+        },
+      });
+      opts.onProgress?.({
+        phase: "validating",
+        proc: 0.58,
+        msg: "正在校验迁移包结构与数据库完整性...",
+      });
       const manifestPath = path.join(workDir, "manifest.json");
       if (fs.existsSync(manifestPath)) {
         const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Partial<ArchiveManifest>;
@@ -427,6 +540,11 @@ export async function importAccountArchiveFile(
       }
       mediaDir = path.join(workDir, "media_cache");
     } else if (isSqliteFile(uploadedFilePath)) {
+      opts.onProgress?.({
+        phase: "validating",
+        proc: 0.25,
+        msg: "正在校验 SQLite 数据库完整性...",
+      });
       sourceDbPath = uploadedFilePath;
     } else {
       throw new Error("不支持的文件格式：请上传兰言迁移包（.tar.gz）或账号数据库（.db）");
@@ -452,6 +570,15 @@ export async function importAccountArchiveFile(
     const alias = (manifest?.account.alias ?? inferred.alias ?? "").trim();
     const head = (manifest?.account.head ?? inferred.head ?? "").trim();
 
+    opts.onProgress?.({
+      phase: "restoring_db",
+      proc: 0.65,
+      msg: `正在恢复账号 ${nickname} (${wxid}) 数据库...`,
+      wxid,
+      nickname,
+    });
+    await yieldArchiveEventLoop();
+
     store.closeAccountDbHandle(wxid);
     const targetDbPath = store.getAccountDbPath(wxid);
     fs.mkdirSync(path.dirname(targetDbPath), { recursive: true });
@@ -468,17 +595,17 @@ export async function importAccountArchiveFile(
 
     if (isFromWorkDir) {
       try {
-        fs.renameSync(sourceDbPath, targetDbPath);
+        await fs.promises.rename(sourceDbPath, targetDbPath);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === "EXDEV") {
-          fs.copyFileSync(sourceDbPath, targetDbPath);
+          await fs.promises.copyFile(sourceDbPath, targetDbPath);
         } else {
           throw err;
         }
       }
     } else {
-      fs.copyFileSync(sourceDbPath, targetDbPath);
+      await fs.promises.copyFile(sourceDbPath, targetDbPath);
     }
 
     // Register metadata inside meta.db & ensure account DB initializes/migrates cleanly
@@ -510,9 +637,39 @@ export async function importAccountArchiveFile(
     let mediaFilesRestored = 0;
     const targetMediaCacheDir = store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
     if (mediaDir && fs.existsSync(mediaDir) && targetMediaCacheDir) {
-      fs.mkdirSync(targetMediaCacheDir, { recursive: true });
-      mediaFilesRestored += moveOrCopyDirContents(mediaDir, targetMediaCacheDir, false);
+      opts.onProgress?.({
+        phase: "restoring_media",
+        proc: 0.78,
+        msg: "正在恢复媒体缓存文件...",
+        wxid,
+        nickname,
+      });
+      await fs.promises.mkdir(targetMediaCacheDir, { recursive: true });
+      mediaFilesRestored += await moveOrCopyDirContentsAsync(
+        mediaDir,
+        targetMediaCacheDir,
+        false,
+        (copied, total) => {
+          const ratio = total > 0 ? Math.min(1, copied / total) : 1;
+          const proc = 0.78 + ratio * 0.18;
+          opts.onProgress?.({
+            phase: "restoring_media",
+            proc,
+            msg: `正在恢复媒体缓存 (${copied.toLocaleString()} / ${total.toLocaleString()})`,
+            wxid,
+            nickname,
+          });
+        }
+      );
     }
+
+    opts.onProgress?.({
+      phase: "finalizing",
+      proc: 0.98,
+      msg: "正在完成归档元数据写入...",
+      wxid,
+      nickname,
+    });
 
     return {
       wxid,

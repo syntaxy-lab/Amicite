@@ -5,11 +5,19 @@ import {
   ACCOUNT_COUNT_STORAGE_KEY,
   API_CODE,
   BRAND_NAME,
+  TASK_STATUS,
   THEME_STORAGE_KEY,
   type ThemeMode,
 } from "@/lib/constants";
 import type { AppRoute } from "@/lib/router";
-import type { AppVersionResponse, WxAccount } from "@/types/amicite";
+import type {
+  AppVersionResponse,
+  ArchiveImportProgressEvent,
+  BackupProgressSseEvent,
+  WxAccount,
+} from "@/types/amicite";
+
+export const ARCHIVE_IMPORT_PROGRESS_EVENT = "amicite:archive-import-progress";
 
 export function useThemePreference() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -175,12 +183,24 @@ export function useAccountBootstrapAndEvents({
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
     let refreshTimer: number | null = null;
-    const scheduleRefresh = () => {
-      if (refreshTimer !== null) return;
+    let refreshTimerDelay = Infinity;
+    const scheduleRefresh = (delayMs = 250) => {
+      if (refreshTimer !== null) {
+        if (delayMs >= refreshTimerDelay) return;
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      refreshTimerDelay = delayMs;
+      if (delayMs <= 0) {
+        refreshTimerDelay = Infinity;
+        void fetchAccounts({ silent: true });
+        return;
+      }
       refreshTimer = window.setTimeout(() => {
         refreshTimer = null;
+        refreshTimerDelay = Infinity;
         void fetchAccounts({ silent: true });
-      }, 250);
+      }, delayMs);
     };
 
     let hasConnectedOnce = false;
@@ -202,17 +222,79 @@ export function useAccountBootstrapAndEvents({
         }
         if (evt.type === "connected") {
           if (hasConnectedOnce) {
-            scheduleRefresh();
+            scheduleRefresh(250);
             setChatRefreshSignal((n) => n + 1);
           }
           hasConnectedOnce = true;
           return;
         }
-        if (
-          evt.type === "account_changed" ||
-          evt.type === "backup_progress" ||
-          evt.type === "restore_progress"
-        ) {
+        if (evt.type === "archive_import_progress") {
+          const progressEvt = evt as unknown as ArchiveImportProgressEvent;
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent<ArchiveImportProgressEvent>(ARCHIVE_IMPORT_PROGRESS_EVENT, {
+                detail: progressEvt,
+              })
+            );
+          }
+          if (progressEvt.status === "completed" || progressEvt.status === "error") {
+            scheduleRefresh(0);
+            if (progressEvt.status === "completed") {
+              setChatRefreshSignal((n) => n + 1);
+            }
+          }
+          return;
+        }
+        if (evt.type === "backup_progress") {
+          const bp = evt as unknown as BackupProgressSseEvent;
+          if (bp.wxid) {
+            setAccounts((prev) => {
+              let changed = false;
+              const next = prev.map((item) => {
+                if (item.wxid !== bp.wxid) return item;
+                changed = true;
+                return {
+                  ...item,
+                  backup_status:
+                    typeof bp.status === "number" ? bp.status : item.backup_status,
+                  backup_stage:
+                    typeof bp.stage === "string" ? bp.stage : item.backup_stage,
+                  backup_proc:
+                    typeof bp.proc === "number" ? bp.proc : item.backup_proc,
+                  backup_msg:
+                    typeof bp.msg === "string" ? bp.msg : item.backup_msg,
+                  speed_bps:
+                    typeof bp.speed_bps === "number" ? bp.speed_bps : item.speed_bps,
+                  eta_ms:
+                    typeof bp.eta_ms === "number" ? bp.eta_ms : item.eta_ms,
+                  backup_sessions_count:
+                    typeof bp.session_count === "number" && bp.session_count > 0
+                      ? bp.session_count
+                      : item.backup_sessions_count,
+                  backup_messages_count:
+                    typeof bp.message_count === "number" && bp.message_count > 0
+                      ? bp.message_count
+                      : item.backup_messages_count,
+                  last_size:
+                    typeof bp.size_bytes === "number" && bp.size_bytes > 0
+                      ? bp.size_bytes
+                      : item.last_size,
+                };
+              });
+              return changed ? next : prev;
+            });
+          }
+          if (bp.status === TASK_STATUS.RUNNING) {
+            scheduleRefresh(2000);
+          } else {
+            scheduleRefresh(0);
+            if (bp.status === TASK_STATUS.COMPLETED) {
+              setChatRefreshSignal((n) => n + 1);
+            }
+          }
+          return;
+        }
+        if (evt.type === "account_changed" || evt.type === "restore_progress") {
           if (
             evt.type === "account_changed" &&
             evt.wxid &&
@@ -237,7 +319,7 @@ export function useAccountBootstrapAndEvents({
               )
             );
           }
-          scheduleRefresh();
+          scheduleRefresh(evt.type === "account_changed" ? 0 : 250);
           if (
             evt.type === "account_changed" &&
             (evt.reason === "backup_completed" || evt.reason === "wxbackup_import_completed")

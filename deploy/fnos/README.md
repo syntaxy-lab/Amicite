@@ -23,10 +23,16 @@
 
 `deploy/fnos/fpk/` 按照飞牛官方 `fnpack` 规范编写，包含以下能力：
 
-- **应用中心托管与存储空间选择**（`config/resource`）：安装时可在飞牛「手动安装」界面选择「存储空间 1 / 2」，系统自动在所选存储池下创建 `/var/apps/amicite/shares/amicite/{data,protocol-data}` 持久化目录。
-- **图形化安装向导**（`wizard/install`）：安装时可直接在向导表单配置：
+- **独立持久化目录与安全升级/重装**（`wizard_data_dir` + `wizard/upgrade` + `wizard/uninstall`）：
+  - 默认将聊天记录数据库（`data`）与协议数据（`protocol-data`）存放在独立持久化目录 `/vol1/1000/Amicite`（可在向导中自定义）；
+  - 重新上传、覆盖升级或卸载重装 `.fpk` 时，**只要保持 `wizard_data_dir` 不变，所有聊天记录与账号配置均完整保留**（卸载向导默认选择保留全部数据，且绝不会删除 `wizard_data_dir`）；
+  - 若此前使用 **Docker Compose**（例如 `/vol1/1000/Docker/Amicite`），安装 `.fpk` 时直接在 `wizard_data_dir` 填写原目录即可直接接管，无需手动搬迁；
+  - 若从旧版 **v1.1.17 `.fpk`**（数据存放在 `/var/apps/amicite/shares/amicite/data`）升级或重装，新容器首次启动时会自动将该旧库无覆盖迁入 `wizard_data_dir/data`（写入 `.legacy_fpk_migrated` 标记避免重复迁移）。
+- **应用中心托管目录**（`config/resource`）：系统会在所选存储空间下注册 `/var/apps/amicite/shares/amicite`（作为应用托管共享目录及旧版 v1.1.17 自动迁移只读挂载源）。
+- **图形化安装/升级向导**（`wizard/install`、`wizard/upgrade`）：安装或升级时可直接在向导表单配置：
   - **宿主机用户根目录**（默认 `/vol1/1000`）：自动同路径挂入容器（`/vol1/1000:/vol1/1000`），方便在兰言目录选择器直接点选你的用户文件夹；
-  - **网页访问端口**（默认 `20385`）、**设备名称**（默认 `FNOS`）、**镜像仓库前缀**及可选局域网广播 IP。
+  - **兰言持久化数据目录**（默认 `/vol1/1000/Amicite`）：存放 `data` 与 `protocol-data` 的宿主机目录；
+  - **网页访问端口**（默认 `20385`）、**设备名称**（默认 `FNOS`）、**镜像仓库前缀**（默认使用国内加速源 `ghcr.1ms.run/syntaxy-lab`，可切换 `ghcr.nju.edu.cn/syntaxy-lab` 或官方 `ghcr.io/syntaxy-lab`）及可选局域网广播 IP。
 - **飞牛桌面入口与 Web 跳转**（`app/ui/config` + `ICON.PNG` / `ICON_256.PNG`）：安装后桌面自动生成「Amicite · 兰言」图标，点击即可打开网页界面。
 - **生命周期与状态联动**（`cmd/main` + `manifest`）：支持在飞牛应用中心直接启动、停用、升级、卸载，并实时检测 `amicite-protocol` 与 `amicite-app` 双容器运行状态。
 
@@ -53,6 +59,7 @@ make fnos-fpk
 
 - 数据默认存放于 `/vol1/1000/Amicite/`（可通过 `FNOS_AMICITE_DIR` 修改）；
 - 默认将 `/vol1/1000` 同路径挂载进容器（可通过 `FNOS_USER_DIR` 修改）；
+- 默认已配置国内 GHCR 加速源 `ghcr.1ms.run/syntaxy-lab`（可通过 `IMAGE_REGISTRY` 切换为 `ghcr.nju.edu.cn/syntaxy-lab` 或官方 `ghcr.io/syntaxy-lab`）；
 - 使用 `network_mode: host`，手机微信在同一局域网即可直接连接备份。
 
 ### 可选环境变量
@@ -63,6 +70,7 @@ make fnos-fpk
 | `FNOS_AMICITE_DIR` | `/vol1/1000/Amicite` | 兰言主程序与协议网关持久化数据目录 |
 | `WX_PORT` | `20385` | 网页访问端口 |
 | `WX_DEVICE_NAME` | `FNOS` | 微信手机端看到的设备名称 |
+| `IMAGE_REGISTRY` | `ghcr.1ms.run/syntaxy-lab` | 镜像仓库前缀，可改为 `ghcr.nju.edu.cn/syntaxy-lab` 或 `ghcr.io/syntaxy-lab` |
 
 > **从旧目录 `/vol1/1000/Docker/Amicite` 迁移**：
 > 请先停止旧容器与正在进行的备份任务，将旧目录里的 `data` 和 `protocol-data` 移动到 `/vol1/1000/Amicite/` 后再启动（或在 Compose 中设置 `FNOS_AMICITE_DIR=/vol1/1000/Docker/Amicite` 继续沿用原目录）。

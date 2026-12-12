@@ -49,6 +49,7 @@ export interface BackupProgressState {
     | "syncing"
     | "indexing"
     | "wxbackup_import"
+    | "archive_import"
     | "completed"
     | "cancelled"
     | "error";

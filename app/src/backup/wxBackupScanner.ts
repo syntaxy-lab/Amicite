@@ -216,7 +216,12 @@ function collectCandidateXbFiles(rootDir: string, depth = 0, out: string[] = [])
     const full = path.join(rootDir, entry.name);
     if (entry.isFile() && entry.name.toLowerCase().endsWith(".xb")) {
       out.push(full);
-    } else if (entry.isDirectory() && !SKIP_SCAN_DIRS.has(entry.name)) {
+    } else if (
+      entry.isDirectory() &&
+      !SKIP_SCAN_DIRS.has(entry.name) &&
+      entry.name !== "BackupFiles" &&
+      entry.name !== "MigrationFiles"
+    ) {
       collectCandidateXbFiles(full, depth + 1, out);
     }
   }

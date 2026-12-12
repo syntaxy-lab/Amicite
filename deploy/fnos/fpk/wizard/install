@@ -21,6 +21,19 @@
       },
       {
         "type": "text",
+        "field": "wizard_data_dir",
+        "label": "兰言持久化数据目录",
+        "initValue": "/vol1/1000/Amicite",
+        "helpText": "聊天记录数据库（data）与微信协议数据（protocol-data）均保存于此独立目录。重新上传、升级或卸载重装 FPK 时，只要保持此路径不变即可保留全部聊天记录；若从 Docker Compose（如 /vol1/1000/Docker/Amicite）迁移，可直接填写原目录路径。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入兰言持久化数据目录"
+          }
+        ]
+      },
+      {
+        "type": "text",
         "field": "wizard_web_port",
         "label": "网页访问端口",
         "initValue": "20385",
@@ -43,8 +56,8 @@
         "type": "text",
         "field": "wizard_image_registry",
         "label": "镜像仓库前缀",
-        "initValue": "ghcr.io/syntaxy-lab",
-        "helpText": "默认使用 GitHub Container Registry（ghcr.io/syntaxy-lab）；如需使用自定义私有镜像源，可修改为对应仓库前缀。",
+        "initValue": "ghcr.1ms.run/syntaxy-lab",
+        "helpText": "默认使用国内 GHCR 加速源（ghcr.1ms.run/syntaxy-lab）以提升大陆拉取速度；如遇限流或海外网络环境，可改为 ghcr.nju.edu.cn/syntaxy-lab、官方源 ghcr.io/syntaxy-lab，或填写自定义私有仓库前缀。",
         "rules": [
           {
             "required": true,

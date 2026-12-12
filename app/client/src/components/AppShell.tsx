@@ -137,7 +137,7 @@ export function AppShell({
   }, [activeTab, isInChat]);
 
   return (
-    <SidebarProvider defaultOpen>
+    <SidebarProvider defaultOpen disableMobileSheet>
       <Sidebar variant="sidebar" collapsible="icon">
         <SidebarHeader className="h-14 shrink-0 justify-center border-b px-4 py-0 group-data-[collapsible=icon]:px-2">
           <div
@@ -254,11 +254,11 @@ export function AppShell({
       <SidebarInset className="h-dvh min-w-0 overflow-clip">
         <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-4 sm:px-6 backdrop-blur-md">
           <div className="flex items-center gap-2.5 min-w-0">
-            <SidebarTrigger className="-ml-1.5" />
-            <Separator orientation="vertical" className="h-4" />
+            <SidebarTrigger className="-ml-1.5 hidden md:inline-flex" />
+            <Separator orientation="vertical" className="hidden h-4 md:block" />
             <div
               aria-label={BRAND_NAME}
-              className="flex h-8 shrink-0 items-center gap-1.5 px-1 select-none sm:hidden"
+              className="flex h-8 shrink-0 items-center gap-1.5 px-1 select-none md:hidden"
             >
               <img
                 src={BRAND_LOGO_PATH}
@@ -274,7 +274,7 @@ export function AppShell({
             </div>
             <Breadcrumb>
               <BreadcrumbList>
-                <BreadcrumbItem className="hidden sm:inline-flex">
+                <BreadcrumbItem className="hidden md:inline-flex">
                   <BreadcrumbLink asChild>
                     <button
                       type="button"
@@ -284,7 +284,7 @@ export function AppShell({
                     </button>
                   </BreadcrumbLink>
                 </BreadcrumbItem>
-                <BreadcrumbSeparator className="hidden sm:inline-flex" />
+                <BreadcrumbSeparator className="hidden md:inline-flex" />
                 {isInChat && activeChatAccount ? (
                   <>
                     <BreadcrumbItem>

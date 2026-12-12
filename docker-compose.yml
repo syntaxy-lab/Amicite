@@ -1,3 +1,5 @@
+# 中国大陆加速拉取：在启动前执行 `export IMAGE_REGISTRY=ghcr.1ms.run/syntaxy-lab`（或 `ghcr.nju.edu.cn/syntaxy-lab`），
+# 或在同目录创建 `.env` 文件写入 `IMAGE_REGISTRY=ghcr.1ms.run/syntaxy-lab`。
 name: amicite
 services:
   protocol:
@@ -33,6 +35,7 @@ services:
       WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20365}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
       AMICITE_IMAGE: "${IMAGE_REGISTRY:-ghcr.io/syntaxy-lab}/amicite-app:${IMAGE_TAG:-latest}"
+      AMICITE_IMAGE_MIRROR: "${IMAGE_MIRROR:-}"
     labels:
       # Disable unguarded Watchtower auto-restarts so active phone backups/parsing are never interrupted mid-flight.
       com.centurylinklabs.watchtower.enable: "false"

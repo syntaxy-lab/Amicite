@@ -41,7 +41,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { StorageCacheBanner } from "@/components/StorageCacheBanner";
-import { formatBytes, formatUnixTime, isAccountOnline } from "@/lib/api";
+import { formatBytes, formatEta, formatUnixTime, isAccountOnline } from "@/lib/api";
 import {
   ACCOUNT_COUNT_STORAGE_KEY,
   BRAND_LOGO_PATH,
@@ -319,6 +319,9 @@ export function HomePage({
                           {isBackingUp && (acc.speed_bps ?? 0) > 0
                             ? `${formatBytes(acc.speed_bps)}/s · `
                             : ""}
+                          {isBackingUp && (acc.eta_ms ?? 0) > 0
+                            ? `${formatEta(acc.eta_ms)} · `
+                            : ""}
                           {activePct}%
                         </span>
                       </div>
@@ -374,7 +377,6 @@ export function HomePage({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={isMigratingWxBackup}
                       onClick={onStartImport}
                     >
                       {isMigratingWxBackup ? (
