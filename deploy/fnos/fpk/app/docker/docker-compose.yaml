@@ -1,0 +1,40 @@
+services:
+  protocol:
+    image: ${wizard_image_registry:-ghcr.io/syntaxy-lab}/amicite-protocol:latest
+    container_name: amicite-protocol
+    platform: linux/amd64
+    network_mode: host
+    shm_size: "512m"
+    environment:
+      backUpIp: "${wizard_backup_ip:-}"
+      WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
+      DEVICE_NAME: "${wizard_device_name:-FNOS}"
+    volumes:
+      - "/var/apps/amicite/shares/amicite/protocol-data/dbs:/var/apps/WxBackup/var/dbs"
+      - "/var/apps/amicite/shares/amicite/protocol-data/shares:/var/apps/WxBackup/shares"
+      - "/var/apps/amicite/shares/amicite/protocol-data/log2:/var/apps/WxBackup/var/log2"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
+
+  app:
+    image: ${wizard_image_registry:-ghcr.io/syntaxy-lab}/amicite-app:latest
+    container_name: amicite-app
+    network_mode: host
+    depends_on:
+      - protocol
+    volumes:
+      - "/var/apps/amicite/shares/amicite/data:/data"
+      - "/var/apps/amicite/shares/amicite/protocol-data/shares:/protocol-shares"
+      - "${wizard_user_dir:-/vol1/1000}:${wizard_user_dir:-/vol1/1000}"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    environment:
+      WX_ADDR: ":${wizard_web_port:-20385}"
+      WX_PROTOCOL_URL: "http://127.0.0.1:20365"
+      WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
+      WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
+      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.io/syntaxy-lab}/amicite-app:latest"
+    labels:
+      # Disable unguarded Watchtower auto-restarts so active phone backups/parsing are never interrupted mid-flight.
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped

@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "amicite.Application": {
+      "title": "Amicite · 兰言",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "${wizard_web_port}",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

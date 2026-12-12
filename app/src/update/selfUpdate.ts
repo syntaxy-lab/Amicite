@@ -1,0 +1,543 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  applyVerifiedBundleLayerTarGz,
+  downloadAndVerifyLayerBlob,
+} from "./bundleVerifier.js";
+import {
+  buildUpdaterHelperScript,
+  dockerPullImage,
+  inspectSelfContainer,
+  recreateSelfContainerViaHelper,
+  sanitizeInheritedContainerEnv,
+  sanitizeInheritedContainerLabels,
+  sanitizeInheritedHostConfig,
+} from "./dockerContainerUpdater.js";
+import {
+  fetchRegistryToken,
+  fetchRegistryWithAuth,
+  fetchRemoteRegistryInfo,
+  isRemoteBuildOlder,
+  parseImageRef,
+  RegistryAuthError,
+} from "./registryClient.js";
+import {
+  DEFAULT_IMAGE_REF,
+  DOCKER_SOCK,
+  type InspectedSelfContainer,
+  LAYER_DOWNLOAD_TIMEOUT_MS,
+  MAX_BUNDLE_LAYER_BYTES,
+  type ParsedImageRef,
+  type RegistryCredentials,
+  type SelfUpdateOptions,
+  SHA256_DIGEST_RE,
+  type UpdateCheckResult,
+  type UpdateRunPhase,
+  type UpdateRunState,
+} from "./types.js";
+
+export {
+  applyVerifiedBundleLayerTarGz,
+  buildUpdaterHelperScript,
+  fetchRegistryToken,
+  isRemoteBuildOlder,
+  parseImageRef,
+  sanitizeInheritedContainerEnv,
+  sanitizeInheritedContainerLabels,
+  sanitizeInheritedHostConfig,
+  type InspectedSelfContainer,
+  type ParsedImageRef,
+  type RegistryCredentials,
+  type SelfUpdateOptions,
+  type UpdateCheckResult,
+  type UpdateRunPhase,
+  type UpdateRunState,
+};
+
+export function shouldFallbackToBundleOnPullError(
+  errMsg: string,
+  scheme: "http" | "https"
+): boolean {
+  if (/http:\s*server gave HTTP response to HTTPS client/i.test(errMsg)) {
+    return true;
+  }
+  return scheme === "http" && /(?:x509:|tls:|certificate|https:\/\/)/i.test(errMsg);
+}
+
+/**
+ * Determine the active self-update strategy consistently across check and apply.
+ */
+export function resolveUpdateMethod(params: {
+  hasSelfContainer: boolean;
+  hasWatchtower: boolean;
+}): "docker_socket" | "watchtower" | "bundle" {
+  if (params.hasSelfContainer) return "docker_socket";
+  if (params.hasWatchtower) return "watchtower";
+  return "bundle";
+}
+
+export class SelfUpdateManager {
+  private state: UpdateRunState = {
+    phase: "idle",
+    progress: 0,
+    message: "",
+  };
+
+  constructor(
+    private readonly appVersion: string,
+    private readonly dataDir: string = process.env.WX_DATA || "/data",
+    private readonly getRegistryAuth: () => RegistryCredentials | null = () => null,
+    private readonly options: SelfUpdateOptions = {}
+  ) {}
+
+  private getDockerSockPath(): string {
+    return this.options.dockerSockPath ?? DOCKER_SOCK;
+  }
+
+  private getWatchtowerUrl(): string {
+    return (this.options.watchtowerUrl ?? process.env.WATCHTOWER_URL ?? "").trim();
+  }
+
+  private async resolveSelfContainer(): Promise<InspectedSelfContainer | null> {
+    if (this.options.inspectSelf) {
+      return this.options.inspectSelf();
+    }
+    const sockPath = this.getDockerSockPath();
+    return fs.existsSync(sockPath) ? inspectSelfContainer(sockPath) : null;
+  }
+
+  getStatus(): UpdateRunState {
+    return { ...this.state };
+  }
+
+  private setState(next: Partial<UpdateRunState>): void {
+    this.state = {
+      ...this.state,
+      ...next,
+      updated_at: Date.now(),
+    };
+  }
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    const watchtowerUrl = this.getWatchtowerUrl();
+    const selfInfo = await this.resolveSelfContainer();
+
+    const rawContainerImage = selfInfo?.container.Config?.Image?.trim() || "";
+    const envImage = process.env.AMICITE_IMAGE?.trim() || "";
+    const imageRef =
+      rawContainerImage.includes("/")
+        ? rawContainerImage
+        : envImage || rawContainerImage || DEFAULT_IMAGE_REF;
+    const parsed = parseImageRef(imageRef);
+
+    const repoDigests = selfInfo?.image?.RepoDigests ?? [];
+    const matchedDigestEntry =
+      repoDigests.find((d) => d.startsWith(`${parsed.registry}/${parsed.repository}@`)) ??
+      repoDigests[0] ??
+      "";
+    const activeUpdateDigest =
+      process.env.AMICITE_UPDATE_ACTIVE === "1"
+        ? process.env.AMICITE_UPDATE_DIGEST?.trim() || ""
+        : "";
+    const localDigest =
+      activeUpdateDigest ||
+      (matchedDigestEntry.includes("@") ? matchedDigestEntry.split("@")[1] ?? "" : "");
+
+    const localVcsRef = process.env.AMICITE_VCS_REF || "dev";
+    const localBuildDate =
+      process.env.AMICITE_BUILD_DATE || selfInfo?.image?.Created || "unknown";
+
+    const updateMethod: UpdateCheckResult["update_method"] = resolveUpdateMethod({
+      hasSelfContainer: Boolean(selfInfo),
+      hasWatchtower: Boolean(watchtowerUrl),
+    });
+
+    let remote: UpdateCheckResult["remote"] = null;
+    let hasUpdate = false;
+    let checkError: string | undefined;
+    let authRequired = false;
+    const savedAuth = this.getRegistryAuth();
+    const hasSavedAuth = Boolean(
+      (savedAuth?.username && savedAuth?.password) ||
+        (process.env.AMICITE_REGISTRY_USERNAME && process.env.AMICITE_REGISTRY_PASSWORD)
+    );
+
+    try {
+      const info = await fetchRemoteRegistryInfo(parsed, savedAuth);
+      const baseVer = this.appVersion.split("+")[0] || "dev";
+      const remoteVersion = info.version || baseVer;
+      remote = {
+        version: remoteVersion,
+        digest: info.digest,
+        vcs_ref: info.vcsRef,
+        build_date: info.buildDate,
+      };
+      if (isRemoteBuildOlder(localBuildDate, info.buildDate)) {
+        hasUpdate = false;
+      } else if (localDigest && info.digest) {
+        hasUpdate = !info.platformDigests.includes(localDigest);
+      } else if (localVcsRef && localVcsRef !== "dev" && info.vcsRef) {
+        hasUpdate = localVcsRef !== info.vcsRef;
+      }
+    } catch (err) {
+      if (err instanceof RegistryAuthError) {
+        authRequired = true;
+      }
+      checkError = err instanceof Error ? err.message : String(err);
+    }
+
+    return {
+      supported: true,
+      update_method: updateMethod,
+      unsupported_reason: undefined,
+      auth_required: authRequired,
+      has_saved_auth: hasSavedAuth,
+      current: {
+        version: this.appVersion,
+        vcs_ref: localVcsRef,
+        build_date: localBuildDate,
+        image_ref: imageRef,
+        digest: localDigest,
+      },
+      remote,
+      has_update: hasUpdate,
+      checked_at: Date.now(),
+      check_error: checkError,
+    };
+  }
+
+  async startUpdate(): Promise<{
+    started: boolean;
+    blocked?: boolean;
+    reason?: string;
+    state: UpdateRunState;
+  }> {
+    if (
+      this.state.phase === "pulling" ||
+      this.state.phase === "recreating" ||
+      this.state.phase === "restarting"
+    ) {
+      return { started: false, state: this.getStatus() };
+    }
+
+    if (this.options.canStartUpdate) {
+      const guard = await this.options.canStartUpdate();
+      if (guard && !guard.allowed) {
+        return {
+          started: false,
+          blocked: true,
+          reason: guard.reason || "当前有备份或整理任务进行中，请等待完成后再更新",
+          state: this.getStatus(),
+        };
+      }
+    }
+
+    this.setState({
+      phase: "pulling",
+      progress: 10,
+      message: "正在准备拉取最新更新...",
+      error: undefined,
+      started_at: Date.now(),
+    });
+
+    void this.executeUpdate().catch((err) => {
+      this.setState({
+        phase: "error",
+        progress: 0,
+        message: "更新失败",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+
+    return { started: true, state: this.getStatus() };
+  }
+
+  private async executeUpdate(): Promise<void> {
+    const watchtowerUrl = this.getWatchtowerUrl();
+    const selfInfo = await this.resolveSelfContainer();
+    const method = resolveUpdateMethod({
+      hasSelfContainer: Boolean(selfInfo),
+      hasWatchtower: Boolean(watchtowerUrl),
+    });
+
+    if (method === "docker_socket" && selfInfo) {
+      await this.runDockerSocketUpdate(selfInfo);
+      return;
+    }
+    if (method === "watchtower" && watchtowerUrl) {
+      await this.runWatchtowerUpdate(watchtowerUrl);
+      return;
+    }
+    await this.runBundleUpdate();
+  }
+
+  private async runBundleUpdate(imageRefOverride?: string): Promise<void> {
+    const imageRef =
+      imageRefOverride?.trim() || process.env.AMICITE_IMAGE?.trim() || DEFAULT_IMAGE_REF;
+    const parsed = parseImageRef(imageRef);
+    const auth = this.getRegistryAuth();
+
+    this.setState({
+      phase: "pulling",
+      progress: 15,
+      message: "正在获取最新镜像清单...",
+    });
+
+    const info = await fetchRemoteRegistryInfo(parsed, auth);
+    const candidateLayers = info.layers
+      .slice(-6)
+      .filter(
+        (l) =>
+          SHA256_DIGEST_RE.test(l.digest) &&
+          (l.size === undefined || (l.size >= 0 && l.size <= MAX_BUNDLE_LAYER_BYTES))
+      );
+
+    if (candidateLayers.length === 0) {
+      throw new Error("未在镜像清单中找到可更新的应用层");
+    }
+
+    const stagingDir = path.join(this.dataDir, "app_update.staging");
+    const tmpDir = path.join(this.dataDir, "app_update.tmp");
+    await fs.promises.rm(stagingDir, { recursive: true, force: true });
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    await fs.promises.mkdir(stagingDir, { recursive: true });
+    await fs.promises.mkdir(tmpDir, { recursive: true });
+
+    try {
+      let doneLayers = 0;
+      for (const layer of candidateLayers) {
+        doneLayers += 1;
+        const pct = 20 + Math.round((doneLayers / candidateLayers.length) * 55);
+        this.setState({
+          phase: "pulling",
+          progress: pct,
+          message: `正在下载并校验更新层 (${doneLayers}/${candidateLayers.length})...`,
+        });
+
+        const blobUrl = `${parsed.scheme}://${parsed.registry}/v2/${parsed.repository}/blobs/${encodeURIComponent(layer.digest)}`;
+        const blobRes = await fetchRegistryWithAuth(
+          blobUrl,
+          "application/octet-stream, */*",
+          auth,
+          LAYER_DOWNLOAD_TIMEOUT_MS
+        );
+        if (!blobRes.ok) {
+          throw new Error(`下载镜像层失败 (HTTP ${blobRes.status})`);
+        }
+        const tarPath = path.join(tmpDir, `layer_${doneLayers}.tar.gz`);
+        await downloadAndVerifyLayerBlob(blobRes, tarPath, layer.digest);
+        try {
+          await applyVerifiedBundleLayerTarGz(tarPath, stagingDir);
+        } finally {
+          await fs.promises.rm(tarPath, { force: true }).catch(() => undefined);
+        }
+      }
+
+      if (!fs.existsSync(path.join(stagingDir, "dist", "index.js"))) {
+        throw new Error("更新包不完整：未找到 dist/index.js");
+      }
+
+      this.setState({
+        phase: "recreating",
+        progress: 85,
+        message: "正在应用新版本文件...",
+      });
+
+      let pkgVersion = "";
+      try {
+        const pkgRaw = await fs.promises.readFile(
+          path.join(stagingDir, "package.json"),
+          "utf8"
+        );
+        const pkgParsed = JSON.parse(pkgRaw) as { version?: string };
+        if (pkgParsed.version?.trim()) pkgVersion = pkgParsed.version.trim();
+      } catch {
+        // ignore missing package.json in bundle
+      }
+      const baseVer = pkgVersion || this.appVersion.split("+")[0] || "dev";
+      const nextVersion = info.version || baseVer;
+      await fs.promises.writeFile(
+        path.join(stagingDir, "meta.json"),
+        JSON.stringify(
+          {
+            version: nextVersion,
+            vcs_ref: info.vcsRef,
+            build_date: info.buildDate,
+            digest: info.digest,
+          },
+          null,
+          2
+        )
+      );
+
+      const targetDir = path.join(this.dataDir, "app_update");
+      const oldDir = path.join(this.dataDir, "app_update.old");
+      await fs.promises.rm(oldDir, { recursive: true, force: true });
+      if (fs.existsSync(targetDir)) {
+        await fs.promises.rename(targetDir, oldDir);
+      }
+      await fs.promises.rename(stagingDir, targetDir);
+      await fs.promises.rm(oldDir, { recursive: true, force: true });
+    } finally {
+      await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    this.setState({
+      phase: "restarting",
+      progress: 95,
+      message: "更新已完成，正在重启 Amicite · 兰言服务...",
+    });
+
+    setTimeout(() => {
+      if (this.options.onRestartRequested) {
+        this.options.onRestartRequested(42);
+      } else {
+        process.exit(42);
+      }
+    }, 800);
+  }
+
+  private async runWatchtowerUpdate(watchtowerUrl: string): Promise<void> {
+    this.setState({
+      phase: "restarting",
+      progress: 60,
+      message: "已通知 Watchtower 拉取并更新容器...",
+    });
+    const headers: Record<string, string> = {};
+    const token = process.env.WATCHTOWER_TOKEN?.trim();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const res = await fetch(`${watchtowerUrl.replace(/\/+$/, "")}/v1/update`, {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      throw new Error(`Watchtower 返回 HTTP ${res.status}`);
+    }
+    this.setState({
+      phase: "done",
+      progress: 100,
+      message: "更新指令已发送，服务即将重启",
+    });
+  }
+
+  private async runDockerSocketUpdate(selfInfo: InspectedSelfContainer): Promise<void> {
+    const sockPath = this.getDockerSockPath();
+    const { container } = selfInfo;
+    const rawContainerImage = container.Config?.Image?.trim() || "";
+    const envImage = process.env.AMICITE_IMAGE?.trim() || "";
+    const imageRef =
+      rawContainerImage.includes("/")
+        ? rawContainerImage
+        : envImage || rawContainerImage || DEFAULT_IMAGE_REF;
+    const parsed = parseImageRef(imageRef);
+    const fromImage =
+      parsed.registry === "registry-1.docker.io"
+        ? parsed.repository
+        : `${parsed.registry}/${parsed.repository}`;
+
+    this.setState({
+      phase: "pulling",
+      progress: 15,
+      message: `正在拉取 ${fromImage}:${parsed.tag}...`,
+    });
+
+    try {
+      await dockerPullImage(
+        fromImage,
+        parsed.tag,
+        this.getRegistryAuth(),
+        parsed.registry,
+        (progress, detail) => {
+          this.setState({
+            phase: "pulling",
+            progress,
+            message: detail,
+          });
+        },
+        undefined,
+        sockPath
+      );
+    } catch (pullErr) {
+      const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
+      if (/no matching manifest/i.test(msg)) {
+        this.setState({
+          phase: "pulling",
+          progress: 15,
+          message: `未找到当前架构镜像，尝试拉取 linux/amd64 版本...`,
+        });
+        try {
+          await dockerPullImage(
+            fromImage,
+            parsed.tag,
+            this.getRegistryAuth(),
+            parsed.registry,
+            (progress, detail) => {
+              this.setState({
+                phase: "pulling",
+                progress,
+                message: detail,
+              });
+            },
+            "linux/amd64",
+            sockPath
+          );
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          if (shouldFallbackToBundleOnPullError(retryMsg, parsed.scheme)) {
+            this.setState({
+              phase: "pulling",
+              progress: 15,
+              message: "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+            });
+            await this.runBundleUpdate(imageRef);
+            return;
+          }
+          throw retryErr;
+        }
+      } else if (shouldFallbackToBundleOnPullError(msg, parsed.scheme)) {
+        this.setState({
+          phase: "pulling",
+          progress: 15,
+          message: "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+        });
+        await this.runBundleUpdate(imageRef);
+        return;
+      } else {
+        throw pullErr;
+      }
+    }
+
+    this.setState({
+      phase: "recreating",
+      progress: 82,
+      message: "镜像拉取完成，正在清理历史热更缓存并准备重建容器...",
+    });
+
+    for (const dirName of [
+      "app_update",
+      "app_update.staging",
+      "app_update.tmp",
+      "app_update.old",
+    ]) {
+      await fs.promises
+        .rm(path.join(this.dataDir, dirName), { recursive: true, force: true })
+        .catch(() => undefined);
+    }
+
+    await recreateSelfContainerViaHelper({
+      container,
+      imageRef,
+      sockPath,
+      onBeforeStartHelper: () => {
+        this.setState({
+          phase: "restarting",
+          progress: 92,
+          message: "正在重启 Amicite · 兰言服务，页面将在恢复后自动刷新...",
+        });
+      },
+    });
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "name": "amicite-app",
+  "version": "1.1.16",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.14.0"
+  },
+  "description": "Amicite · 兰言 — Self-hosted WeChat chat history backup, full-text search, export & NAS archive (Node.js + TypeScript)",
+  "keywords": [
+    "wechat",
+    "wechat-backup",
+    "wechat-export",
+    "wechat-chat-history",
+    "chat-archive",
+    "self-hosted",
+    "nas",
+    "fnos",
+    "docker",
+    "sqlite"
+  ],
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --max-warnings 0 src test client/src client/test",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/*.test.ts && npm --prefix client test"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "fastify": "^5.12.8",
+    "silk-wasm": "^3.7.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^26.6.11",
+    "eslint": "^9.39.5",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0"
+  }
+}

@@ -1,0 +1,45 @@
+name: amicite
+services:
+  protocol:
+    build:
+      context: ../../protocol-bridge
+      dockerfile: Dockerfile
+    image: amicite:protocol-ready
+    container_name: amicite-protocol
+    platform: linux/amd64
+    shm_size: "512m"
+    hostname: "${PROTOCOL_HOSTNAME:-amicite-host}"
+    environment:
+      backUpIp: "${BACKUP_IP:-}"
+      WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+      DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+    ports:
+      - "127.0.0.1:20390:20365"
+      - "8015:8015"
+      - "8011:8011"
+      - "8011:8011/udp"
+      - "9014:9014"
+      - "24011:24011/udp"
+    volumes:
+      - ../../protocol-bridge/data/dbs:/var/apps/WxBackup/var/dbs
+      - ../../protocol-bridge/data/shares:/var/apps/WxBackup/shares
+      - ../../protocol-bridge/data/log2:/var/apps/WxBackup/var/log2
+    restart: unless-stopped
+
+  app:
+    build:
+      context: ../../app
+    image: amicite:app
+    container_name: amicite-app
+    depends_on:
+      - protocol
+    ports:
+      - "${WX_PORT:-20385}:20365"
+    volumes:
+      - ../data:/data
+      - ../../protocol-bridge/data/shares:/protocol-shares
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://protocol:20365}"
+      WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+    restart: unless-stopped

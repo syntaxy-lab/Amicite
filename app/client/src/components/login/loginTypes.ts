@@ -1,0 +1,23 @@
+export interface LoginModalTarget {
+  wxid: string;
+  nickname?: string;
+  head?: string;
+}
+
+export interface LoginDialogProps {
+  open: boolean;
+  target: LoginModalTarget | null;
+  deviceName?: string;
+  onOpenChange: (open: boolean) => void;
+  onSuccess: () => Promise<void> | void;
+  onDeviceNameChange?: (name: string) => void;
+  onRequestImport?: () => void;
+}
+
+export function normalizeQrSrc(qr: string): string {
+  if (!qr) return "";
+  if (qr.startsWith("data:") || qr.startsWith("http://") || qr.startsWith("https://")) {
+    return qr;
+  }
+  return `data:image/png;base64,${qr}`;
+}

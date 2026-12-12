@@ -1,0 +1,151 @@
+import type { AccountConnState, LoginQrState } from "../constants.js";
+import type { StoredMessage, StoredSession } from "../db/types.js";
+
+export interface QrLoginStartResult {
+  sessionId: string;
+  qrData: string;
+  expiresAt: number;
+  state: LoginQrState;
+}
+
+export interface QrLoginPollResult {
+  state: LoginQrState;
+  qrData?: string;
+  expiresAt?: number;
+  message?: string;
+  accountOnline?: boolean;
+  account?: {
+    wxid: string;
+    nickname: string;
+    alias?: string;
+    head: string;
+  };
+}
+
+export interface RemoteAccountDescriptor {
+  wxid: string;
+  nickname: string;
+  alias?: string;
+  head: string;
+  status: number;
+  have_chat?: boolean;
+  transfer_mode?: string;
+  last_time?: number;
+  last_size?: number;
+  backup?: RemoteBackupStatus;
+}
+
+export interface RemoteSessionDescriptor extends StoredSession {
+  remote_total: number;
+  remote_size_bytes: number;
+  last_time: number;
+  display_content: string;
+}
+
+export interface SyncMessageCursor {
+  afterTime: number;
+  afterMsgId: string;
+  batchSize: number;
+  /** Optional protocol page size override (defaults to PROTOCOL_PAGE_SIZE = 200). */
+  pageSize?: number;
+  /** Optional count of messages already archived locally for O(Δ) ascending tail jump. */
+  knownSyncedCount?: number;
+}
+
+export interface StreamMessagesChunk {
+  messages: StoredMessage[];
+  remoteTotal?: number;
+  done: boolean;
+}
+
+export interface RestoreSessionPayload {
+  wxid: string;
+  nickname: string;
+  isgroup: boolean;
+}
+
+export interface RestoreBatchResult {
+  accepted: number;
+  bytesSent: number;
+}
+
+export type RemoteBackupPhase =
+  | "idle"
+  | "waiting"
+  | "transferring"
+  | "parsing"
+  | "finalizing"
+  | "ready"
+  | "cancelled"
+  | "error";
+
+export interface RemoteBackupStatus {
+  phase: RemoteBackupPhase;
+  proc: number;
+  proc1: number;
+  proc2: number;
+  proc3: number;
+  speedBps: number;
+  etaMs: number;
+  transferredCount: number;
+  totalCount: number;
+  msg: string;
+  transferMode?: string;
+  haveChat?: boolean;
+}
+
+export interface RemoteBackupPrepareResult {
+  triggerMode: "pc_pull" | "phone_push";
+  transferMode?: string;
+  status: RemoteBackupStatus;
+}
+
+export interface CaptchaStatusResult {
+  available: boolean;
+  running: boolean;
+  viewerWsPath: string;
+}
+
+/**
+ * 传输驱动抽象接口：
+ * 完全解耦上层状态机/数据库与底层微信通道实现，不含任何商业计费、远程上报或私有适配逻辑。
+ */
+export interface WeChatTransportDriver {
+  readonly driverName: string;
+  isConfigured(): boolean;
+  isAvailable(): Promise<boolean>;
+
+  startQrLogin(
+    wxidHint?: string,
+    deviceName?: string,
+    opts?: { forceFreshQr?: boolean }
+  ): Promise<QrLoginStartResult>;
+  pollQrLogin(sessionId: string): Promise<QrLoginPollResult>;
+  getProtocolBaseUrl?(): string;
+  setProtocolResetGuard?(guard: () => boolean | Promise<boolean>): void;
+  getCaptchaStatus?(): Promise<CaptchaStatusResult>;
+  stopCaptcha?(sessionId?: string, opts?: { aborted?: boolean }): Promise<void>;
+  listRemoteAccounts?(): Promise<RemoteAccountDescriptor[]>;
+  getAccountConnection(wxid: string): Promise<{ state: AccountConnState; reason?: string }>;
+  logout(wxid: string): Promise<void>;
+  deleteAccount?(wxid: string): Promise<void>;
+
+  prepareRemoteBackup?(wxid: string, signal?: AbortSignal): Promise<RemoteBackupPrepareResult>;
+  pollRemoteBackup?(wxid: string, signal?: AbortSignal): Promise<RemoteBackupStatus>;
+  abortRemoteBackup?(wxid: string): Promise<void>;
+
+  listRemoteSessions(wxid: string): Promise<RemoteSessionDescriptor[]>;
+  streamSessionMessages(
+    wxid: string,
+    sessWxid: string,
+    cursor: SyncMessageCursor,
+    signal?: AbortSignal
+  ): AsyncGenerator<StreamMessagesChunk>;
+
+  pushRestoreBatch(
+    wxid: string,
+    sess: RestoreSessionPayload,
+    messages: StoredMessage[],
+    signal?: AbortSignal
+  ): Promise<RestoreBatchResult>;
+}

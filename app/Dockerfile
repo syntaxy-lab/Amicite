@@ -1,0 +1,43 @@
+# 业务服务镜像：React (shadcn/ui) + Node.js + TypeScript 多阶段构建
+FROM node:26-alpine AS build
+WORKDIR /src
+
+# 1. 构建前端
+COPY client/package.json client/package-lock.json* ./client/
+RUN cd client && (npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund)
+COPY client ./client
+RUN cd client && npm run build
+
+# 2. 构建后端
+COPY package.json package-lock.json* ./
+RUN npm ci --no-audit --no-fund || npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build && npm prune --omit=dev
+
+FROM node:26-alpine
+ARG APP_VERSION=
+ARG VCS_REF=dev
+ARG BUILD_DATE=unknown
+ARG IMAGE_SOURCE=https://github.com/Amicite
+LABEL org.opencontainers.image.title="Amicite · 兰言" \
+      org.opencontainers.image.description="Self-hosted WeChat backup, search & archive service" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="${IMAGE_SOURCE}"
+
+RUN sed -i 's#https://[^/]*/#https://mirrors.aliyun.com/alpine/#g' /etc/apk/repositories && apk add --no-cache ffmpeg || (sed -i 's#https://mirrors.aliyun.com/alpine/#https://cdn.alpinelinux.org/#g' /etc/apk/repositories && apk add --no-cache ffmpeg)
+WORKDIR /opt/amicite
+COPY --from=build /src/package.json ./package.json
+COPY --from=build /src/node_modules ./node_modules
+COPY --from=build /src/dist ./dist
+COPY --from=build /src/web ./web
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh && mkdir -p /data
+ENV NODE_ENV=production WX_ADDR=:20365 WX_WEB=web WX_DATA=/data \
+    AMICITE_VERSION="${APP_VERSION}" AMICITE_VCS_REF="${VCS_REF}" AMICITE_BUILD_DATE="${BUILD_DATE}" AMICITE_IMAGE_SOURCE="${IMAGE_SOURCE}"
+EXPOSE 20365
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "const a=process.env.WX_ADDR||':20365';const p=a.slice(a.lastIndexOf(':')+1)||'20365';fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+ENTRYPOINT ["/entrypoint.sh"]

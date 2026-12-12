@@ -1,0 +1,208 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: light;
+  --radius: 0.75rem;
+  /* Official shadcn/ui Zinc base tokens */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.141 0.005 285.823);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.141 0.005 285.823);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.141 0.005 285.823);
+  /* Amicite brand primary (WeChat / Orchid emerald) */
+  --primary: oklch(0.515 0.168 152.5);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.967 0.001 286.375);
+  --secondary-foreground: oklch(0.21 0.006 285.885);
+  --muted: oklch(0.967 0.001 286.375);
+  --muted-foreground: oklch(0.552 0.016 285.938);
+  --accent: oklch(0.967 0.001 286.375);
+  --accent-foreground: oklch(0.21 0.006 285.885);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.92 0.004 286.32);
+  --input: oklch(0.92 0.004 286.32);
+  --ring: oklch(0.515 0.168 152.5);
+  /* Semantic status tokens (shadcn-aligned extensions) */
+  --success: oklch(0.527 0.154 150.069);
+  --success-foreground: oklch(0.985 0 0);
+  --warning: oklch(0.666 0.179 58.318);
+  --warning-foreground: oklch(0.141 0.005 285.823);
+  --info: oklch(0.546 0.215 262.881);
+  --info-foreground: oklch(0.985 0 0);
+  --highlight: oklch(0.879 0.169 91.605);
+  /* Official chart tokens */
+  --chart-1: oklch(0.55 0.165 152.5);
+  --chart-2: oklch(0.60 0.175 255);
+  --chart-3: oklch(0.73 0.165 75);
+  --chart-4: oklch(0.58 0.195 295);
+  --chart-5: oklch(0.63 0.21 355);
+  /* Official shadcn/ui Zinc sidebar tokens */
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.141 0.005 285.823);
+  --sidebar-primary: oklch(0.515 0.168 152.5);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.967 0.001 286.375);
+  --sidebar-accent-foreground: oklch(0.21 0.006 285.885);
+  --sidebar-border: oklch(0.92 0.004 286.32);
+  --sidebar-ring: oklch(0.515 0.168 152.5);
+}
+
+.dark {
+  color-scheme: dark;
+  /* Official shadcn/ui Zinc dark base tokens */
+  --background: oklch(0.141 0.005 285.823);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.21 0.006 285.885);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.21 0.006 285.885);
+  --popover-foreground: oklch(0.985 0 0);
+  /* Amicite brand primary (dark mode) */
+  --primary: oklch(0.64 0.168 152.5);
+  --primary-foreground: oklch(0.141 0.005 285.823);
+  --secondary: oklch(0.274 0.006 286.033);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.274 0.006 286.033);
+  --muted-foreground: oklch(0.705 0.015 286.067);
+  --accent: oklch(0.274 0.006 286.033);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.64 0.168 152.5);
+  /* Semantic status tokens (dark mode) */
+  --success: oklch(0.696 0.17 162.48);
+  --success-foreground: oklch(0.141 0.005 285.823);
+  --warning: oklch(0.769 0.188 70.08);
+  --warning-foreground: oklch(0.141 0.005 285.823);
+  --info: oklch(0.685 0.169 237.323);
+  --info-foreground: oklch(0.141 0.005 285.823);
+  --highlight: oklch(0.769 0.188 70.08);
+  /* Chart tokens */
+  --chart-1: oklch(0.66 0.168 152.5);
+  --chart-2: oklch(0.65 0.185 255);
+  --chart-3: oklch(0.76 0.165 75);
+  --chart-4: oklch(0.66 0.20 295);
+  --chart-5: oklch(0.68 0.21 355);
+  /* Official shadcn/ui Zinc dark sidebar tokens */
+  --sidebar: oklch(0.21 0.006 285.885);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.64 0.168 152.5);
+  --sidebar-primary-foreground: oklch(0.141 0.005 285.823);
+  --sidebar-accent: oklch(0.274 0.006 286.033);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.64 0.168 152.5);
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-highlight: var(--highlight);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "rlig" 1, "calt" 1;
+  }
+  [data-radix-scroll-area-viewport] > div {
+    display: block !important;
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+}
+
+@layer components {
+  @supports (corner-shape: squircle) {
+    /*
+     * 缓坡圆角（squircle）仅用于卡片、弹窗、气泡、面板容器与方形头像/图标块；
+     * 圆形元素（rounded-full，如头像在线圆点、开关、单选框、胶囊标签、进度条）
+     * 以及常规控件与微圆角（按钮、输入框、徽章、复选框等）保持浏览器默认标准圆角（round）。
+     */
+    .rounded-lg:not([data-slot="button"]):not([data-slot="tabs-list"]):not([data-slot="badge"]):not([data-slot="toggle"]):not([data-slot="input"]):not([data-slot="select-trigger"]),
+    .rounded-xl,
+    .rounded-2xl,
+    .rounded-3xl,
+    [data-slot="card"],
+    [data-slot="dialog-content"],
+    [data-slot="alert-dialog-content"],
+    [data-slot="select-content"],
+    [data-slot="alert"],
+    [data-slot="empty"],
+    [data-sonner-toast],
+    [data-slot="avatar"]:not(.rounded-full),
+    [data-slot="avatar-fallback"]:not(.rounded-full) {
+      corner-shape: squircle;
+    }
+  }
+}
+
+@layer utilities {
+  @supports (corner-shape: squircle) {
+    .rounded-full {
+      corner-shape: round;
+    }
+  }
+}
+
+@utility corner-round {
+  @supports (corner-shape: squircle) {
+    corner-shape: round;
+  }
+}
+
+@utility corner-squircle {
+  @supports (corner-shape: squircle) {
+    corner-shape: squircle;
+  }
+}

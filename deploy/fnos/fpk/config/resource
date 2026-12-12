@@ -1,0 +1,23 @@
+{
+  "docker-project": {
+    "projects": [
+      {
+        "name": "amicite",
+        "path": "docker"
+      }
+    ]
+  },
+  "data-share": {
+    "shares": [
+      {
+        "name": "amicite"
+      },
+      {
+        "name": "amicite/data"
+      },
+      {
+        "name": "amicite/protocol-data"
+      }
+    ]
+  }
+}

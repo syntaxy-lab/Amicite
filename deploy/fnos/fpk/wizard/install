@@ -1,0 +1,64 @@
+[
+  {
+    "stepTitle": "飞牛存储与环境配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "安装前请先在飞牛「应用中心」停用或卸载原生「微备份」，避免占用 8015 / 20365 端口导致手机微信备份失败。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_user_dir",
+        "label": "宿主机用户根目录（同路径直通挂载）",
+        "initValue": "/vol1/1000",
+        "helpText": "填写你在飞牛文件管理中的用户根目录（通常为 /vol1/1000），安装后可在兰言目录选择器中直接点入该目录及所有子文件夹。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入宿主机用户目录"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_web_port",
+        "label": "网页访问端口",
+        "initValue": "20385",
+        "helpText": "默认 20385；采用 host 网络直通宿主机，安装后可通过 http://<NAS_IP>:20385 访问。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入访问端口"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_device_name",
+        "label": "微信端显示设备名称",
+        "initValue": "FNOS",
+        "helpText": "手机微信扫码登录与发起备份时显示的电脑/NAS 名称。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_image_registry",
+        "label": "镜像仓库前缀",
+        "initValue": "ghcr.io/syntaxy-lab",
+        "helpText": "默认使用 GitHub Container Registry（ghcr.io/syntaxy-lab）；如需使用自定义私有镜像源，可修改为对应仓库前缀。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入镜像仓库前缀"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_backup_ip",
+        "label": "指定局域网广播 IP（可选）",
+        "initValue": "",
+        "helpText": "单网卡环境留空自动探测即可；仅当多网卡导致手机无法连接时填写 NAS 局域网 IP。"
+      }
+    ]
+  }
+]

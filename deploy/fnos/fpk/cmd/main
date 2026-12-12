@@ -1,0 +1,29 @@
+#!/bin/bash
+
+is_docker_running() {
+  for name in amicite-protocol amicite-app; do
+    docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -qx 'true' || return 1
+  done
+  return 0
+}
+
+case $1 in
+start)
+  # Docker Compose containers are started by fnOS App Center
+  exit 0
+  ;;
+stop)
+  # Docker Compose containers are stopped by fnOS App Center
+  exit 0
+  ;;
+status)
+  if is_docker_running; then
+    exit 0
+  else
+    exit 3
+  fi
+  ;;
+*)
+  exit 1
+  ;;
+esac

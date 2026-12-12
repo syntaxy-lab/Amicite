@@ -1,0 +1,852 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { SQLITE_BUSY_TIMEOUT_MS } from "../constants.js";
+import { queryAccountAnalytics, queryAccountYearlyInfo } from "./accountAnalytics.js";
+import {
+  collectUnmirroredMediaUrlsRepo,
+  getAllSyncWatermarksRepo,
+  getMaxMessageRowidRepo,
+  getSyncWatermarkRepo,
+  recalculateSessionStarCountRepo,
+  repairMessagesMetadataBatchRepo,
+  sessionNeedsMetadataRepairRepo,
+  syncWatermarksFromStoredSessionsRepo,
+  upsertGroupMembersRepo,
+  upsertMessagesBatchRepo,
+  upsertSyncWatermarkRepo,
+} from "./accountIngestRepo.js";
+import {
+  addBackupHistoryRepo,
+  deleteMessageRepo,
+  deleteSessionRepo,
+  findFileMessageMetaRepo,
+  findSessionForRestoreRepo,
+  findVoiceMetaRepo,
+  getBackupHistoryRepo,
+  getStarredSetRepo,
+  listVoiceCandidatesRepo,
+  restoreStarsBatchRepo,
+  setMessageStarredRepo,
+  updateMessageMediaUrlRepo,
+} from "./accountMaintenanceRepo.js";
+import {
+  countExportMessagesRepo,
+  getContactsCountRepo,
+  getSessionRowRepo,
+  getSummaryRepo,
+  hasStoredGroupMembersRepo,
+  iterateExportSessionMessagesRepo,
+  queryAvailableYearsRepo,
+  queryFriendsRepo,
+  queryGroupMembersRepo,
+  queryMediaGalleryRepo,
+  queryMessagesRepo,
+  querySessionDatesRepo,
+  querySessionListRepo,
+  searchGlobalRepo,
+  summarizeFilteredBackupRepo,
+} from "./accountQueryRepo.js";
+import type { AccountRepoContext, SessionRowSummary } from "./accountRepoContext.js";
+import {
+  initAccountDbSchema,
+  MSG_AFTER_INSERT_TRIGGER_SQL,
+  reconcileSessionTypesInDb,
+} from "./accountSchema.js";
+import {
+  buildFtsTrigramQuery,
+  definitePersonalWxidSql,
+  groupWxidSql,
+  hydrateMessageRow,
+  normalizeSessionClassification,
+  wecomAliasSql,
+  withTransaction,
+  type RawMessageRow,
+} from "./helpers.js";
+import { getWeChatEmojiSearchVariants } from "./wechatEmojiTable.js";
+import type {
+  BackupHistoryItem,
+  FileMessageMeta,
+  StoredGroupMember,
+  StoredMessage,
+  StoredSession,
+} from "./types.js";
+
+function buildKeywordSearchClause(
+  rawKeyword: string,
+  extraLikeExprs: string[]
+): { useFts: boolean; clause: string; params: SQLInputValue[] } {
+  const emojiVariants = getWeChatEmojiSearchVariants(rawKeyword);
+  if (emojiVariants && emojiVariants.length > 0) {
+    const ftsParts = emojiVariants.map((v) => buildFtsTrigramQuery(v)).filter(Boolean);
+    if (ftsParts.length === emojiVariants.length && ftsParts.length > 0) {
+      const matchExpr = ftsParts.map((p) => (p.includes(" ") ? `(${p})` : p)).join(" OR ");
+      return { useFts: true, clause: "messages_fts MATCH ?", params: [matchExpr] };
+    }
+    const likeParams: SQLInputValue[] = [];
+    const likeClauses = emojiVariants.map((v) => {
+      const pat = `%${v.toLowerCase()}%`;
+      likeParams.push(pat, pat);
+      return "(LOWER(m.content) LIKE ? OR LOWER(m.search_text) LIKE ?)";
+    });
+    return { useFts: false, clause: `(${likeClauses.join(" OR ")})`, params: likeParams };
+  }
+  const ftsQ = buildFtsTrigramQuery(rawKeyword);
+  if (ftsQ) {
+    return { useFts: true, clause: "messages_fts MATCH ?", params: [ftsQ] };
+  }
+  const like = `%${rawKeyword.toLowerCase()}%`;
+  const likeTargets = [
+    "(LOWER(m.content) LIKE ? AND m.content NOT LIKE '%<msg%' AND m.content NOT LIKE '%<?xml%')",
+    "LOWER(m.search_text) LIKE ?",
+    "LOWER(m.file_name) LIKE ?",
+    ...extraLikeExprs.map((expr) => `LOWER(${expr}) LIKE ?`),
+  ];
+  return {
+    useFts: false,
+    clause: `(${likeTargets.join(" OR ")})`,
+    params: likeTargets.map(() => like),
+  };
+}
+
+function safeParseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: unknown; code?: unknown; errstr?: unknown; message?: unknown };
+  // SQLite primary result code 5 === SQLITE_BUSY (including extended codes 5 | (n << 8))
+  if (typeof e.errcode === "number" && (e.errcode & 0xff) === 5) return true;
+  if (e.code === "SQLITE_BUSY") return true;
+  const msg = `${typeof e.errstr === "string" ? e.errstr : ""} ${typeof e.message === "string" ? e.message : ""}`;
+  return /database is locked|SQLITE_BUSY/i.test(msg);
+}
+
+const ACTIVE_SESSION_SQL =
+  "(msg_count > 0 OR gateway_total > 0 OR last_msg_time > 0 OR last_msg_content != '')";
+
+const ENRICHED_SPEAK_SELECT_SQL = `
+  COALESCE(NULLIF(m.speak_name, ''), NULLIF(gm.nickname, ''), NULLIF(sp.nickname, ''), '') AS speak_name,
+  COALESCE(NULLIF(m.speak_display, ''), NULLIF(gm.display_name, ''), '') AS speak_display,
+  COALESCE(NULLIF(m.speak_head, ''), NULLIF(gm.head, ''), NULLIF(sp.small_head, ''), '') AS speak_head,
+  COALESCE(NULLIF(sp.remark, ''), '') AS resolved_speak_remark
+`;
+
+const ENRICHED_SPEAK_JOIN_SQL = `
+  LEFT JOIN group_members gm ON gm.sess_wxid = m.sess_wxid AND gm.wxid = m.speak
+  LEFT JOIN sessions sp ON sp.wxid = m.speak
+`;
+
+interface AccountSelfProfile {
+  wxid: string;
+  nickname: string;
+  head: string;
+}
+
+type EnrichedRawMessageRow = RawMessageRow & { resolved_speak_remark?: string };
+
+function hydrateEnrichedMessageRow(
+  row: EnrichedRawMessageRow,
+  selfProfile: AccountSelfProfile
+): StoredMessage {
+  const msg = hydrateMessageRow(row);
+  if (!msg.speak_remark && row.resolved_speak_remark) {
+    msg.speak_remark = row.resolved_speak_remark;
+  }
+  if (selfProfile.wxid && msg.speak === selfProfile.wxid) {
+    if (!msg.speak_name && selfProfile.nickname) {
+      msg.speak_name = selfProfile.nickname;
+    }
+    if (!msg.speak_head && selfProfile.head) {
+      msg.speak_head = selfProfile.head;
+    }
+  }
+  return msg;
+}
+
+export interface UpsertSessionInput extends StoredSession {
+  gateway_total?: number;
+  gateway_size_bytes?: number;
+  gateway_last_time?: number;
+  gateway_first_time?: number;
+  gateway_display_content?: string;
+  gateway_last_msg_type?: number;
+  gateway_member_count?: number;
+}
+
+export class AccountDb {
+  readonly filePath: string;
+  readonly db: DatabaseSync;
+  private readonly stmts = new Map<string, StatementSync>();
+  private bulkIngestDepth = 0;
+  private bulkIngestDirty = false;
+  lastUsedAt = Date.now();
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const isNew = !fs.existsSync(filePath);
+    this.db = new DatabaseSync(filePath, { timeout: SQLITE_BUSY_TIMEOUT_MS });
+    if (isNew) {
+      this.db.exec("PRAGMA page_size = 8192;");
+    }
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA cache_size = -65536;
+      PRAGMA mmap_size = 536870912;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA wal_autocheckpoint = 2000;
+      PRAGMA journal_size_limit = 67108864;
+      PRAGMA foreign_keys = ON;
+    `);
+    this.initSchema();
+  }
+
+  private stmt(sql: string): StatementSync {
+    let s = this.stmts.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      this.stmts.set(sql, s);
+    }
+    this.lastUsedAt = Date.now();
+    return s;
+  }
+
+  private initSchema(): void {
+    initAccountDbSchema(this.db);
+  }
+
+  getDataVersion(): number {
+    const row = this.stmt("SELECT v FROM account_meta WHERE k = 'data_version'").get() as
+      | { v: string }
+      | undefined;
+    return row ? Number(row.v) || 1 : 1;
+  }
+
+  private bumpDataVersion(): number {
+    const next = this.getDataVersion() + 1;
+    this.stmt("INSERT OR REPLACE INTO account_meta (k, v) VALUES ('data_version', ?)").run(
+      String(next)
+    );
+    return next;
+  }
+
+  beginBulkIngest(): void {
+    if (this.bulkIngestDepth === 0) {
+      this.bulkIngestDirty = false;
+      this.db.exec("DROP TRIGGER IF EXISTS trg_msg_ai;");
+    }
+    this.bulkIngestDepth += 1;
+  }
+
+  endBulkIngest(): void {
+    if (this.bulkIngestDepth <= 0) return;
+    this.bulkIngestDepth -= 1;
+    if (this.bulkIngestDepth === 0) {
+      try {
+        this.db.exec(MSG_AFTER_INSERT_TRIGGER_SQL);
+      } finally {
+        if (this.bulkIngestDirty) {
+          this.bulkIngestDirty = false;
+          this.bumpDataVersion();
+        }
+      }
+    }
+  }
+
+  getMetaString(key: string): string {
+    const row = this.stmt("SELECT v FROM account_meta WHERE k = ?").get(key) as
+      | { v: string }
+      | undefined;
+    return row?.v ?? "";
+  }
+
+  setMetaString(key: string, val: string): void {
+    this.stmt("INSERT OR REPLACE INTO account_meta (k, v) VALUES (?, ?)").run(key, val);
+  }
+
+  getMetaNumber(key: string): number {
+    const raw = this.getMetaString(key);
+    return raw ? Number(raw) || 0 : 0;
+  }
+
+  setMetaNumber(key: string, val: number): void {
+    this.setMetaString(key, String(val));
+  }
+
+  setMetaEntries(entries: Record<string, string | undefined>): void {
+    const stmt = this.stmt("INSERT OR REPLACE INTO account_meta (k, v) VALUES (?, ?)");
+    withTransaction(this.db, () => {
+      for (const [k, v] of Object.entries(entries)) {
+        if (v !== undefined) {
+          stmt.run(k, v);
+        }
+      }
+    });
+  }
+
+  getAccountSelfProfile(): AccountSelfProfile {
+    const rows = this.stmt(
+      "SELECT k, v FROM account_meta WHERE k IN ('account_wxid', 'account_nickname', 'account_head')"
+    ).all() as Array<{ k: string; v: string }>;
+    const profile: AccountSelfProfile = { wxid: "", nickname: "", head: "" };
+    for (const r of rows) {
+      if (r.k === "account_wxid") profile.wxid = r.v;
+      else if (r.k === "account_nickname") profile.nickname = r.v;
+      else if (r.k === "account_head") profile.head = r.v;
+    }
+    return profile;
+  }
+
+  collectReferencedMediaUrls(): string[] {
+    const rows = this.db
+      .prepare(`
+        SELECT DISTINCT url FROM (
+          SELECT media_url AS url FROM messages WHERE media_url != ''
+          UNION
+          SELECT thumb_url AS url FROM messages WHERE thumb_url != ''
+          UNION
+          SELECT speak_head AS url FROM messages WHERE speak_head != ''
+          UNION
+          SELECT small_head AS url FROM sessions WHERE small_head != ''
+          UNION
+          SELECT head AS url FROM group_members WHERE head != ''
+        )
+      `)
+      .all() as Array<{ url: string }>;
+    return rows.map((r) => r.url).filter(Boolean);
+  }
+
+  collectUnmirroredMediaUrls(
+    afterRowid: number,
+    limit = 2000
+  ): { urls: string[]; maxRowid: number } {
+    return collectUnmirroredMediaUrlsRepo(this.getRepoContext(), afterRowid, limit);
+  }
+
+  getMaxMessageRowid(): number {
+    return getMaxMessageRowidRepo(this.getRepoContext());
+  }
+
+  countMissingEmojiUrls(): number {
+    const row = this.stmt(
+      "SELECT COUNT(*) AS c FROM messages WHERE msg_type = 47 AND media_url = ''"
+    ).get() as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  backfillEmojiMediaUrls(
+    updates: Array<{ sessWxid: string; msgId: string; legacyId?: string; mediaUrl: string }>
+  ): number {
+    if (updates.length === 0) return 0;
+    const updStmt = this.stmt(
+      "UPDATE messages SET media_url = ? WHERE sess_wxid = ? AND msg_id = ? AND msg_type = 47 AND media_url = ''"
+    );
+    let updated = 0;
+    withTransaction(this.db, () => {
+      for (const item of updates) {
+        if (!item.sessWxid || !item.mediaUrl) continue;
+        let changed = 0;
+        if (item.msgId) {
+          changed += Number(updStmt.run(item.mediaUrl, item.sessWxid, item.msgId).changes);
+        }
+        if (changed === 0 && item.legacyId && item.legacyId !== item.msgId) {
+          changed += Number(updStmt.run(item.mediaUrl, item.sessWxid, item.legacyId).changes);
+        }
+        updated += changed;
+      }
+      if (updated > 0) {
+        this.bumpDataVersion();
+      }
+    });
+    return updated;
+  }
+
+  upsertSessions(items: UpsertSessionInput[]): void {
+    if (items.length === 0) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const groupWxidExpr = groupWxidSql("excluded.");
+    const definiteNonGroupExpr = `(${definitePersonalWxidSql("excluded.")} OR ${wecomAliasSql("excluded.")})`;
+    const insertSess = this.stmt(`
+      INSERT INTO sessions (
+        wxid, nickname, remark, small_head, alias, contact_type, isgroup, isquit,
+        gender, region, signature, company, pinned, member_count, gateway_total, msg_count,
+        size_bytes, first_msg_time, last_msg_time, last_msg_content, last_msg_type, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wxid) DO UPDATE SET
+        nickname = CASE
+          WHEN excluded.nickname != '' AND (excluded.nickname != excluded.wxid OR sessions.nickname = '')
+          THEN excluded.nickname
+          ELSE sessions.nickname
+        END,
+        remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE sessions.remark END,
+        small_head = CASE WHEN excluded.small_head != '' THEN excluded.small_head ELSE sessions.small_head END,
+        alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE sessions.alias END,
+        contact_type = CASE
+          WHEN ${groupWxidExpr} OR excluded.isgroup = 1
+               OR (sessions.isgroup = 1 AND NOT ${definiteNonGroupExpr} AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.sess_wxid = sessions.wxid))
+            THEN CASE
+              WHEN excluded.contact_type IN (2, 10) THEN excluded.contact_type
+              WHEN sessions.contact_type IN (2, 10) THEN sessions.contact_type
+              ELSE 2
+            END
+          ELSE excluded.contact_type
+        END,
+        isgroup = CASE
+          WHEN ${groupWxidExpr} THEN 1
+          WHEN ${definiteNonGroupExpr} THEN 0
+          WHEN excluded.isgroup = 1 THEN 1
+          WHEN sessions.isgroup = 1 AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.sess_wxid = sessions.wxid) THEN 1
+          ELSE 0
+        END,
+        isquit = CASE WHEN (${groupWxidExpr} OR excluded.isgroup = 1) THEN excluded.isquit ELSE 0 END,
+        gender = COALESCE(NULLIF(excluded.gender, 0), sessions.gender),
+        region = CASE WHEN excluded.region != '' THEN excluded.region ELSE sessions.region END,
+        signature = CASE WHEN excluded.signature != '' THEN excluded.signature ELSE sessions.signature END,
+        company = CASE WHEN excluded.company != '' THEN excluded.company ELSE sessions.company END,
+        pinned = excluded.pinned,
+        member_count = CASE
+          WHEN ${groupWxidExpr} OR excluded.isgroup = 1 THEN MAX(sessions.member_count, excluded.member_count)
+          WHEN ${definiteNonGroupExpr} THEN 2
+          WHEN excluded.member_count > 0 THEN excluded.member_count
+          ELSE sessions.member_count
+        END,
+        gateway_total = CASE WHEN excluded.gateway_total > 0 THEN excluded.gateway_total ELSE sessions.gateway_total END,
+        size_bytes = CASE WHEN excluded.size_bytes > sessions.size_bytes AND sessions.msg_count = 0 THEN excluded.size_bytes ELSE sessions.size_bytes END,
+        first_msg_time = CASE WHEN sessions.first_msg_time = 0 OR (excluded.first_msg_time > 0 AND excluded.first_msg_time < sessions.first_msg_time) THEN excluded.first_msg_time ELSE sessions.first_msg_time END,
+        last_msg_time = CASE WHEN excluded.last_msg_time > sessions.last_msg_time THEN excluded.last_msg_time ELSE sessions.last_msg_time END,
+        last_msg_content = CASE WHEN excluded.last_msg_time >= sessions.last_msg_time AND excluded.last_msg_content != '' THEN excluded.last_msg_content ELSE sessions.last_msg_content END,
+        last_msg_type = CASE WHEN excluded.last_msg_time >= sessions.last_msg_time THEN excluded.last_msg_type ELSE sessions.last_msg_type END,
+        updated_at = excluded.updated_at
+    `);
+
+    const upsertMembers = this.stmt(`
+      INSERT INTO group_members (sess_wxid, wxid, nickname, display_name, head, role, message_count)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(sess_wxid, wxid) DO UPDATE SET
+        nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE group_members.nickname END,
+        display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE group_members.display_name END,
+        head = CASE WHEN excluded.head != '' THEN excluded.head ELSE group_members.head END,
+        role = excluded.role
+    `);
+
+    withTransaction(this.db, () => {
+      for (const s of items) {
+        if (!s.wxid) continue;
+        const classified = normalizeSessionClassification({
+          wxid: s.wxid,
+          isgroup: s.isgroup,
+          contact_type: s.contact_type,
+          isquit: s.isquit,
+          alias: s.alias,
+          company: s.company,
+          gender: s.gender,
+          hasGroupMeta: Array.isArray(s.members) && s.members.length > 0,
+        });
+        insertSess.run(
+          s.wxid,
+          s.nickname ?? "",
+          s.remark ?? "",
+          s.small_head ?? "",
+          s.alias ?? "",
+          classified.contact_type,
+          classified.isgroup ? 1 : 0,
+          classified.isquit ? 1 : 0,
+          s.gender ?? 0,
+          s.region ?? "",
+          s.signature ?? "",
+          s.company ?? "",
+          s.pinned ? 1 : 0,
+          s.gateway_member_count ?? s.members?.length ?? (classified.isgroup ? 0 : 2),
+          s.gateway_total ?? 0,
+          s.gateway_size_bytes ?? 0,
+          s.gateway_first_time ?? 0,
+          s.gateway_last_time ?? 0,
+          s.gateway_display_content ?? "",
+          s.gateway_last_msg_type ?? 1,
+          nowSec
+        );
+        if (classified.isgroup && Array.isArray(s.members) && s.members.length > 0) {
+          for (const gm of s.members) {
+            if (!gm.wxid) continue;
+            upsertMembers.run(
+              s.wxid,
+              gm.wxid,
+              gm.nickname ?? "",
+              gm.display_name ?? "",
+              gm.head ?? "",
+              gm.role ?? "member"
+            );
+          }
+        }
+      }
+    });
+  }
+
+  reconcileSessionTypes(): number {
+    return reconcileSessionTypesInDb(this.db);
+  }
+
+  upsertGroupMembers(
+    sessWxid: string,
+    members: Array<StoredGroupMember & { message_count?: number }>
+  ): void {
+    upsertGroupMembersRepo(this.getRepoContext(), sessWxid, members);
+  }
+
+  /**
+   * 批量写入消息（增量去重 + 同步维护 daily_stats 与 sessions 冗余统计）。
+   * 对 >= 100 条的大批量在单事务内暂时摘除 trg_msg_ai 并一次整批写入 FTS5，消除逐行 trigram 分段合并开销。
+   * 返回实际新增插入条数。
+   */
+  upsertMessagesBatch(
+    accountWxid: string,
+    sessWxid: string,
+    messages: StoredMessage[],
+    opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+  ): number {
+    return upsertMessagesBatchRepo(this.getRepoContext(), accountWxid, sessWxid, messages, opts);
+  }
+
+  sessionNeedsMetadataRepair(sessWxid: string): boolean {
+    return sessionNeedsMetadataRepairRepo(this.getRepoContext(), sessWxid);
+  }
+
+  repairMessagesMetadataBatch(sessWxid: string, messages: StoredMessage[]): number {
+    return repairMessagesMetadataBatchRepo(this.getRepoContext(), sessWxid, messages);
+  }
+
+  syncGatewayTotalToStoredCount(sessWxid: string): void {
+    this.stmt("UPDATE sessions SET gateway_total = msg_count WHERE wxid = ?").run(sessWxid);
+  }
+
+  private recalculateSessionStarCount(sessWxid: string): void {
+    recalculateSessionStarCountRepo(this.getRepoContext(), sessWxid);
+  }
+
+  getContactsCount(): number {
+    return getContactsCountRepo(this.getRepoContext());
+  }
+
+  getSummary(): {
+    sessions_count: number;
+    messages_count: number;
+    last_time: number;
+    last_size: number;
+  } {
+    return getSummaryRepo(this.getRepoContext());
+  }
+
+  findSessionForRestore(hint: {
+    talker: string;
+    isgroup: boolean;
+    startTime: number;
+    endTime: number;
+    nickName?: string;
+  }): {
+    wxid: string;
+    nickname: string;
+    remark: string;
+    small_head: string;
+    total: number;
+    size_bytes: number;
+    isgroup: boolean;
+  } | null {
+    return findSessionForRestoreRepo(this.getRepoContext(), hint);
+  }
+
+  querySessionList(opts: {
+    page?: number;
+    size?: number;
+    type?: string;
+    q?: string;
+    sort?: string;
+  } = {}) {
+    return querySessionListRepo(this.getRepoContext(), opts);
+  }
+
+  getSessionRow(sessWxid: string): SessionRowSummary | undefined {
+    return getSessionRowRepo(this.getRepoContext(), sessWxid);
+  }
+
+  queryMessages(
+    sessWxid: string,
+    opts: {
+      page?: number;
+      size?: number;
+      msgType?: number | string;
+      category?: string;
+      q?: string;
+      sender?: string;
+      date?: string;
+      dateStart?: string;
+      dateEnd?: string;
+      starred?: boolean;
+      order?: "asc" | "desc";
+      locateId?: string;
+      tail?: boolean;
+      cursorTime?: number;
+      cursorRowid?: number;
+      direction?: "before" | "after";
+    } = {}
+  ) {
+    return queryMessagesRepo(this.getRepoContext(), sessWxid, opts);
+  }
+
+  searchGlobal(opts: {
+    q?: string;
+    sess?: string;
+    category?: string;
+    dateStart?: string;
+    dateEnd?: string;
+    page?: number;
+    size?: number;
+  } = {}) {
+    return searchGlobalRepo(this.getRepoContext(), opts);
+  }
+
+  queryMediaGallery(opts: {
+    category?: string;
+    sess?: string;
+    q?: string;
+    page?: number;
+    size?: number;
+  } = {}) {
+    return queryMediaGalleryRepo(this.getRepoContext(), opts);
+  }
+
+  querySessionDates(sessWxid?: string): Array<{ date: string; count: number }> {
+    return querySessionDatesRepo(this.getRepoContext(), sessWxid);
+  }
+
+  hasStoredGroupMembers(sessWxid: string): boolean {
+    return hasStoredGroupMembersRepo(this.getRepoContext(), sessWxid);
+  }
+
+  queryGroupMembers(sessWxid: string): Array<StoredGroupMember & { message_count: number }> {
+    return queryGroupMembersRepo(this.getRepoContext(), sessWxid);
+  }
+
+  queryFriends(opts: { type?: number; page?: number; size?: number; q?: string } = {}) {
+    return queryFriendsRepo(this.getRepoContext(), opts);
+  }
+
+  setMessageStarred(sessWxid: string, msgId: string, starred: boolean): boolean {
+    return setMessageStarredRepo(this.getRepoContext(), sessWxid, msgId, starred);
+  }
+
+  /**
+   * 单事务批量恢复星标消息并重算相关会话的 starred_count，替代逐条写入带来的 2N 次 WAL 提交。
+   */
+  restoreStarsBatch(stars: Record<string, string[]>): number {
+    return restoreStarsBatchRepo(this.getRepoContext(), stars);
+  }
+
+  getStarredSet(sessWxid: string): Set<string> {
+    return getStarredSetRepo(this.getRepoContext(), sessWxid);
+  }
+
+  /**
+   * 按消息 ID 或 new_msg_ids 查询语音消息的缓存播放地址与源路径参数。
+   */
+  findVoiceMeta(
+    sessWxid: string,
+    msgIdOrNewIds: string
+  ): { id: string; media_url?: string; voice_src?: string; new_msg_ids?: string } | null {
+    return findVoiceMetaRepo(this.getRepoContext(), sessWxid, msgIdOrNewIds);
+  }
+
+  /**
+   * 列出尚未完成 MP3 转码或可预热缓存的语音消息（msg_type=34）。
+   */
+  listVoiceCandidates(
+    sessWxid?: string,
+    limit = 500
+  ): Array<{
+    sess_wxid: string;
+    msg_id: string;
+    media_url: string;
+    voice_src?: string;
+    new_msg_ids?: string;
+  }> {
+    return listVoiceCandidatesRepo(this.getRepoContext(), sessWxid, limit);
+  }
+
+  /**
+   * 按会话与消息 ID 查询文件附件消息的完整元数据与缓存媒体地址。
+   */
+  findFileMessageMeta(sessWxid: string, msgId: string): FileMessageMeta | null {
+    return findFileMessageMetaRepo(this.getRepoContext(), sessWxid, msgId);
+  }
+
+  /**
+   * 持久化缓存的语音文件路径，避免重复解析。
+   */
+  updateMessageMediaUrl(sessWxid: string, msgIdOrNewIds: string, mediaUrl: string): boolean {
+    return updateMessageMediaUrlRepo(this.getRepoContext(), sessWxid, msgIdOrNewIds, mediaUrl);
+  }
+
+  deleteMessage(sessWxid: string, msgId: string): boolean {
+    return deleteMessageRepo(this.getRepoContext(), sessWxid, msgId);
+  }
+
+  deleteSession(sessWxid: string): boolean {
+    return deleteSessionRepo(this.getRepoContext(), sessWxid);
+  }
+
+  queryAvailableYears(): string[] {
+    return queryAvailableYearsRepo(this.getRepoContext());
+  }
+
+  queryAnalytics(opts: { year?: string; scope?: "all" | "dm" | "group"; refresh?: boolean } = {}) {
+    return queryAccountAnalytics((sql) => this.stmt(sql), this.getDataVersion(), opts);
+  }
+
+  queryYearlyInfo(year: string, scope: "all" | "dm" | "group" = "all") {
+    return queryAccountYearlyInfo((sql) => this.stmt(sql), this.getDataVersion(), year, scope);
+  }
+
+  /**
+   * 导出数据流式迭代（按会话分批流式读取，不将百万级消息全部堆进内存）。
+   */
+  countExportMessages(opts: {
+    sessionIds?: string[];
+    messageIds?: string[];
+    dateStart?: string;
+    dateEnd?: string;
+    msgTypes?: number[];
+    keyword?: string;
+    includeSystem?: boolean;
+  }) {
+    return countExportMessagesRepo(this.getRepoContext(), opts);
+  }
+
+  iterateExportSessionMessages(
+    sessWxid: string,
+    opts: {
+      messageIds?: string[];
+      dateStart?: string;
+      dateEnd?: string;
+      msgTypes?: number[];
+      keyword?: string;
+      includeSystem?: boolean;
+      order?: "asc" | "desc";
+    }
+  ): IterableIterator<StoredMessage> {
+    return iterateExportSessionMessagesRepo(this.getRepoContext(), sessWxid, opts);
+  }
+
+  addBackupHistory(item: BackupHistoryItem): void {
+    addBackupHistoryRepo(this.getRepoContext(), item);
+  }
+
+  getBackupHistory(limit = 30): BackupHistoryItem[] {
+    return getBackupHistoryRepo(this.getRepoContext(), limit);
+  }
+
+  /**
+   * 单次 SQL 聚合统计选择性备份命中的会话与消息数量，避免把消息全量水合为 JS 对象。
+   */
+  summarizeFilteredBackup(opts: {
+    sessionIds?: string[];
+    mediaTypes?: string[];
+    dateStart?: string;
+    dateEnd?: string;
+  }): { sessionIds: string[]; totalMessages: number } {
+    return summarizeFilteredBackupRepo(this.getRepoContext(), opts);
+  }
+
+  hasMessage(sessWxid: string, msgId: string): boolean {
+    const row = this.stmt(
+      "SELECT 1 AS hit FROM messages WHERE sess_wxid = ? AND msg_id = ? LIMIT 1"
+    ).get(sessWxid, msgId);
+    return Boolean(row);
+  }
+
+  getSyncWatermark(sessWxid: string) {
+    return getSyncWatermarkRepo(this.getRepoContext(), sessWxid);
+  }
+
+  getAllSyncWatermarks() {
+    return getAllSyncWatermarksRepo(this.getRepoContext());
+  }
+
+  upsertSyncWatermark(w: {
+    sess_wxid: string;
+    newest_msg_id: string;
+    newest_msg_time: number;
+    synced_count: number;
+    status: string;
+    last_error?: string;
+  }): void {
+    upsertSyncWatermarkRepo(this.getRepoContext(), w);
+  }
+
+  syncWatermarksFromStoredSessions(sessionWxids?: Iterable<string>): void {
+    syncWatermarksFromStoredSessionsRepo(this.getRepoContext(), sessionWxids);
+  }
+
+  private getRepoContext(): AccountRepoContext {
+    return {
+      db: this.db,
+      stmt: (sql) => this.stmt(sql),
+      createRowHydrator: () => {
+        const selfProfile = this.getAccountSelfProfile();
+        return (row) => hydrateEnrichedMessageRow(row as EnrichedRawMessageRow, selfProfile);
+      },
+      bumpDataVersion: () => this.bumpDataVersion(),
+      isBulkIngestActive: () => this.bulkIngestDepth > 0,
+      markBulkIngestDirty: () => {
+        this.bulkIngestDirty = true;
+      },
+      getMetaNumber: (key) => this.getMetaNumber(key),
+      setMetaNumber: (key, val) => this.setMetaNumber(key, val),
+      buildKeywordSearchClause,
+      safeParseStringArray,
+      activeSessionSql: ACTIVE_SESSION_SQL,
+      enrichedSpeakSelectSql: ENRICHED_SPEAK_SELECT_SQL,
+      enrichedSpeakJoinSql: ENRICHED_SPEAK_JOIN_SQL,
+    };
+  }
+
+  optimizeFts(): void {
+    this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
+  }
+
+  checkpointWal(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): void {
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        if (mode === "TRUNCATE") {
+          try {
+            this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+          } catch (passiveErr) {
+            if (!isSqliteBusyError(passiveErr)) {
+              throw passiveErr;
+            }
+          }
+        }
+        return;
+      }
+      throw err;
+    }
+  }
+
+  close(): void {
+    this.stmts.clear();
+    try {
+      this.checkpointWal("PASSIVE");
+    } finally {
+      this.db.close();
+    }
+  }
+}

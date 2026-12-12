@@ -1,0 +1,297 @@
+export type ReleaseChangeKind = "feat" | "improve" | "fix";
+
+export interface ReleaseChangeItem {
+  kind: ReleaseChangeKind;
+  text: string;
+}
+
+export interface ReleaseNoteEntry {
+  version: string;
+  date: string;
+  summary: string;
+  changes: ReleaseChangeItem[];
+}
+
+export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
+  {
+    version: "1.1.16",
+    date: "2026-12-13",
+    summary: "新增 SILK/AMR/wxen 语音在线解码播放、升级 shadcn 日历选择器，并修复企微/个人会话群聊误判",
+    changes: [
+      {
+        kind: "feat",
+        text: "新增微信语音全链路解码播放：内置 silk-wasm 支持 SILK v3 无损转 WAV、ffmpeg 转码 AMR 与 wxen 透明解包，新增 /api/msg/convert_voice 与 /api/msg/voice_raw 及上游语音兜底缓存，并完整解析微备份语音时长与转写文本。",
+      },
+      {
+        kind: "improve",
+        text: "升级日期选择体系：聊天日历（含热力图与单日/区间筛选）及导出、全局搜索、恢复、统计弹窗全面迁移至 shadcn/ui Calendar 与 DatePicker。",
+      },
+      {
+        kind: "fix",
+        text: "修复部分企业微信联系人（含 @openim 别名）及明确个人会话被误归类为群聊并展示群成员的问题，统一前后端识别与数据库自愈逻辑。",
+      },
+    ],
+  },
+  {
+    version: "1.1.15",
+    date: "2026-12-13",
+    summary: "修复迁移媒体 wxen 包装与动画表情无法展示问题，并支持自更新自动降级 HTTP 热更新",
+    changes: [
+      {
+        kind: "fix",
+        text: "新增 wxen 头部透明解包与魔数 MIME 嗅探：MigrationFiles 下带 wxen 包装头的照片、缩略图、视频与音频可零拷贝直出渲染，文件预览与视频转码自动解包。",
+      },
+      {
+        kind: "fix",
+        text: "新增带缓存与域名白名单的动画表情代理并自动按 md5 补全缺失 CDN 链接，解决 HTTP/证书异常与自己发送的表情显示为纯文字的问题。",
+      },
+      {
+        kind: "fix",
+        text: "自更新遇到宿主机 Docker 未配置 HTTP 仓库白名单（HTTPS/HTTP 协议报错）时，自动降级切换为内置 HTTP 热更新通道。",
+      },
+    ],
+  },
+  {
+    version: "1.1.14",
+    date: "2026-12-12",
+    summary: "全面重构上传整理、断点入库、消息去重与存储释放链路，防止已传数据作废与空间放大",
+    changes: [
+      {
+        kind: "fix",
+        text: "整理阶段（transferring/parsing/finalizing）全面保护：拦截应用自更新、1104 协议容器自动重置、整理中登出与非预期取消（默认仅停止前端等待，强行中止需二次确认），并关闭 Watchtower 无守护自动重启。",
+      },
+      {
+        kind: "fix",
+        text: "收紧加密分片自动清理策略：移除低磁盘空间降至 5 分钟保护期的逻辑，增加启动稳定观察期与 .xb 已入库校验。",
+      },
+      {
+        kind: "feat",
+        text: "本地 .xb 高速合并支持按批持久化游标断点续传，自定义存储目录附件镜像支持按 media_mirror_max_rowid 断点接续。",
+      },
+      {
+        kind: "fix",
+        text: "统一缺失 new_msgid 消息的确定性内容哈希主键（h_...）及短 ID 双向去重，杜绝重传重建 .xb 导致的重复消息。",
+      },
+      {
+        kind: "improve",
+        text: "附件镜像与微备份媒体导入优先使用硬链接减少双倍占用，.xb 只读打开优先免拷贝直读，并配置 WAL 大小上限与同步后 TRUNCATE 截断。",
+      },
+    ],
+  },
+  {
+    version: "1.1.13",
+    date: "2026-12-11",
+    summary: "修复退出后重新扫码持续触发「请求二维码过于频繁」(1104) 的问题",
+    changes: [
+      {
+        kind: "fix",
+        text: "移除重登时 0ms 连续调用协议端 logout 与 login 触发本地 3 秒频控锁（1104）的缺陷，并在遇到协议端内存级频控锁时自动回退无状态新码及自愈重置协议进程。",
+      },
+      {
+        kind: "fix",
+        text: "修复扫码弹窗同步设备名后重复触发二维码请求以及并发请求未合并的问题，避免额外消耗微信二维码配额。",
+      },
+    ],
+  },
+  {
+    version: "1.1.12",
+    date: "2026-12-11",
+    summary: "深度清理残留迁移缓存释放磁盘与句柄、自更新容器环境净化及退出登录全链路锁定",
+    changes: [
+      {
+        kind: "feat",
+        text: "备份首页与系统设置新增存储空间告警与「一键清理传输缓存并释放句柄」，精准清除中断迁移遗留的 BAK_* 加密分片与未入库临时文件，并自动重启协议容器释放占满磁盘的已删除文件句柄，恢复手机微信导出。",
+      },
+      {
+        kind: "fix",
+        text: "彻底解决点击「退出登录」提示成功后界面仍显示已登录的问题：统一前后端 conn_state 离线真值、作废并发陈旧刷新请求，并在磁盘写满（SQLITE_FULL）时通过内存离线锁确保即时切为离线可重登状态。",
+      },
+      {
+        kind: "fix",
+        text: "修复容器自更新继承旧版 AMICITE_* 环境变量及陈旧 /data/app_update 目录覆盖新镜像代码的问题，确保应用内一键更新立即生效。",
+      },
+    ],
+  },
+  {
+    version: "1.1.11",
+    date: "2026-12-11",
+    summary: "修复协议容器陈旧状态导致账号无法退出重登及手机导出状态失同步问题",
+    changes: [
+      {
+        kind: "fix",
+        text: "修复协议端重启或核心掉线后残留在线标记导致点击「退出登录」及刷新后自动弹回已登录、无法扫码重登的问题。",
+      },
+      {
+        kind: "fix",
+        text: "修复多别名映射账号被离线副本覆盖远端 ID 的问题，退出登录与停止备份时自动覆盖全部关联协议 ID，并在重登时强制拉取真实新二维码以刷新手机导出通道。",
+      },
+      {
+        kind: "improve",
+        text: "补齐协议核心未登录码 1102 与 8015 备份端口占用码 1118 的即时识别提示，阻止后台轮询反复重附着已手动取消的迁移任务。",
+      },
+    ],
+  },
+  {
+    version: "1.1.10",
+    date: "2026-12-11",
+    summary: "超大体量迁移数据防误删保护、共享卷 .xb 直连极速无损合并及历史回填优化",
+    changes: [
+      {
+        kind: "fix",
+        text: "阻断刷新或启动时协议列表未就绪引发的加密分片误清理竞态，并为迁移临时目录加入 6 小时活动保护窗与全区间备份状态码覆盖。",
+      },
+      {
+        kind: "feat",
+        text: "新增共享卷 /protocol-shares 本地 .xb 数据库直连 B-tree 游标无损合并通道，对齐微信全局唯一 new_msgid 主键并自动补齐早期历史回填记录。",
+      },
+      {
+        kind: "improve",
+        text: "引入批量入库触发器作用域、HTTP 升序流尾部安全跳页与异步增量附件镜像，消除百万级消息入库卡顿及协议解密阶段进度长期停留在 27% 的问题。",
+      },
+    ],
+  },
+  {
+    version: "1.1.9",
+    date: "2026-12-10",
+    summary: "词云微信表情渲染、Top 3 会话弹窗浏览及本地更新日志页面优化",
+    changes: [
+      {
+        kind: "feat",
+        text: "高频热词词云支持微信表情规范化归并与图标渲染，点击热词可跨中英文及旧版别名联动检索与高亮。",
+      },
+      {
+        kind: "feat",
+        text: "点击「高频互动榜 Top 3」或分析搜索结果支持直接弹窗浏览该会话聊天记录，关闭后保留停留在数据分析页。",
+      },
+      {
+        kind: "improve",
+        text: "优化「版本与帮助」更新页面，主展示本地版本更新内容与历史更新日志，精简底层拉取来源展示。",
+      },
+      {
+        kind: "fix",
+        text: "修复消息详情、媒体灯箱、文件预览与会话弹窗打开时首帧自动聚焦触发的悬浮提示，以及群成员数未知时徽章文字拼接异常。",
+      },
+    ],
+  },
+  {
+    version: "1.1.8",
+    date: "2026-12-10",
+    summary: "年度聊天报告范围联动与关键词代码过滤",
+    changes: [
+      {
+        kind: "improve",
+        text: "年度聊天报告同步顶部年份与会话范围（全部/单聊/群聊）筛选，并过滤代码片段、JSON、SQL 与文件路径干扰词。",
+      },
+      {
+        kind: "improve",
+        text: "词云热词点击检索自动关联当前所选年份范围，互动排行榜聚焦展示高频 Top 3。",
+      },
+    ],
+  },
+  {
+    version: "1.1.7",
+    date: "2026-12-10",
+    summary: "微备份重新导入修复与媒体路径/头像自动回填",
+    changes: [
+      {
+        kind: "fix",
+        text: "修复微备份离线目录重新导入时缺失媒体文件路径、联系人头像及历史消息元数据未回填的问题。",
+      },
+    ],
+  },
+  {
+    version: "1.1.6",
+    date: "2026-12-10",
+    summary: "协议账号与离线备份账号自动合并",
+    changes: [
+      {
+        kind: "feat",
+        text: "支持按微信号别名自动合并协议端账号与微信备份导入账号，整合同一账号的离线归档与在线能力。",
+      },
+    ],
+  },
+  {
+    version: "1.1.5",
+    date: "2026-12-10",
+    summary: "微备份后台异步导入与实时进度卡片",
+    changes: [
+      {
+        kind: "improve",
+        text: "微备份目录迁移改为后台异步执行，并在首页账号卡片实时展示当前导入进度与阶段。",
+      },
+    ],
+  },
+  {
+    version: "1.1.4",
+    date: "2026-12-10",
+    summary: "首页账号卡片交互精简",
+    changes: [
+      {
+        kind: "improve",
+        text: "精简首页账号卡片按钮与操作布局，提升多账号切换与日常查阅效率。",
+      },
+    ],
+  },
+  {
+    version: "1.1.3",
+    date: "2026-12-10",
+    summary: "64 位 SQLite 整数精度兼容",
+    changes: [
+      {
+        kind: "fix",
+        text: "在解析微备份数据库时启用 readBigInts，避免超过安全整数范围的 ID 与时间戳出现精度丢失。",
+      },
+    ],
+  },
+  {
+    version: "1.1.2",
+    date: "2026-12-10",
+    summary: "版本同步与构建流程优化",
+    changes: [
+      {
+        kind: "improve",
+        text: "统一服务端、前端与飞牛 fnOS FPK 应用包的版本号同步脚本。",
+      },
+    ],
+  },
+  {
+    version: "1.1.1",
+    date: "2026-12-10",
+    summary: "临时传输分片自动清理与版本展示简化",
+    changes: [
+      {
+        kind: "feat",
+        text: "支持自动清理孤立加密传输临时分片并在启动时给出轻量提示，同步空闲已解析会话数据。",
+      },
+      {
+        kind: "improve",
+        text: "简化页面版本显示并优化取消备份后的冷却保护机制。",
+      },
+    ],
+  },
+];
+
+export function normalizeReleaseVersion(raw?: string): string {
+  const cleaned = (raw ?? "").trim().replace(/^v/i, "");
+  const plusIdx = cleaned.indexOf("+");
+  return plusIdx >= 0 ? cleaned.slice(0, plusIdx) : cleaned;
+}
+
+export function getReleaseNotesForVersion(rawVersion?: string): {
+  current: ReleaseNoteEntry;
+  exactMatch: boolean;
+  history: ReleaseNoteEntry[];
+} {
+  const normalized = normalizeReleaseVersion(rawVersion);
+  const idx = normalized
+    ? RELEASE_NOTES.findIndex((entry) => entry.version === normalized)
+    : -1;
+  const currentIdx = idx >= 0 ? idx : 0;
+  const current = RELEASE_NOTES[currentIdx] ?? RELEASE_NOTES[0];
+  const history = RELEASE_NOTES.filter((_, i) => i !== currentIdx);
+  return {
+    current,
+    exactMatch: idx >= 0,
+    history,
+  };
+}

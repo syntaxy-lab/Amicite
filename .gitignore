@@ -1,0 +1,32 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+app/web/
+*.tsbuildinfo
+*.fpk
+.cache/
+
+# Runtime & user data directories
+data/
+deploy/data/
+protocol-bridge/data/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Databases & logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# OS / editor noise
+.DS_Store

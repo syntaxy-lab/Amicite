@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 统一管理项目版本号（app/package.json、app/client/package.json、lockfile 与 fnOS FPK manifest）
+# 用法:
+#   ./scripts/bump-version.sh [patch|minor|major|X.Y.Z]
+#   ./scripts/bump-version.sh --sync-manifest
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+exec node - "$ROOT_DIR" "$@" <<'NODE'
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [, , rootDir, arg = 'patch'] = process.argv;
+
+const appPkgPath = path.join(rootDir, 'app/package.json');
+const clientPkgPath = path.join(rootDir, 'app/client/package.json');
+const appLockPath = path.join(rootDir, 'app/package-lock.json');
+const clientLockPath = path.join(rootDir, 'app/client/package-lock.json');
+const manifestPath = path.join(rootDir, 'deploy/fnos/fpk/manifest');
+
+function readJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function writeJsonPreservingIndent(filePath, data) {
+  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+function parseSemver(ver) {
+  const m = String(ver).trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function updatePackageVersion(filePath, nextVersion) {
+  if (!fs.existsSync(filePath)) return false;
+  const json = readJson(filePath);
+  if (json.version === nextVersion) return false;
+  json.version = nextVersion;
+  writeJsonPreservingIndent(filePath, json);
+  return true;
+}
+
+function updateLockfileVersion(filePath, nextVersion) {
+  if (!fs.existsSync(filePath)) return false;
+  const json = readJson(filePath);
+  let changed = false;
+  if (json.version !== nextVersion) {
+    json.version = nextVersion;
+    changed = true;
+  }
+  if (json.packages && json.packages[''] && json.packages[''].version !== nextVersion) {
+    json.packages[''].version = nextVersion;
+    changed = true;
+  }
+  if (changed) {
+    writeJsonPreservingIndent(filePath, json);
+  }
+  return changed;
+}
+
+function updateManifestVersion(filePath, nextVersion) {
+  if (!fs.existsSync(filePath)) return false;
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const next = raw.replace(/^(version\s*=\s*).*$/m, `$1${nextVersion}`);
+  if (next === raw) return false;
+  fs.writeFileSync(filePath, next, 'utf8');
+  return true;
+}
+
+const currentVersion = String(readJson(appPkgPath).version || '').trim();
+const parsed = parseSemver(currentVersion);
+if (!parsed) {
+  console.error(`Invalid current version in app/package.json: "${currentVersion}" (expected X.Y.Z)`);
+  process.exit(1);
+}
+
+if (arg === '--sync-manifest') {
+  const updated = [];
+  if (updatePackageVersion(clientPkgPath, currentVersion)) updated.push('app/client/package.json');
+  if (updateLockfileVersion(appLockPath, currentVersion)) updated.push('app/package-lock.json');
+  if (updateLockfileVersion(clientLockPath, currentVersion)) updated.push('app/client/package-lock.json');
+  if (updateManifestVersion(manifestPath, currentVersion)) updated.push('deploy/fnos/fpk/manifest');
+  if (updated.length > 0) {
+    console.log(`Synced version ${currentVersion} -> ${updated.join(', ')}`);
+  } else {
+    console.log(`Version ${currentVersion} already in sync across all files.`);
+  }
+  process.exit(0);
+}
+
+let nextVersion;
+if (arg === 'patch') {
+  nextVersion = `${parsed[0]}.${parsed[1]}.${parsed[2] + 1}`;
+} else if (arg === 'minor') {
+  nextVersion = `${parsed[0]}.${parsed[1] + 1}.0`;
+} else if (arg === 'major') {
+  nextVersion = `${parsed[0] + 1}.0.0`;
+} else if (parseSemver(arg)) {
+  nextVersion = arg.trim();
+} else {
+  console.error(`Unsupported version argument: "${arg}". Use patch | minor | major | X.Y.Z | --sync-manifest`);
+  process.exit(1);
+}
+
+const changedFiles = [];
+if (updatePackageVersion(appPkgPath, nextVersion)) changedFiles.push('app/package.json');
+if (updatePackageVersion(clientPkgPath, nextVersion)) changedFiles.push('app/client/package.json');
+if (updateLockfileVersion(appLockPath, nextVersion)) changedFiles.push('app/package-lock.json');
+if (updateLockfileVersion(clientLockPath, nextVersion)) changedFiles.push('app/client/package-lock.json');
+if (updateManifestVersion(manifestPath, nextVersion)) changedFiles.push('deploy/fnos/fpk/manifest');
+
+console.log(`Version bumped: ${currentVersion} -> ${nextVersion}`);
+if (changedFiles.length > 0) {
+  console.log(`Updated files:\n  - ${changedFiles.join('\n  - ')}`);
+}
+NODE
