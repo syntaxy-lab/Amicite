@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.17",
+    date: "2026-12-13",
+    summary: "全面切换公开 GHCR 镜像直拉与极简部署文档，并精简移除废弃桥接驱动与冗余代码",
+    changes: [
+      {
+        kind: "improve",
+        text: "全部服务与协议网关镜像公开托管至 ghcr.io/syntaxy-lab，重写精简 README，支持单条 docker compose up -d 开箱拉取使用。",
+      },
+      {
+        kind: "improve",
+        text: "移除已废弃的独立 HTTP 桥接驱动（WX_BRIDGE_URL）与旧发布脚本，统一采用 WX_PROTOCOL_URL 直连内置协议网关并清理未使用的日历网格与前端辅助代码。",
+      },
+    ],
+  },
+  {
     version: "1.1.16",
     date: "2026-12-13",
     summary: "新增 SILK/AMR/wxen 语音在线解码播放、升级 shadcn 日历选择器，并修复企微/个人会话群聊误判",
