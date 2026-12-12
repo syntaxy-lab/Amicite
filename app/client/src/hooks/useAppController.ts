@@ -63,6 +63,8 @@ export function useAppController() {
   const [backupTarget, setBackupTarget] = useState<WxAccount | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<WxAccount | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importDialogPath, setImportDialogPath] = useState("");
+  const [importDialogAutoScan, setImportDialogAutoScan] = useState(false);
   const [chatRefreshSignal, setChatRefreshSignal] = useState(0);
   const [unlockTick, setUnlockTick] = useState(0);
   const [keptChatWxid, setKeptChatWxid] = useState<string | null>(() =>
@@ -202,6 +204,26 @@ export function useAppController() {
     setLoginTarget({ wxid: acc.wxid, nickname: acc.nickname, head: acc.head });
     setLoginOpen(true);
   };
+
+  const openImportDialog = useCallback((suggestedPath?: string) => {
+    const clean = typeof suggestedPath === "string" ? suggestedPath.trim() : "";
+    if (clean) {
+      setImportDialogPath(clean);
+      setImportDialogAutoScan(true);
+    } else {
+      setImportDialogPath("");
+      setImportDialogAutoScan(false);
+    }
+    setImportDialogOpen(true);
+  }, []);
+
+  const handleImportDialogOpenChange = useCallback((open: boolean) => {
+    setImportDialogOpen(open);
+    if (!open) {
+      setImportDialogPath("");
+      setImportDialogAutoScan(false);
+    }
+  }, []);
 
   const handleOpenChat = (acc: WxAccount) => {
     if (acc.have_pwd && !isAccountUnlocked(acc.wxid)) {
@@ -416,6 +438,10 @@ export function useAppController() {
     setRestoreTarget,
     importDialogOpen,
     setImportDialogOpen,
+    importDialogPath,
+    importDialogAutoScan,
+    openImportDialog,
+    handleImportDialogOpenChange,
     chatRefreshSignal,
     setChatRefreshSignal,
     lastChatSubTab,

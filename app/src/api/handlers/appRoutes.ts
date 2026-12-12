@@ -569,7 +569,9 @@ export function createAppRoutes(
         });
       }
 
-      const report = await inspectStorageTempCache({ cfg, store, mediaServer });
+      const q = req.query as Record<string, string | undefined>;
+      const force = q.force === "1" || q.force === "true";
+      const report = await inspectStorageTempCache({ cfg, store, mediaServer, force });
       return reply.send({
         code: API_CODE.OK,
         msg: "ok",

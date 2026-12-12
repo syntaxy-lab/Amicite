@@ -27,7 +27,7 @@ interface StorageCacheBannerProps {
   variant?: "banner" | "card";
   refreshSignal?: number;
   onCleaned?: () => Promise<void> | void;
-  onReviewMigration?: () => void;
+  onReviewMigration?: (suggestedPath?: string) => void;
 }
 
 export function StorageCacheBanner({
@@ -42,10 +42,10 @@ export function StorageCacheBanner({
   const [includeMediaCache, setIncludeMediaCache] = useState(false);
   const [readonlyBlocked, setReadonlyBlocked] = useState(false);
 
-  const loadStats = useCallback(async () => {
+  const loadStats = useCallback(async (force = false) => {
     setLoading(true);
     try {
-      const res = await api.getTempCacheStats();
+      const res = await api.getTempCacheStats(force ? { force: true } : undefined);
       if (res.code === API_CODE.OK) {
         setReport(res);
       }
@@ -104,6 +104,8 @@ export function StorageCacheBanner({
   const totalTempFiles =
     report.encrypted_temp_files + report.aborted_unreferenced_files;
   const migrationReviewBytes = report.encrypted_temp_bytes + report.aborted_unreferenced_bytes;
+  const detectedDirs = report.detected_dirs ?? [];
+  const primaryDetectedDir = detectedDirs[0]?.path;
 
   if (variant === "banner") {
     const shouldShow =
@@ -130,13 +132,13 @@ export function StorageCacheBanner({
             size="xs"
             variant={report.disk_low_space ? "destructive" : "default"}
             disabled={!onReviewMigration}
-            onClick={onReviewMigration}
+            onClick={() => onReviewMigration?.(primaryDetectedDir)}
           >
             <FolderSearch className="size-3.5" />
             扫描微备份目录
           </Button>
         </AlertTitle>
-        <AlertDescription className="mt-1 space-y-1 text-xs leading-relaxed">
+        <AlertDescription className="mt-1 space-y-1.5 text-xs leading-relaxed">
           <p>
             {migrationReviewBytes > 0
               ? `共发现 ${totalTempFiles} 个待核验迁移文件（加密分片 ${formatBytes(
@@ -152,6 +154,21 @@ export function StorageCacheBanner({
                 ? "存储空间不足。先检查迁移目录是否还有待导入内容，再清理应用更新暂存。"
                 : `发现 ${formatBytes(report.reclaimable_bytes)} 应用暂存，可在系统设置中清理。`}
           </p>
+          {detectedDirs.length > 0 && (
+            <div className="space-y-0.5">
+              {detectedDirs.map((dir) => (
+                <p key={dir.path} className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium">命中目录：</span>
+                  <code className="font-mono break-all rounded bg-background/60 px-1 py-0.5 text-[11px]">
+                    {dir.path}
+                  </code>
+                  <span className="tabular-nums text-muted-foreground">
+                    （{formatBytes(dir.total_bytes)}）
+                  </span>
+                </p>
+              ))}
+            </div>
+          )}
           {readonlyBlocked && (
             <p className="font-medium">
               部分应用暂存因只读或权限限制未清理；迁移目录内容仍予保留。
@@ -181,7 +198,7 @@ export function StorageCacheBanner({
             variant="ghost"
             size="icon-xs"
             disabled={loading || cleaning}
-            onClick={() => void loadStats()}
+            onClick={() => void loadStats(true)}
             aria-label="重新扫描存储缓存"
           >
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -231,6 +248,48 @@ export function StorageCacheBanner({
             </p>
           </div>
         </div>
+
+        {detectedDirs.length > 0 && (
+          <div className="rounded-lg border bg-muted/20 px-3 py-2.5 space-y-1.5">
+            <p className="text-[11px] font-medium text-foreground">
+              命中的待核验目录
+            </p>
+            <div className="space-y-1.5">
+              {detectedDirs.map((dir) => (
+                <div
+                  key={dir.path}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <code className="font-mono text-[11px] break-all text-foreground">
+                      {dir.path}
+                    </code>
+                    <p className="text-[11px] text-muted-foreground tabular-nums">
+                      共 {formatBytes(dir.total_bytes)}
+                      {dir.encrypted_temp_files > 0
+                        ? ` · 加密分片 ${dir.encrypted_temp_files} 项 (${formatBytes(dir.encrypted_temp_bytes)})`
+                        : ""}
+                      {dir.aborted_unreferenced_files > 0
+                        ? ` · 未核验文件 ${dir.aborted_unreferenced_files} 项 (${formatBytes(dir.aborted_unreferenced_bytes)})`
+                        : ""}
+                    </p>
+                  </div>
+                  {onReviewMigration && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onReviewMigration(dir.path)}
+                    >
+                      <FolderSearch className="size-3.5" />
+                      扫描此目录
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="flex items-center gap-2 pt-0.5">
           <Checkbox

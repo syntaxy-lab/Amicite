@@ -16,6 +16,8 @@ interface AppGlobalDialogsProps {
   resolvedBackupTarget: WxAccount | null;
   restoreTarget: WxAccount | null;
   importDialogOpen: boolean;
+  importDialogPath?: string;
+  importDialogAutoScan?: boolean;
   resolvedDeleteTarget: WxAccount | null;
   onLoginOpenChange: (open: boolean) => void;
   onDeviceNameChange: (next: string) => void;
@@ -43,6 +45,8 @@ export function AppGlobalDialogs({
   resolvedBackupTarget,
   restoreTarget,
   importDialogOpen,
+  importDialogPath,
+  importDialogAutoScan,
   resolvedDeleteTarget,
   onLoginOpenChange,
   onDeviceNameChange,
@@ -124,6 +128,8 @@ export function AppGlobalDialogs({
       <ImportArchiveDialog
         open={importDialogOpen}
         accounts={accounts}
+        initialFolderPath={importDialogPath}
+        autoScanOnOpen={importDialogAutoScan}
         onOpenChange={onImportDialogOpenChange}
         onImported={async () => {
           await onFetchAccounts({ silent: true });

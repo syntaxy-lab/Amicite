@@ -48,7 +48,7 @@ interface SettingsPageProps {
   accounts: WxAccount[];
   onRefreshAccounts: () => Promise<void>;
   onStartAddAccount: () => void;
-  onStartImport: () => void;
+  onStartImport: (suggestedPath?: string) => void;
   onExportArchive: (account: WxAccount) => Promise<void> | void;
   onStartRestore: (account: WxAccount) => void;
   onReloginAccount: (account: WxAccount) => void;
@@ -554,6 +554,7 @@ export function SettingsPage({
         <StorageCacheBanner
           variant="card"
           onCleaned={() => onRefreshAccounts()}
+          onReviewMigration={(dirPath) => onStartImport(dirPath)}
         />
 
         <SettingsRestoreCard
@@ -568,7 +569,7 @@ export function SettingsPage({
 
         <SettingsMigrationCard
           selectedAccount={selectedAccount}
-          onStartImport={onStartImport}
+          onStartImport={() => onStartImport()}
           onExportArchive={onExportArchive}
         />
 
@@ -590,7 +591,7 @@ export function SettingsPage({
           onToggleShowConfirm={() => setShowConfirm((v) => !v)}
           onClearPwd={() => void handleClearPwd()}
           onSavePwd={() => void handleSavePwd()}
-          onStartImport={onStartImport}
+          onStartImport={() => onStartImport()}
         />
       </div>
 

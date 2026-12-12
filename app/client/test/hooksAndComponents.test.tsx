@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ARCHIVE_IMPORT_PROGRESS_EVENT } from "@/hooks/useAppEnvironment";
+import { StorageCacheBanner } from "@/components/StorageCacheBanner";
 import { HomePage } from "@/pages/HomePage";
 import { LogsPage } from "@/pages/LogsPage";
 import { api } from "@/lib/api";
@@ -1167,6 +1168,155 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       assert.equal(importOpened, true);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("StorageCacheBanner displays detected_dirs paths, passes suggested path to onReviewMigration, and forces refresh on card", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    const forceFlags: Array<boolean | undefined> = [];
+    const reviewedPaths: Array<string | undefined> = [];
+
+    api.getTempCacheStats = async (opts) => {
+      forceFlags.push(opts?.force);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        disk_free_bytes: 20 * 1024 * 1024 * 1024,
+        disk_total_bytes: 100 * 1024 * 1024 * 1024,
+        disk_low_space: false,
+        encrypted_temp_bytes: 80 * 1024 * 1024,
+        encrypted_temp_files: 3,
+        aborted_unreferenced_bytes: 16 * 1024 * 1024,
+        aborted_unreferenced_files: 2,
+        update_staging_bytes: 0,
+        media_cache_bytes: 4 * 1024 * 1024,
+        reclaimable_bytes: 0,
+        scanned_roots: ["/protocol-shares", "/data"],
+        detected_dirs: [
+          {
+            path: "/protocol-shares/wxid_legacy",
+            encrypted_temp_bytes: 80 * 1024 * 1024,
+            encrypted_temp_files: 3,
+            aborted_unreferenced_bytes: 0,
+            aborted_unreferenced_files: 0,
+            total_bytes: 80 * 1024 * 1024,
+          },
+          {
+            path: "/data/temp_mig",
+            encrypted_temp_bytes: 0,
+            encrypted_temp_files: 0,
+            aborted_unreferenced_bytes: 16 * 1024 * 1024,
+            aborted_unreferenced_files: 2,
+            total_bytes: 16 * 1024 * 1024,
+          },
+        ],
+      };
+    };
+
+    try {
+      const bannerView = render(
+        <TooltipProvider>
+          <StorageCacheBanner
+            variant="banner"
+            onReviewMigration={(suggestedPath) => {
+              reviewedPaths.push(suggestedPath);
+            }}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(bannerView.getByText("/protocol-shares/wxid_legacy"));
+        assert.ok(bannerView.getByText("/data/temp_mig"));
+      });
+      fireEvent.click(bannerView.getByRole("button", { name: "扫描微备份目录" }));
+      assert.equal(reviewedPaths[0], "/protocol-shares/wxid_legacy");
+      cleanup();
+
+      const cardView = render(
+        <TooltipProvider>
+          <StorageCacheBanner
+            variant="card"
+            onReviewMigration={(suggestedPath) => {
+              reviewedPaths.push(suggestedPath);
+            }}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(cardView.getByText("/protocol-shares/wxid_legacy"));
+        assert.ok(cardView.getByText("/data/temp_mig"));
+      });
+      const scanBtns = cardView.getAllByRole("button", { name: "扫描此目录" });
+      assert.equal(scanBtns.length, 2);
+      fireEvent.click(scanBtns[1]);
+      assert.equal(reviewedPaths[1], "/data/temp_mig");
+
+      fireEvent.click(cardView.getByRole("button", { name: "重新扫描存储缓存" }));
+      await waitFor(() => {
+        assert.equal(forceFlags.includes(true), true);
+      });
+    } finally {
+      api.getTempCacheStats = origGetTempCacheStats;
+    }
+  });
+
+  it("ImportArchiveDialog pre-fills initialFolderPath and auto-scans when autoScanOnOpen is true", async () => {
+    const origScan = api.scanWxBackupFolder;
+    const scannedTargets: string[] = [];
+
+    api.scanWxBackupFolder = async (folderPath) => {
+      scannedTargets.push(folderPath);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        folder_path: folderPath,
+        hints: [],
+        accounts: [
+          {
+            wxid: "wxid_auto_1",
+            nickname: "自动扫描账号",
+            xb_path: `${folderPath}/msg.xb`,
+            account_dir: folderPath,
+            media_root_dir: folderPath,
+            sessions_count: 2,
+            friends_count: 1,
+            groups_count: 1,
+            messages_count: 120,
+            first_msg_time: 1_700_000_000,
+            last_msg_time: 1_733_800_000,
+            estimated_size_bytes: 1024 * 1024,
+            has_backup_media: false,
+            has_migration_media: false,
+            already_exists: false,
+            existing_messages: 0,
+          },
+        ],
+      };
+    };
+
+    try {
+      const { getByDisplayValue, getByText } = render(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[]}
+            initialFolderPath="/protocol-shares/detected_dir"
+            autoScanOnOpen={true}
+            onOpenChange={() => undefined}
+            onImported={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.deepEqual(scannedTargets, ["/protocol-shares/detected_dir"]);
+        assert.ok(getByDisplayValue("/protocol-shares/detected_dir"));
+        assert.ok(getByText("自动扫描账号"));
+      });
+    } finally {
+      api.scanWxBackupFolder = origScan;
     }
   });
 });

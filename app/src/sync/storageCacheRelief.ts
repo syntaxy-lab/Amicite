@@ -10,7 +10,31 @@ const ENCRYPTED_OR_TEMP_FILE_RE =
 const BUCKET_NAMES = ["MigrationFiles", "BackupFiles"] as const;
 const LOW_DISK_FREE_BYTES = 12 * 1024 * 1024 * 1024;
 const LOW_DISK_FREE_RATIO = 0.06;
-const TEMP_CACHE_TTL_MS = 30_000;
+const TEMP_CACHE_TTL_MS = 180_000;
+
+export interface StorageDetectedDir {
+  path: string;
+  encrypted_temp_bytes: number;
+  encrypted_temp_files: number;
+  aborted_unreferenced_bytes: number;
+  aborted_unreferenced_files: number;
+  total_bytes: number;
+}
+
+export interface StorageTempCacheReport {
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+  disk_low_space: boolean;
+  encrypted_temp_bytes: number;
+  encrypted_temp_files: number;
+  aborted_unreferenced_bytes: number;
+  aborted_unreferenced_files: number;
+  update_staging_bytes: number;
+  media_cache_bytes: number;
+  reclaimable_bytes: number;
+  scanned_roots: string[];
+  detected_dirs: StorageDetectedDir[];
+}
 
 const tempCacheReportCache = new Map<
   string,
@@ -204,6 +228,7 @@ interface ScannedCleanupTargets {
   abortedUnreferencedFiles: Array<{ path: string; size: number }>;
   stagingPaths: Array<{ path: string; size: number; isDir: boolean }>;
   scannedRoots: string[];
+  detectedDirs: StorageDetectedDir[];
 }
 
 async function sumDirectoryBytes(
@@ -329,8 +354,31 @@ async function scanAllCleanupTargets(
   const abortedUnreferencedFiles: Array<{ path: string; size: number }> = [];
   const stagingPaths: Array<{ path: string; size: number; isDir: boolean }> = [];
   const seenFilePaths = new Set<string>();
+  const detectedByRoot = new Map<
+    string,
+    {
+      encrypted_temp_bytes: number;
+      encrypted_temp_files: number;
+      aborted_unreferenced_bytes: number;
+      aborted_unreferenced_files: number;
+    }
+  >();
+  const getRootAcc = (root: string) => {
+    let acc = detectedByRoot.get(root);
+    if (!acc) {
+      acc = {
+        encrypted_temp_bytes: 0,
+        encrypted_temp_files: 0,
+        aborted_unreferenced_bytes: 0,
+        aborted_unreferenced_files: 0,
+      };
+      detectedByRoot.set(root, acc);
+    }
+    return acc;
+  };
 
   for (const root of scannedRoots) {
+    const rootAcc = getRootAcc(root);
     const accountDirs = await findAccountDirsInRoot(root);
     for (const accountDir of accountDirs) {
       const accountDirName = path.basename(accountDir);
@@ -350,6 +398,8 @@ async function scanAllCleanupTargets(
               if (!seenFilePaths.has(fullSub)) {
                 seenFilePaths.add(fullSub);
                 encryptedFiles.push({ path: fullSub, size: st.size });
+                rootAcc.encrypted_temp_bytes += st.size;
+                rootAcc.encrypted_temp_files += 1;
               }
             } catch {
               // ignore
@@ -378,12 +428,16 @@ async function scanAllCleanupTargets(
             if (!seenFilePaths.has(item.path)) {
               seenFilePaths.add(item.path);
               encryptedFiles.push(item);
+              rootAcc.encrypted_temp_bytes += item.size;
+              rootAcc.encrypted_temp_files += 1;
             }
           }
           for (const item of protectedMigrationLocal) {
             if (!seenFilePaths.has(item.path)) {
               seenFilePaths.add(item.path);
               abortedUnreferencedFiles.push(item);
+              rootAcc.aborted_unreferenced_bytes += item.size;
+              rootAcc.aborted_unreferenced_files += 1;
             }
           }
         }
@@ -421,11 +475,28 @@ async function scanAllCleanupTargets(
     }
   }
 
+  const detectedDirs: StorageDetectedDir[] = [];
+  for (const [rootPath, acc] of detectedByRoot.entries()) {
+    const totalBytes = acc.encrypted_temp_bytes + acc.aborted_unreferenced_bytes;
+    if (totalBytes > 0) {
+      detectedDirs.push({
+        path: rootPath,
+        encrypted_temp_bytes: acc.encrypted_temp_bytes,
+        encrypted_temp_files: acc.encrypted_temp_files,
+        aborted_unreferenced_bytes: acc.aborted_unreferenced_bytes,
+        aborted_unreferenced_files: acc.aborted_unreferenced_files,
+        total_bytes: totalBytes,
+      });
+    }
+  }
+  detectedDirs.sort((a, b) => b.total_bytes - a.total_bytes);
+
   return {
     encryptedFiles,
     abortedUnreferencedFiles,
     stagingPaths,
     scannedRoots,
+    detectedDirs,
   };
 }
 
@@ -433,12 +504,14 @@ export async function inspectStorageTempCache(params: {
   cfg: AppConfig;
   store: SqliteStore;
   mediaServer?: MediaServer;
+  force?: boolean;
   forceRefresh?: boolean;
 }): Promise<StorageTempCacheReport> {
-  const { cfg, store, mediaServer, forceRefresh } = params;
+  const { cfg, store, mediaServer } = params;
+  const bypassCache = Boolean(params.force || params.forceRefresh);
   const cacheKey = buildTempCacheKey(cfg, store);
 
-  if (!forceRefresh) {
+  if (!bypassCache) {
     const cached = tempCacheReportCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
       return cached.report;
@@ -484,6 +557,7 @@ export async function inspectStorageTempCache(params: {
       media_cache_bytes: mediaCacheBytes,
       reclaimable_bytes: reclaimableBytes,
       scanned_roots: targets.scannedRoots,
+      detected_dirs: targets.detectedDirs,
     };
     tempCacheReportCache.set(cacheKey, {
       report,
@@ -496,7 +570,7 @@ export async function inspectStorageTempCache(params: {
     }
   });
 
-  if (!forceRefresh) {
+  if (!bypassCache) {
     tempCacheInFlight.set(cacheKey, task);
   }
   return task;

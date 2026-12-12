@@ -47,6 +47,8 @@ import type {
 interface ImportArchiveDialogProps {
   open: boolean;
   accounts?: WxAccount[];
+  initialFolderPath?: string;
+  autoScanOnOpen?: boolean;
   onOpenChange: (open: boolean) => void;
   onImported: (result?: ImportArchiveResult) => Promise<void> | void;
 }
@@ -120,6 +122,8 @@ function getArchiveStageIndex(phase: ArchiveImportPhase): number {
 export function ImportArchiveDialog({
   open,
   accounts = [],
+  initialFolderPath,
+  autoScanOnOpen = false,
   onOpenChange,
   onImported,
 }: ImportArchiveDialogProps) {
@@ -157,6 +161,7 @@ export function ImportArchiveDialog({
   const [result, setResult] = useState<ImportArchiveResult | null>(null);
   const handledArchiveJobsRef = useRef<Set<string>>(new Set());
   const prevOpenRef = useRef(open);
+  const autoScanTriggeredOnOpenRef = useRef(false);
 
   const isRawDbFile = Boolean(
     selectedFile && !/\.(tar\.gz|tgz)$/i.test(selectedFile.name)
@@ -493,41 +498,71 @@ export function ImportArchiveDialog({
     onOpenChange(false);
   };
 
-  const handleScanFolder = async (overridePath?: string) => {
-    const target = (overridePath ?? folderPath).trim();
-    if (!target) {
-      toast.warning("请输入或选择原微备份数据文件夹路径");
+  const handleScanFolder = useCallback(
+    async (overridePath?: string) => {
+      const target = (overridePath ?? folderPath).trim();
+      if (!target) {
+        toast.warning("请输入或选择原微备份数据文件夹路径");
+        return;
+      }
+      setScanning(true);
+      setScanError("");
+      setMigrateError("");
+      setMigrateResult(null);
+      setScanHints([]);
+      try {
+        const res = await api.scanWxBackupFolder(target);
+        if (res.code !== 1) {
+          throw new Error(res.msg || "扫描目录失败");
+        }
+        setScannedPath(res.folder_path);
+        setScannedAccounts(res.accounts);
+        setSelectedWxids(res.accounts.map((a) => a.wxid));
+        setScanHints(res.hints ?? []);
+        if (res.accounts.length > 0) {
+          toast.success(`已识别 ${res.accounts.length} 个微备份账号`);
+        } else {
+          toast.info(res.hints?.[0] || "未发现可迁移的微备份数据库");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "扫描目录失败";
+        setScannedAccounts([]);
+        setSelectedWxids([]);
+        setScanError(msg);
+        toast.error(msg);
+      } finally {
+        setScanning(false);
+      }
+    },
+    [folderPath]
+  );
+
+  useEffect(() => {
+    if (!open) {
+      autoScanTriggeredOnOpenRef.current = false;
       return;
     }
-    setScanning(true);
-    setScanError("");
-    setMigrateError("");
-    setMigrateResult(null);
-    setScanHints([]);
-    try {
-      const res = await api.scanWxBackupFolder(target);
-      if (res.code !== 1) {
-        throw new Error(res.msg || "扫描目录失败");
-      }
-      setScannedPath(res.folder_path);
-      setScannedAccounts(res.accounts);
-      setSelectedWxids(res.accounts.map((a) => a.wxid));
-      setScanHints(res.hints ?? []);
-      if (res.accounts.length > 0) {
-        toast.success(`已识别 ${res.accounts.length} 个微备份账号`);
-      } else {
-        toast.info(res.hints?.[0] || "未发现可迁移的微备份数据库");
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "扫描目录失败";
-      setScannedAccounts([]);
-      setSelectedWxids([]);
-      setScanError(msg);
-      toast.error(msg);
-    } finally {
-      setScanning(false);
+    if (autoScanTriggeredOnOpenRef.current) return;
+    autoScanTriggeredOnOpenRef.current = true;
+    const clean = (initialFolderPath ?? "").trim();
+    if (!clean) return;
+    if (hasRunningWxBackup || activeWxBackupAccounts.length > 0 || isArchiveServerRunning) {
+      return;
     }
-  };
+    setActiveTab("wxbackup");
+    setFolderPath(clean);
+    if (autoScanOnOpen) {
+      void handleScanFolder(clean);
+    }
+  }, [
+    open,
+    initialFolderPath,
+    autoScanOnOpen,
+    hasRunningWxBackup,
+    activeWxBackupAccounts.length,
+    isArchiveServerRunning,
+    handleScanFolder,
+  ]);
 
   const toggleWxid = (wxid: string, checked: boolean) => {
     setSelectedWxids((prev) =>

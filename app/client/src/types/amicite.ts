@@ -208,6 +208,15 @@ export interface FolderListResponse extends ApiBaseResponse {
   disk?: Record<string, { free?: number; total?: number }>;
 }
 
+export interface StorageDetectedDir {
+  path: string;
+  encrypted_temp_bytes: number;
+  encrypted_temp_files: number;
+  aborted_unreferenced_bytes: number;
+  aborted_unreferenced_files: number;
+  total_bytes: number;
+}
+
 export interface StorageTempCacheReport extends ApiBaseResponse {
   disk_free_bytes: number;
   disk_total_bytes: number;
@@ -220,6 +229,7 @@ export interface StorageTempCacheReport extends ApiBaseResponse {
   media_cache_bytes: number;
   reclaimable_bytes: number;
   scanned_roots: string[];
+  detected_dirs?: StorageDetectedDir[];
 }
 
 export interface StorageTempCacheCleanupResponse extends StorageTempCacheReport {

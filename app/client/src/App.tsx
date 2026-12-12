@@ -44,7 +44,10 @@ export function App() {
     restoreTarget,
     setRestoreTarget,
     importDialogOpen,
-    setImportDialogOpen,
+    importDialogPath,
+    importDialogAutoScan,
+    openImportDialog,
+    handleImportDialogOpenChange,
     chatRefreshSignal,
     setChatRefreshSignal,
     lastChatSubTab,
@@ -155,7 +158,7 @@ export function App() {
                       onRequestLogout={handleLogoutAccount}
                       onRequestBackup={handleRequestBackup}
                       onRequestRestore={handleRequestRestore}
-                      onRequestImport={() => setImportDialogOpen(true)}
+                      onRequestImport={() => openImportDialog()}
                       onDataChanged={fetchAccounts}
                       refreshSignal={chatRefreshSignal}
                     />
@@ -185,7 +188,7 @@ export function App() {
             onStartRestore={handleRequestRestore}
             onReloginAccount={startReloginFlow}
             onLogoutAccount={handleLogoutAccount}
-            onStartImport={() => setImportDialogOpen(true)}
+            onStartImport={openImportDialog}
             onOpenChat={handleOpenChat}
             onOpenDelete={handleOpenDelete}
           />
@@ -198,7 +201,7 @@ export function App() {
             accounts={accounts}
             onRefreshAccounts={fetchAccounts}
             onStartAddAccount={startNewAccountFlow}
-            onStartImport={() => setImportDialogOpen(true)}
+            onStartImport={openImportDialog}
             onExportArchive={handleExportArchive}
             onStartRestore={handleRequestRestore}
             onReloginAccount={startReloginFlow}
@@ -218,11 +221,13 @@ export function App() {
         resolvedBackupTarget={resolvedBackupTarget}
         restoreTarget={restoreTarget}
         importDialogOpen={importDialogOpen}
+        importDialogPath={importDialogPath}
+        importDialogAutoScan={importDialogAutoScan}
         resolvedDeleteTarget={resolvedDeleteTarget}
         onLoginOpenChange={setLoginOpen}
         onDeviceNameChange={(next) => setDeviceName(next)}
-        onOpenImportDialog={() => setImportDialogOpen(true)}
-        onImportDialogOpenChange={setImportDialogOpen}
+        onOpenImportDialog={() => openImportDialog()}
+        onImportDialogOpenChange={handleImportDialogOpenChange}
         onPasswordOpenChange={handlePasswordOpenChange}
         onPasswordVerified={handlePasswordVerified}
         onClearBackupTarget={() => setBackupTarget(null)}

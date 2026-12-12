@@ -61,7 +61,7 @@ interface HomePageProps {
   onStartRestore: (account: WxAccount) => void;
   onReloginAccount: (account: WxAccount) => void;
   onLogoutAccount: (account: WxAccount) => Promise<void>;
-  onStartImport: () => void;
+  onStartImport: (suggestedPath?: string) => void;
   onOpenChat: (account: WxAccount) => void;
   onOpenDelete: (account: WxAccount) => void;
 }
@@ -138,7 +138,7 @@ export function HomePage({
         variant="banner"
         refreshSignal={accounts.length}
         onCleaned={() => onRefresh()}
-        onReviewMigration={onStartImport}
+        onReviewMigration={(dirPath) => onStartImport(dirPath)}
       />
 
       {!listReady ? (
@@ -210,7 +210,7 @@ export function HomePage({
                 <Plus className="size-4" />
                 扫码接入微信号
               </Button>
-              <Button size="lg" variant="outline" className="px-6" onClick={onStartImport}>
+              <Button size="lg" variant="outline" className="px-6" onClick={() => onStartImport()}>
                 <FileArchive className="size-4" />
                 导入备份 (.tar.gz / .db)
               </Button>
@@ -377,7 +377,7 @@ export function HomePage({
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={onStartImport}
+                      onClick={() => onStartImport()}
                     >
                       {isMigratingWxBackup ? (
                         <Loader2 className="size-3.5 animate-spin" />

@@ -22,7 +22,7 @@ export function createAliasedTransportDriver(
     cleanRemote: string,
     isOnline?: boolean
   ): void => {
-    if (!canonical || !cleanRemote || canonical === cleanRemote) return;
+    if (!canonical || !cleanRemote) return;
     let set = allRemotesByCanonical.get(canonical);
     if (!set) {
       set = new Set<string>();
@@ -59,20 +59,26 @@ export function createAliasedTransportDriver(
       }
     }
 
-    if (canonical !== cleanRemote) {
-      recordRemoteMapping(canonical, cleanRemote, isOnline);
-    }
+    recordRemoteMapping(canonical, cleanRemote, isOnline);
     return canonical;
   };
 
   const toRemote = (wxid: string): string => {
     const clean = (wxid || "").trim();
     if (!clean) return "";
-    return (
-      remoteByCanonical.get(clean) ??
-      store.getRemoteAliasesForCanonical(clean)[0] ??
-      clean
-    );
+    const observed = remoteByCanonical.get(clean);
+    if (observed) return observed;
+    const storedAliases = store.getRemoteAliasesForCanonical(clean);
+    if (storedAliases.length > 0) {
+      if (
+        /^[0-9a-f]{24,}$/i.test(clean) &&
+        storedAliases.every((a) => a.startsWith("wxid_"))
+      ) {
+        return clean;
+      }
+      return storedAliases[0] ?? clean;
+    }
+    return clean;
   };
 
   const getAllRemoteCandidates = (wxid: string): string[] => {
@@ -157,7 +163,26 @@ export function createAliasedTransportDriver(
         }
       : undefined,
 
-    getAccountConnection: (wxid) => inner.getAccountConnection(toRemote(wxid)),
+    getAccountConnection: async (wxid) => {
+      const clean = (wxid || "").trim();
+      const canonical = store.resolveCanonicalWxid(clean);
+      if (inner.listRemoteAccounts) {
+        const list = await inner.listRemoteAccounts();
+        const candidates = new Set(getAllRemoteCandidates(canonical));
+        if (clean) candidates.add(clean);
+        for (const raw of list) {
+          const mapped = mapRemoteAccount(raw);
+          if (
+            (mapped.wxid === canonical || candidates.has((raw.wxid || "").trim())) &&
+            Number(raw.status) === 1
+          ) {
+            return { state: "online" };
+          }
+        }
+        return { state: "offline" };
+      }
+      return inner.getAccountConnection(toRemote(wxid));
+    },
     logout: async (wxid) => {
       const candidates = getAllRemoteCandidates(wxid);
       let firstErr: unknown = null;

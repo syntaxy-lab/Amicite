@@ -207,8 +207,12 @@ export const api = {
     requestJson<FolderListResponse>(`/api/app/folders?${qs({ p })}`),
   createFolder: (p: string, name: string) =>
     postJson<ApiBaseResponse & { path?: string }>("/api/app/folders", { p, name }),
-  getTempCacheStats: () =>
-    requestJson<StorageTempCacheReport>("/api/app/storage/temp_cache"),
+  getTempCacheStats: (opts?: { force?: boolean }) =>
+    requestJson<StorageTempCacheReport>(
+      opts?.force
+        ? "/api/app/storage/temp_cache?force=1"
+        : "/api/app/storage/temp_cache"
+    ),
   cleanupTempCache: (opts?: {
     includeMediaCache?: boolean;
   }) =>

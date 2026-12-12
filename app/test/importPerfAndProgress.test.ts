@@ -22,6 +22,8 @@ import {
   inspectStorageTempCache,
   invalidateStorageTempCache,
 } from "../src/sync/storageCacheRelief.js";
+import { createAliasedTransportDriver } from "../src/transport/aliasedTransportDriver.js";
+import type { WeChatTransportDriver } from "../src/transport/types.js";
 
 const tempDirs: string[] = [];
 
@@ -505,6 +507,229 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
 
       const rAfter = await inspectStorageTempCache({ cfg, store, mediaServer });
       assert.equal(rAfter.update_staging_bytes, 0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("keeps hex canonical accounts online in aliasedTransportDriver even when offline wxid_ aliases are linked", async () => {
+    const dir = makeTempDir("amicite-alias-conn-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const hexCanonical = "0123456789abcdef0123456789abcdef";
+    const offlineAlias = "wxid_offline_xb_import";
+
+    try {
+      store.upsertAccountProfile({
+        wxid: hexCanonical,
+        nickname: "Hex Online",
+        alias: "alice_wx",
+        status: 1,
+      });
+      store.linkAccountAlias(offlineAlias, hexCanonical, "alice_wx");
+
+      const requestedRemoteIds: string[] = [];
+      const mockInner: WeChatTransportDriver = {
+        driverName: "mock-alias",
+        isConfigured: () => true,
+        isAvailable: async () => true,
+        startQrLogin: async () => ({
+          sessionId: "s1",
+          qrData: "",
+          expiresAt: 0,
+          nextRefreshAt: 0,
+          state: "waiting",
+          message: "",
+        }),
+        pollQrLogin: async () => ({
+          sessionId: "s1",
+          state: "waiting",
+          message: "",
+          expiresAt: 0,
+          nextRefreshAt: 0,
+        }),
+        listRemoteAccounts: async () => [
+          {
+            wxid: hexCanonical,
+            nickname: "Hex Online",
+            alias: "alice_wx",
+            status: 1,
+          },
+        ],
+        getAccountConnection: async (remoteWxid) => {
+          requestedRemoteIds.push(remoteWxid);
+          return remoteWxid === hexCanonical
+            ? { state: "online" }
+            : { state: "offline" };
+        },
+        logout: async () => undefined,
+        listRemoteSessions: async (remoteWxid) => {
+          requestedRemoteIds.push(remoteWxid);
+          return [];
+        },
+        async *streamSessionMessages() {
+          // empty
+        },
+        pushRestoreBatch: async () => ({ accepted: 0, bytesSent: 0 }),
+      };
+
+      const aliased = createAliasedTransportDriver(mockInner, store);
+
+      // Before listRemoteAccounts is even called, toRemote prefers hex canonical over offline wxid_ alias
+      await aliased.listRemoteSessions(hexCanonical);
+      assert.equal(requestedRemoteIds[0], hexCanonical);
+
+      // getAccountConnection resolves online via listRemoteAccounts + mapRemoteAccount
+      const conn = await aliased.getAccountConnection(hexCanonical);
+      assert.equal(conn.state, "online");
+
+      // Alias query also resolves to online hex canonical
+      const aliasConn = await aliased.getAccountConnection(offlineAlias);
+      assert.equal(aliasConn.state, "online");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("populates detected_dirs sorted by total_bytes and bypasses TTL cache on force=1", async () => {
+    const dir = makeTempDir("amicite-detected-dirs-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const mediaServer = new MediaServer(cfg.localMediaDir!, cfg.mediaCacheDir!, 32);
+
+    try {
+      const root1 = cfg.localMediaDir!;
+      const root2 = path.join(dir, "custom-storage");
+      fs.mkdirSync(root2, { recursive: true });
+      store.upsertAccountProfile({ wxid: "wxid_det_1", nickname: "Det1", status: 0 });
+      store.setKV("user_path:wxid_det_1", root2);
+
+      // Root 1: 1000 bytes encrypted + 2500 bytes unreferenced MigrationFiles = 3500 bytes
+      const r1Mig = path.join(root1, "WeChatFiles", "wxid_det_1", "MigrationFiles", "sess_a");
+      fs.mkdirSync(r1Mig, { recursive: true });
+      fs.writeFileSync(path.join(r1Mig, "BAK_0_TEXT"), Buffer.alloc(1000, 1));
+      fs.writeFileSync(path.join(r1Mig, "aborted_chunk.dat"), Buffer.alloc(2500, 2));
+
+      // Root 2: 5000 bytes encrypted (larger -> sorted first)
+      const r2Mig = path.join(root2, "WeChatFiles", "wxid_det_1", "BackupFiles", "sess_b");
+      fs.mkdirSync(r2Mig, { recursive: true });
+      fs.writeFileSync(path.join(r2Mig, "Backup.db"), Buffer.alloc(5000, 3));
+
+      const first = await inspectStorageTempCache({ cfg, store, mediaServer });
+      assert.equal(first.detected_dirs.length, 2);
+      assert.equal(first.detected_dirs[0]!.path, fs.realpathSync(root2));
+      assert.equal(first.detected_dirs[0]!.encrypted_temp_bytes, 5000);
+      assert.equal(first.detected_dirs[0]!.total_bytes, 5000);
+      assert.equal(first.detected_dirs[1]!.path, fs.realpathSync(root1));
+      assert.equal(first.detected_dirs[1]!.encrypted_temp_bytes, 1000);
+      assert.equal(first.detected_dirs[1]!.aborted_unreferenced_bytes, 2500);
+      assert.equal(first.detected_dirs[1]!.total_bytes, 3500);
+
+      // Mutate root1 and verify cached vs force=1 HTTP route
+      fs.writeFileSync(path.join(r1Mig, "BAK_1_MEDIA"), Buffer.alloc(4000, 4));
+      const app = await buildServer(cfg, store, { enableAccessLog: false });
+      try {
+        const cachedHttp = await app.inject({
+          method: "GET",
+          url: "/api/app/storage/temp_cache",
+        });
+        assert.equal(cachedHttp.statusCode, 200);
+        assert.equal(cachedHttp.json().encrypted_temp_bytes, 6000);
+
+        const forcedHttp = await app.inject({
+          method: "GET",
+          url: "/api/app/storage/temp_cache?force=1",
+        });
+        assert.equal(forcedHttp.statusCode, 200);
+        const forcedBody = forcedHttp.json() as {
+          encrypted_temp_bytes: number;
+          detected_dirs: Array<{ path: string; total_bytes: number }>;
+        };
+        assert.equal(forcedBody.encrypted_temp_bytes, 10000);
+        assert.equal(forcedBody.detected_dirs[0]!.path, fs.realpathSync(root1));
+        assert.equal(forcedBody.detected_dirs[0]!.total_bytes, 7500);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it("moves referenced /WeChatFiles and per-account media_cache cleanly in migrateAccountStorage and updates media_root", () => {
+    const dir = makeTempDir("amicite-storage-migrate-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const wxid = "wxid_mig_media";
+
+    try {
+      store.upsertAccountProfile({ wxid, nickname: "Mig Media", status: 0 });
+      const db = store.openAccountDb(wxid);
+      const relMedia = `/WeChatFiles/${wxid}/BackupFiles/s1/media/pic_01.jpg`;
+      const relDup = `/WeChatFiles/${wxid}/BackupFiles/s1/media/dup_02.jpg`;
+      db.upsertSessions([{ wxid: "wxid_p", nickname: "P", contact_type: 1, isgroup: false }]);
+      db.upsertMessagesBatch(wxid, "wxid_p", [
+        {
+          id: "m1",
+          msg_type: 3,
+          create_time: 1780000100,
+          speak: wxid,
+          content: "[图片]",
+          media_url: relMedia,
+        },
+        {
+          id: "m2",
+          msg_type: 3,
+          create_time: 1780000200,
+          speak: wxid,
+          content: "[图片]",
+          media_url: relDup,
+        },
+      ]);
+
+      // Seed files in dataDir/WeChatFiles/...
+      const srcMedia1 = path.join(cfg.dataDir, relMedia.slice(1));
+      const srcMedia2 = path.join(cfg.dataDir, relDup.slice(1));
+      fs.mkdirSync(path.dirname(srcMedia1), { recursive: true });
+      fs.writeFileSync(srcMedia1, Buffer.from("PIC_ONE_BYTES"));
+      fs.writeFileSync(srcMedia2, Buffer.from("DUP_BYTES"));
+
+      const customDir1 = path.join(dir, "custom-1");
+      const preExistingDup = path.join(customDir1, relDup.slice(1));
+      fs.mkdirSync(path.dirname(preExistingDup), { recursive: true });
+      fs.writeFileSync(preExistingDup, Buffer.from("DUP_BYTES"));
+
+      // Step 1: Migrate dataDir -> customDir1
+      const res1 = store.migrateAccountStorage(wxid, customDir1, cfg.mediaCacheDir);
+      assert.equal(res1.migrated, true);
+      assert.equal(fs.existsSync(path.join(customDir1, relMedia.slice(1))), true);
+      assert.equal(fs.existsSync(srcMedia1), false);
+      assert.equal(fs.existsSync(srcMedia2), false); // equal-size dup unlinked from old location
+      assert.equal(fs.existsSync(path.join(cfg.dataDir, "WeChatFiles")), false); // empty subdirs pruned
+      assert.equal(fs.existsSync(cfg.dataDir), true); // dataDir itself preserved
+      assert.equal(store.getKV(`media_root:${wxid}`), path.resolve(customDir1));
+
+      // Step 2: Seed per-account media_cache in customDir1 and migrate customDir1 -> customDir2
+      const hash1 = crypto.createHash("sha256").update(relMedia).digest("hex");
+      const oldCacheFile = path.join(customDir1, "media_cache", `${hash1}.bin`);
+      fs.mkdirSync(path.dirname(oldCacheFile), { recursive: true });
+      fs.writeFileSync(oldCacheFile, Buffer.from("CACHED_PIC"));
+
+      const customDir2 = path.join(dir, "custom-2");
+      const res2 = store.migrateAccountStorage(wxid, customDir2, cfg.mediaCacheDir);
+      assert.equal(res2.migrated, true);
+      assert.equal(fs.existsSync(path.join(customDir2, relMedia.slice(1))), true);
+      assert.equal(fs.existsSync(path.join(customDir1, relMedia.slice(1))), false);
+      assert.equal(fs.existsSync(path.join(customDir2, "media_cache", `${hash1}.bin`)), true);
+      assert.equal(fs.existsSync(oldCacheFile), false);
+      assert.equal(store.getKV(`media_root:${wxid}`), path.resolve(customDir2));
+
+      // Step 3: External unrelated media_root:<wxid> is preserved on subsequent migration
+      const externalRef = path.join(dir, "external-ref-root");
+      store.setKV(`media_root:${wxid}`, externalRef);
+      const customDir3 = path.join(dir, "custom-3");
+      store.migrateAccountStorage(wxid, customDir3, cfg.mediaCacheDir);
+      assert.equal(store.getKV(`media_root:${wxid}`), externalRef);
     } finally {
       store.close();
     }

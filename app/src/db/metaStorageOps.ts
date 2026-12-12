@@ -105,6 +105,9 @@ export function migrateAccountStorageImpl(
   ctx.setKV(`backup_path:${wxid}`, resolvedDir);
 
   const nextMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
+  const moveOldMediaCache =
+    Boolean(oldCustomDir) &&
+    (!defaultMediaCacheDir || path.resolve(oldMediaCacheDir) !== path.resolve(defaultMediaCacheDir));
   if (
     oldMediaCacheDir &&
     nextMediaCacheDir &&
@@ -122,23 +125,34 @@ export function migrateAccountStorageImpl(
       for (const ext of [".bin", ".json"]) {
         const src = path.join(oldMediaCacheDir, `${hash}${ext}`);
         const dst = path.join(nextMediaCacheDir, `${hash}${ext}`);
-        if (fs.existsSync(src) && !fs.existsSync(dst)) {
-          try {
-            fs.copyFileSync(src, dst);
-          } catch {
-            // ignore individual media cache copy failure
+        if (!fs.existsSync(src)) continue;
+        try {
+          if (!fs.existsSync(dst)) {
+            if (moveOldMediaCache) {
+              moveFileCrossDevice(src, dst);
+            } else {
+              fs.copyFileSync(src, dst);
+            }
+          } else if (moveOldMediaCache) {
+            const srcStat = fs.statSync(src);
+            const dstStat = fs.statSync(dst);
+            if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
+              fs.unlinkSync(src);
+            }
           }
+        } catch {
+          // ignore individual media cache migrate failure
         }
       }
     }
   }
 
-  if (
-    oldCustomDir &&
-    effectiveNextDir &&
-    path.resolve(oldCustomDir) !== path.resolve(effectiveNextDir) &&
-    refUrls.length > 0
-  ) {
+  const oldMediaBase = oldCustomDir ? path.resolve(oldCustomDir) : path.resolve(ctx.dataDir);
+  const nextMediaBase = effectiveNextDir
+    ? path.resolve(effectiveNextDir)
+    : path.resolve(ctx.dataDir);
+
+  if (oldMediaBase !== nextMediaBase && refUrls.length > 0) {
     for (const rawUrl of refUrls) {
       let decoded = rawUrl;
       try {
@@ -148,19 +162,57 @@ export function migrateAccountStorageImpl(
       }
       if (!decoded.startsWith("/WeChatFiles/")) continue;
       const rel = decoded.slice(1);
-      const src = path.resolve(oldCustomDir, rel);
-      const dst = path.resolve(effectiveNextDir, rel);
-      if (!src.startsWith(path.resolve(oldCustomDir) + path.sep)) continue;
-      if (!dst.startsWith(path.resolve(effectiveNextDir) + path.sep)) continue;
-      if (fs.existsSync(src) && !fs.existsSync(dst)) {
-        try {
+      const src = path.resolve(oldMediaBase, rel);
+      const dst = path.resolve(nextMediaBase, rel);
+      if (!src.startsWith(oldMediaBase + path.sep)) continue;
+      if (!dst.startsWith(nextMediaBase + path.sep)) continue;
+      if (!fs.existsSync(src)) continue;
+      try {
+        if (!fs.existsSync(dst)) {
           fs.mkdirSync(path.dirname(dst), { recursive: true });
           moveFileCrossDevice(src, dst);
-        } catch {
-          // ignore attachment move failure
+        } else {
+          const srcStat = fs.statSync(src);
+          const dstStat = fs.statSync(dst);
+          if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
+            fs.unlinkSync(src);
+          }
         }
+      } catch {
+        // ignore attachment move failure
       }
     }
+
+    const oldWeChatFilesRoot = path.join(oldMediaBase, "WeChatFiles");
+    const pruneEmptyDirs = (dirPath: string): void => {
+      if (path.resolve(dirPath) === oldMediaBase) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          pruneEmptyDirs(path.join(dirPath, entry.name));
+        }
+      }
+      try {
+        if (fs.readdirSync(dirPath).length === 0) {
+          fs.rmdirSync(dirPath);
+        }
+      } catch {
+        // ignore prune failure
+      }
+    };
+    if (fs.existsSync(oldWeChatFilesRoot)) {
+      pruneEmptyDirs(oldWeChatFilesRoot);
+    }
+  }
+
+  const currentMediaRoot = ctx.getKV(`media_root:${wxid}`).trim();
+  if (!currentMediaRoot || path.resolve(currentMediaRoot) === oldMediaBase) {
+    ctx.setKV(`media_root:${wxid}`, nextMediaBase);
   }
 
   return {
