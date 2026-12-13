@@ -1,8 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { HttpByteStreamRequest, HttpByteStreamResponder } from "../domain/httpStream.js";
-import { MEDIA_CACHE_CONTROL } from "../constants.js";
+import type {
+  HttpByteStreamRequest,
+  HttpByteStreamResponder,
+} from "../domain/httpStream.js";
+import { MEDIA_CACHE_CONTROL } from "../shared/constants.js";
 
 export const ACCOUNT_BUCKET_REL_RE = /^\/[^/]+\/(?:BackupFiles|MigrationFiles)\//;
 const ALLOWED_EMOJI_CDN_HOST_RE =

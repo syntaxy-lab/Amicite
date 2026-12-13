@@ -3,52 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
+  parsePaxRecords,
+  parseTarOctalOrBinarySize,
+  readTarCString,
+  TAR_BLOCK_SIZE,
+} from "../tar/tarHeader.js";
+import {
   MAX_BUNDLE_LAYER_BYTES,
   SHA256_DIGEST_RE,
-  TAR_BLOCK_SIZE,
 } from "./types.js";
-
-function readTarCString(buf: Buffer, start: number, len: number): string {
-  let end = start;
-  const max = start + len;
-  while (end < max && buf[end] !== 0) end += 1;
-  return buf.subarray(start, end).toString("utf8");
-}
-
-function parseTarOctalOrBinarySize(buf: Buffer, start: number, len: number): number {
-  const first = buf[start] ?? 0;
-  if ((first & 0x80) !== 0) {
-    let val = 0n;
-    for (let i = 1; i < len; i += 1) {
-      val = (val << 8n) | BigInt(buf[start + i] ?? 0);
-    }
-    return Number(val);
-  }
-  const str = readTarCString(buf, start, len).trim();
-  if (!str) return 0;
-  const parsed = Number.parseInt(str, 8);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : -1;
-}
-
-function parsePaxRecords(buf: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
-  let offset = 0;
-  while (offset < buf.length) {
-    const spaceIdx = buf.indexOf(0x20, offset);
-    if (spaceIdx <= offset) break;
-    const lenNum = Number.parseInt(buf.subarray(offset, spaceIdx).toString("ascii"), 10);
-    if (!Number.isFinite(lenNum) || lenNum <= spaceIdx - offset + 1 || offset + lenNum > buf.length) {
-      break;
-    }
-    const record = buf.subarray(spaceIdx + 1, offset + lenNum).toString("utf8").replace(/\n$/, "");
-    const eqIdx = record.indexOf("=");
-    if (eqIdx > 0) {
-      out[record.slice(0, eqIdx)] = record.slice(eqIdx + 1);
-    }
-    offset += lenNum;
-  }
-  return out;
-}
 
 function mapBundleRelativeTarget(rawEntryPath: string): string | null {
   const normalized = rawEntryPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
@@ -59,6 +22,7 @@ function mapBundleRelativeTarget(rawEntryPath: string): string | null {
   }
   const clean = parts.join("/");
   if (clean === "opt/amicite/package.json") return "package.json";
+  if (clean === "opt/amicite/bundle.sig") return "bundle.sig";
   if (clean === "opt/amicite/dist" || clean.startsWith("opt/amicite/dist/")) {
     return clean.slice("opt/amicite/".length);
   }
@@ -66,6 +30,94 @@ function mapBundleRelativeTarget(rawEntryPath: string): string | null {
     return clean.slice("opt/amicite/".length);
   }
   return null;
+}
+
+export function buildBundleSignaturePayload(
+  manifestDigest: string,
+  layerDigests: string[]
+): Buffer {
+  const normalizedManifest = manifestDigest.trim().toLowerCase();
+  const normalizedLayers = layerDigests.map((d) => d.trim().toLowerCase()).join(",");
+  return Buffer.from(`amicite-bundle-v1:${normalizedManifest}:${normalizedLayers}`, "utf8");
+}
+
+/**
+ * Verify Ed25519 signature over the OCI manifest digest + ordered layer digests
+ * to prevent compromised registry mirrors from serving tampered JS bundles.
+ */
+export function verifyBundleEd25519Signature(params: {
+  manifestDigest: string;
+  layerDigests: string[];
+  signatureBase64: string;
+  publicKeyPem: string;
+}): boolean {
+  const sigTrimmed = params.signatureBase64.trim();
+  const keyTrimmed = params.publicKeyPem.trim();
+  if (!sigTrimmed || !keyTrimmed) return false;
+  try {
+    const pubKey = crypto.createPublicKey(keyTrimmed);
+    const sigBuf = Buffer.from(sigTrimmed, "base64");
+    if (sigBuf.length === 0) return false;
+    const payload = buildBundleSignaturePayload(params.manifestDigest, params.layerDigests);
+    return crypto.verify(null, payload, pubKey, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
+function extractMajorSemver(range: string): string | null {
+  const cleaned = range.trim().replace(/^[~^>=<\s]+/, "");
+  const m = /^(\d+)\./.exec(cleaned);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Verify that a hot-update bundle's `package.json` runtime `dependencies` are satisfied by
+ * the host container's `/opt/amicite/package.json` (since bundle mode reuses host `node_modules`).
+ */
+export async function verifyBundleRuntimeCompatibility(params: {
+  hostPackageJsonPath: string;
+  bundlePackageJsonPath: string;
+}): Promise<void> {
+  let bundleRaw: string;
+  try {
+    bundleRaw = await fs.promises.readFile(params.bundlePackageJsonPath, "utf8");
+  } catch {
+    return;
+  }
+
+  let hostRaw: string;
+  try {
+    hostRaw = await fs.promises.readFile(params.hostPackageJsonPath, "utf8");
+  } catch {
+    return;
+  }
+
+  const bundlePkg = JSON.parse(bundleRaw) as {
+    dependencies?: Record<string, string>;
+  };
+  const hostPkg = JSON.parse(hostRaw) as {
+    dependencies?: Record<string, string>;
+  };
+
+  const bundleDeps = bundlePkg.dependencies ?? {};
+  const hostDeps = hostPkg.dependencies ?? {};
+
+  for (const [depName, bundleRange] of Object.entries(bundleDeps)) {
+    const hostRange = hostDeps[depName];
+    if (!hostRange) {
+      throw new Error(
+        `热更新包新增了运行时依赖 "${depName}" (${bundleRange})，当前基础镜像未内置该模块，请通过完整 Docker 镜像升级`
+      );
+    }
+    const bundleMajor = extractMajorSemver(bundleRange);
+    const hostMajor = extractMajorSemver(hostRange);
+    if (bundleMajor && hostMajor && bundleMajor !== hostMajor) {
+      throw new Error(
+        `热更新包依赖 "${depName}" 主版本变更 (${hostRange} -> ${bundleRange})，与基础镜像不兼容，请通过完整 Docker 镜像升级`
+      );
+    }
+  }
 }
 
 /**
@@ -146,10 +198,10 @@ export async function downloadAndVerifyLayerBlob(
 }
 
 /**
- * Pure-Node safe OCI tar.gz layer extractor for `/opt/amicite/{dist,web,package.json}`:
+ * Pure-Node safe OCI tar.gz layer extractor for `/opt/amicite/{dist,web,package.json,bundle.sig}`:
  * - Preserves files from earlier layers while overlaying updates and honoring OCI `.wh.*` whiteouts
  * - Strictly rejects symlinks, hardlinks, device nodes, and path traversal (`..`)
- * - Works identically across Alpine BusyBox, Debian GNU, and macOS without spawning external `tar`
+ * - Enforces cumulative unpacked byte budget to block gzip bombs
  */
 export async function applyVerifiedBundleLayerTarGz(
   tarGzPath: string,
@@ -205,6 +257,8 @@ export async function applyVerifiedBundleLayerTarGz(
   let pendingPaxPath = "";
   let pendingPaxSize: number | null = null;
   let appliedFiles = 0;
+  let cumulativeWrittenBytes = 0;
+  const maxLayerUnpackedBytes = MAX_BUNDLE_LAYER_BYTES * 4;
 
   try {
     while (await ensureBytes(TAR_BLOCK_SIZE)) {
@@ -217,7 +271,7 @@ export async function applyVerifiedBundleLayerTarGz(
       const prefix = readTarCString(hdr, 345, 155);
       const rawSize = pendingPaxSize ?? parseTarOctalOrBinarySize(hdr, 124, 12);
       pendingPaxSize = null;
-      if (rawSize < 0 || rawSize > MAX_BUNDLE_LAYER_BYTES * 4) {
+      if (rawSize < 0 || rawSize > maxLayerUnpackedBytes) {
         throw new Error("镜像层 TAR 条目大小不合法");
       }
       const typeByte = hdr[156] ?? 0;
@@ -269,7 +323,6 @@ export async function applyVerifiedBundleLayerTarGz(
         throw new Error(`镜像层路径越界: ${entryPath}`);
       }
 
-      // Handle OCI overlay whiteout markers (.wh..wh..opq and .wh.<name>)
       if (baseName === ".wh..wh..opq") {
         await skipBytes(rawSize + padBytes);
         if (resolvedParent !== resolvedStaging && fs.existsSync(resolvedParent)) {
@@ -300,6 +353,11 @@ export async function applyVerifiedBundleLayerTarGz(
 
       if (typeFlag !== "0") {
         throw new Error(`镜像层应用目录中不允许非普通文件条目 (type=${typeFlag}, path=${entryPath})`);
+      }
+
+      cumulativeWrittenBytes += rawSize;
+      if (cumulativeWrittenBytes > maxLayerUnpackedBytes) {
+        throw new Error("镜像层解压总体积超出安全上限，已中止应用");
       }
 
       await fs.promises.mkdir(path.dirname(destAbs), { recursive: true });

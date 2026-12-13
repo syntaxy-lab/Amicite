@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { readUpdateRuntimeEnv } from "../core/config.js";
 import {
   applyVerifiedBundleLayerTarGz,
+  buildBundleSignaturePayload,
   downloadAndVerifyLayerBlob,
+  verifyBundleEd25519Signature,
+  verifyBundleRuntimeCompatibility,
 } from "./bundleVerifier.js";
 import {
   buildUpdaterHelperScript,
@@ -19,6 +23,7 @@ import {
   fetchRegistryToken,
   fetchRegistryWithAuth,
   fetchRemoteRegistryInfo,
+  isInsecureRegistryHost,
   isRemoteBuildOlder,
   normalizeMirrorHost,
   parseImageRef,
@@ -45,13 +50,17 @@ import {
 
 export {
   applyVerifiedBundleLayerTarGz,
+  buildBundleSignaturePayload,
   buildUpdaterHelperScript,
   fetchRegistryToken,
+  isInsecureRegistryHost,
   isRemoteBuildOlder,
   parseImageRef,
   sanitizeInheritedContainerEnv,
   sanitizeInheritedContainerLabels,
   sanitizeInheritedHostConfig,
+  verifyBundleEd25519Signature,
+  verifyBundleRuntimeCompatibility,
   type InspectedSelfContainer,
   type ParsedImageRef,
   type RegistryCredentials,
@@ -72,9 +81,6 @@ export function shouldFallbackToBundleOnPullError(
   return scheme === "http" && /(?:x509:|tls:|certificate|https:\/\/)/i.test(errMsg);
 }
 
-/**
- * Determine the active self-update strategy consistently across check and apply.
- */
 export function resolveUpdateMethod(params: {
   hasSelfContainer: boolean;
   hasWatchtower: boolean;
@@ -82,6 +88,17 @@ export function resolveUpdateMethod(params: {
   if (params.hasSelfContainer) return "docker_socket";
   if (params.hasWatchtower) return "watchtower";
   return "bundle";
+}
+
+function resolveDefaultHostPackageJsonPath(): string {
+  const candidates = [
+    "/opt/amicite/package.json",
+    path.resolve(import.meta.dirname ?? ".", "..", "..", "package.json"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[1]!;
 }
 
 export class SelfUpdateManager {
@@ -97,13 +114,16 @@ export class SelfUpdateManager {
   } | null = null;
   private activeRunId = 0;
   private activeAbortController: AbortController | null = null;
+  private readonly dataDir: string;
 
   constructor(
     private readonly appVersion: string,
-    private readonly dataDir: string = process.env.WX_DATA || "/data",
+    dataDir?: string,
     private readonly getRegistryAuth: () => RegistryCredentials | null = () => null,
     private readonly options: SelfUpdateOptions = {}
-  ) {}
+  ) {
+    this.dataDir = dataDir || readUpdateRuntimeEnv().dataDir;
+  }
 
   private getCachedPreferredRegistry(imageRef: string): string | undefined {
     const cached = this.preferredRegistryCache;
@@ -125,7 +145,7 @@ export class SelfUpdateManager {
   }
 
   private getWatchtowerUrl(): string {
-    return (this.options.watchtowerUrl ?? process.env.WATCHTOWER_URL ?? "").trim();
+    return (this.options.watchtowerUrl ?? readUpdateRuntimeEnv().watchtowerUrl).trim();
   }
 
   private async resolveSelfContainer(): Promise<InspectedSelfContainer | null> {
@@ -164,11 +184,12 @@ export class SelfUpdateManager {
   }
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
+    const env = readUpdateRuntimeEnv();
     const watchtowerUrl = this.getWatchtowerUrl();
     const selfInfo = await this.resolveSelfContainer();
 
     const rawContainerImage = selfInfo?.container.Config?.Image?.trim() || "";
-    const envImage = process.env.AMICITE_IMAGE?.trim() || "";
+    const envImage = env.image;
     const imageRef =
       rawContainerImage.includes("/")
         ? rawContainerImage
@@ -181,17 +202,13 @@ export class SelfUpdateManager {
       repoDigests.find((d) => d.includes(`/${parsed.repository}@`)) ??
       repoDigests[0] ??
       "";
-    const activeUpdateDigest =
-      process.env.AMICITE_UPDATE_ACTIVE === "1"
-        ? process.env.AMICITE_UPDATE_DIGEST?.trim() || ""
-        : "";
+    const activeUpdateDigest = env.updateActive ? env.updateDigest : "";
     const localDigest =
       activeUpdateDigest ||
       (matchedDigestEntry.includes("@") ? matchedDigestEntry.split("@")[1] ?? "" : "");
 
-    const localVcsRef = process.env.AMICITE_VCS_REF || "dev";
-    const localBuildDate =
-      process.env.AMICITE_BUILD_DATE || selfInfo?.image?.Created || "unknown";
+    const localVcsRef = env.vcsRef || "dev";
+    const localBuildDate = env.buildDate || selfInfo?.image?.Created || "unknown";
 
     const updateMethod: UpdateCheckResult["update_method"] = resolveUpdateMethod({
       hasSelfContainer: Boolean(selfInfo),
@@ -207,11 +224,9 @@ export class SelfUpdateManager {
     const savedAuth = this.getRegistryAuth();
     const hasSavedAuth = Boolean(
       (savedAuth?.username && savedAuth?.password) ||
-        (process.env.AMICITE_REGISTRY_USERNAME && process.env.AMICITE_REGISTRY_PASSWORD)
+        (env.registryUsername && env.registryPassword)
     );
-    const hasExplicitMirrorEnv = Boolean(
-      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
-    );
+    const hasExplicitMirrorEnv = Boolean(normalizeMirrorHost(env.imageMirror));
 
     try {
       const info = await fetchRemoteRegistryInfo(parsed, savedAuth, {
@@ -380,14 +395,12 @@ export class SelfUpdateManager {
     signal?: AbortSignal
   ): Promise<void> {
     this.throwIfRunAborted(runId, signal);
+    const env = readUpdateRuntimeEnv();
     const imageRef =
-      imageRefOverride?.trim() || process.env.AMICITE_IMAGE?.trim() || DEFAULT_IMAGE_REF;
+      imageRefOverride?.trim() || env.image || DEFAULT_IMAGE_REF;
     const parsed = parseImageRef(imageRef);
     const auth = this.getRegistryAuth();
-
-    const hasExplicitMirrorEnv = Boolean(
-      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
-    );
+    const hasExplicitMirrorEnv = Boolean(normalizeMirrorHost(env.imageMirror));
 
     this.setRunState(runId, signal, {
       phase: "pulling",
@@ -497,6 +510,56 @@ export class SelfUpdateManager {
         throw new Error("更新包不完整：未找到 dist/index.js");
       }
 
+      // P0-03: Cryptographic Ed25519 signature verification when public key or strict policy is configured
+      const publicKeyPem =
+        (this.options.bundlePublicKeyPem ?? env.updatePublicKeyPem).trim();
+      const requireSignature =
+        this.options.requireBundleSignature ??
+        (env.requireBundleSignature || Boolean(publicKeyPem));
+      let sigFromBundleFile = "";
+      try {
+        sigFromBundleFile = (
+          await fs.promises.readFile(path.join(stagingDir, "bundle.sig"), "utf8")
+        ).trim();
+      } catch {
+        sigFromBundleFile = "";
+      }
+      const effectiveSignature = (info.bundleSignature || sigFromBundleFile).trim();
+      if (requireSignature || (publicKeyPem && effectiveSignature)) {
+        if (!publicKeyPem) {
+          throw new Error("已启用热更新强制验签，但未配置 AMICITE_UPDATE_PUBLIC_KEY 公钥");
+        }
+        if (!effectiveSignature) {
+          throw new Error("热更新包缺失 Ed25519 数字签名，已拒绝应用未签名代码层");
+        }
+        const layerDigests = candidateLayers.map((l) => l.digest);
+        const validTop = verifyBundleEd25519Signature({
+          manifestDigest: info.digest,
+          layerDigests,
+          signatureBase64: effectiveSignature,
+          publicKeyPem,
+        });
+        const validPlatform =
+          validTop ||
+          (info.targetManifestDigest !== info.digest &&
+            verifyBundleEd25519Signature({
+              manifestDigest: info.targetManifestDigest,
+              layerDigests,
+              signatureBase64: effectiveSignature,
+              publicKeyPem,
+            }));
+        if (!validPlatform) {
+          throw new Error("热更新包 Ed25519 数字签名校验失败，镜像源数据可能被篡改");
+        }
+      }
+
+      // P0-03: Runtime dependency compatibility check before symlinking host node_modules
+      await verifyBundleRuntimeCompatibility({
+        hostPackageJsonPath:
+          this.options.hostPackageJsonPath ?? resolveDefaultHostPackageJsonPath(),
+        bundlePackageJsonPath: path.join(stagingDir, "package.json"),
+      });
+
       this.throwIfRunAborted(runId, signal);
       this.setRunState(runId, signal, {
         phase: "recreating",
@@ -572,7 +635,7 @@ export class SelfUpdateManager {
       message: "已通知 Watchtower 拉取并更新容器...",
     });
     const headers: Record<string, string> = {};
-    const token = process.env.WATCHTOWER_TOKEN?.trim();
+    const token = readUpdateRuntimeEnv().watchtowerToken;
     if (token) headers.Authorization = `Bearer ${token}`;
 
     const fetchSignal = signal
@@ -599,10 +662,11 @@ export class SelfUpdateManager {
     signal?: AbortSignal
   ): Promise<void> {
     this.throwIfRunAborted(runId, signal);
+    const env = readUpdateRuntimeEnv();
     const sockPath = this.getDockerSockPath();
     const { container } = selfInfo;
     const rawContainerImage = container.Config?.Image?.trim() || "";
-    const envImage = process.env.AMICITE_IMAGE?.trim() || "";
+    const envImage = env.image;
     const imageRef =
       rawContainerImage.includes("/")
         ? rawContainerImage
@@ -614,9 +678,7 @@ export class SelfUpdateManager {
         ? parsed.repository
         : `${parsed.registry}/${parsed.repository}`;
 
-    const hasExplicitMirrorEnv = Boolean(
-      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
-    );
+    const hasExplicitMirrorEnv = Boolean(normalizeMirrorHost(env.imageMirror));
     const baseCandidates = resolveCandidateRegistries(parsed, auth);
     let candidateRegistries = baseCandidates;
 
@@ -726,7 +788,7 @@ export class SelfUpdateManager {
                 phase: "pulling",
                 progress: 15,
                 message:
-                  "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+                  "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置安全热更新通道...",
               });
               await this.runBundleUpdate(imageRef, runId, signal);
               return;
@@ -738,7 +800,7 @@ export class SelfUpdateManager {
             phase: "pulling",
             progress: 15,
             message:
-              "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
+              "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置安全热更新通道...",
           });
           await this.runBundleUpdate(imageRef, runId, signal);
           return;

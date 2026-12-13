@@ -943,6 +943,13 @@ export class AccountDb {
     return Boolean(row);
   }
 
+  hasMessageAtTime(sessWxid: string, createTime: number): boolean {
+    const row = this.stmt(
+      "SELECT 1 AS hit FROM messages WHERE sess_wxid = ? AND create_time = ? LIMIT 1"
+    ).get(sessWxid, createTime);
+    return Boolean(row);
+  }
+
   getSyncWatermark(sessWxid: string) {
     return getSyncWatermarkRepo(this.getRepoContext(), sessWxid);
   }

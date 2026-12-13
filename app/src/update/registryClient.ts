@@ -1,3 +1,4 @@
+import { readUpdateRuntimeEnv } from "../core/config.js";
 import {
   DEFAULT_GHCR_MIRRORS,
   DEFAULT_IMAGE_REF,
@@ -22,15 +23,16 @@ export function resolveCandidateRegistries(
   auth: RegistryCredentials | null = null,
   preferredRegistry?: string
 ): string[] {
+  const env = readUpdateRuntimeEnv();
   const hasExplicitAuth = Boolean(
     (auth?.username && auth?.password) ||
-      (process.env.AMICITE_REGISTRY_USERNAME && process.env.AMICITE_REGISTRY_PASSWORD)
+      (env.registryUsername && env.registryPassword)
   );
   if (hasExplicitAuth) {
     return [parsed.registry];
   }
 
-  const rawMirrors = process.env.AMICITE_REGISTRY_MIRRORS?.trim();
+  const rawMirrors = env.registryMirrorsRaw;
   if (rawMirrors && DISABLE_MIRROR_VALUES.has(rawMirrors.toLowerCase())) {
     return [parsed.registry];
   }
@@ -42,9 +44,7 @@ export function resolveCandidateRegistries(
         .filter(Boolean)
     : [...DEFAULT_GHCR_MIRRORS];
 
-  const preferredEnvMirror = normalizeMirrorHost(
-    process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || ""
-  );
+  const preferredEnvMirror = normalizeMirrorHost(env.imageMirror);
   if (preferredEnvMirror && !configuredMirrors.includes(preferredEnvMirror)) {
     configuredMirrors.unshift(preferredEnvMirror);
   }
@@ -82,6 +82,15 @@ export function resolveCandidateRegistries(
   return ordered;
 }
 
+/**
+ * Only allow plaintext `http://` registry transport when explicitly opted in via
+ * `AMICITE_REGISTRY_INSECURE=true`. Never auto-downgrade private IPs or `.local` mDNS
+ * hosts to plaintext HTTP (prevents LAN ARP/mDNS MITM bundle RCE).
+ */
+export function isInsecureRegistryHost(_registry?: string): boolean {
+  return readUpdateRuntimeEnv().registryInsecure;
+}
+
 export function withRegistryHost(parsed: ParsedImageRef, registry: string): ParsedImageRef {
   const host = normalizeMirrorHost(registry) || parsed.registry;
   return {
@@ -89,26 +98,6 @@ export function withRegistryHost(parsed: ParsedImageRef, registry: string): Pars
     registry: host,
     scheme: isInsecureRegistryHost(host) ? "http" : "https",
   };
-}
-
-function isInsecureRegistryHost(registry: string): boolean {
-  if (process.env.AMICITE_REGISTRY_INSECURE === "true") return true;
-  const host = registry.split(":")[0]?.toLowerCase() ?? "";
-  if (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host.endsWith(".local") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.")
-  ) {
-    return true;
-  }
-  const m172 = host.match(/^172\.(\d+)\./);
-  if (m172) {
-    const second = Number(m172[1]);
-    if (second >= 16 && second <= 31) return true;
-  }
-  return false;
 }
 
 export function parseImageRef(rawRef: string): ParsedImageRef {
@@ -179,7 +168,6 @@ export async function fetchRegistryToken(
   if (tokenUrl.protocol !== "http:" && tokenUrl.protocol !== "https:") {
     return "";
   }
-  // Prevent HTTPS -> HTTP credential downgrade attack via malicious WWW-Authenticate realm
   if (originUrl.protocol === "https:" && tokenUrl.protocol !== "https:") {
     return "";
   }
@@ -189,8 +177,9 @@ export async function fetchRegistryToken(
   const headers: Record<string, string> = {
     "User-Agent": DOCKER_CLIENT_USER_AGENT,
   };
-  const user = auth?.username || process.env.AMICITE_REGISTRY_USERNAME;
-  const pass = auth?.password || process.env.AMICITE_REGISTRY_PASSWORD;
+  const env = readUpdateRuntimeEnv();
+  const user = auth?.username || env.registryUsername;
+  const pass = auth?.password || env.registryPassword;
   if (user && pass) {
     headers.Authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
   }
@@ -248,8 +237,9 @@ export async function fetchRegistryWithAuth(
     });
   }
 
-  const user = auth?.username || process.env.AMICITE_REGISTRY_USERNAME;
-  const pass = auth?.password || process.env.AMICITE_REGISTRY_PASSWORD;
+  const env = readUpdateRuntimeEnv();
+  const user = auth?.username || env.registryUsername;
+  const pass = auth?.password || env.registryPassword;
   if (user && pass) {
     return fetch(url, {
       headers: {
@@ -279,6 +269,8 @@ async function parseRegistryJson<T>(res: Response, label: string): Promise<T> {
 export interface RemoteRegistryInfo {
   version: string;
   digest: string;
+  targetManifestDigest: string;
+  bundleSignature?: string;
   platformDigests: string[];
   vcsRef: string;
   buildDate: string;
@@ -317,8 +309,10 @@ async function fetchRemoteRegistryInfoSingle(
 
   const topDigest = res.headers.get("docker-content-digest") || "";
   const body = await parseRegistryJson<{
+    annotations?: Record<string, string>;
     manifests?: Array<{
       digest?: string;
+      annotations?: Record<string, string>;
       platform?: { architecture?: string; os?: string };
     }>;
     config?: { digest?: string };
@@ -328,6 +322,7 @@ async function fetchRemoteRegistryInfoSingle(
   const platformDigests: string[] = [];
   if (topDigest) platformDigests.push(topDigest);
 
+  let bundleSignature = body?.annotations?.["org.amicite.bundle.signature"] || "";
   let targetManifestDigest = topDigest;
   if (Array.isArray(body?.manifests) && body.manifests.length > 0) {
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
@@ -343,6 +338,9 @@ async function fetchRemoteRegistryInfoSingle(
       targetManifestDigest = matched.digest;
       platformDigests.push(matched.digest);
     }
+    if (!bundleSignature && matched?.annotations?.["org.amicite.bundle.signature"]) {
+      bundleSignature = matched.annotations["org.amicite.bundle.signature"];
+    }
   }
 
   let configDigest = body?.config?.digest || "";
@@ -357,10 +355,14 @@ async function fetchRemoteRegistryInfoSingle(
     const subRes = await fetchRegistryWithAuth(subUrl, accept, auth, timeoutMs);
     if (subRes.ok) {
       const subBody = await parseRegistryJson<{
+        annotations?: Record<string, string>;
         config?: { digest?: string };
         layers?: Array<{ digest?: string; size?: number }>;
       }>(subRes, "平台清单").catch(() => null);
       configDigest = subBody?.config?.digest || "";
+      if (!bundleSignature && subBody?.annotations?.["org.amicite.bundle.signature"]) {
+        bundleSignature = subBody.annotations["org.amicite.bundle.signature"];
+      }
       if (Array.isArray(subBody?.layers)) {
         layers = subBody.layers.filter(
           (l): l is { digest: string; size?: number } => typeof l.digest === "string"
@@ -390,6 +392,9 @@ async function fetchRemoteRegistryInfoSingle(
       buildDate =
         labels["org.opencontainers.image.created"] || cfgJson?.created || "";
       version = labels["org.opencontainers.image.version"] || "";
+      if (!bundleSignature && labels["org.amicite.bundle.signature"]) {
+        bundleSignature = labels["org.amicite.bundle.signature"];
+      }
       if (!version && Array.isArray(cfgJson?.config?.Env)) {
         const verEnv = cfgJson.config.Env.find(
           (e) => e.startsWith("AMICITE_VERSION=") || e.startsWith("WX_VERSION=")
@@ -404,6 +409,8 @@ async function fetchRemoteRegistryInfoSingle(
   return {
     version,
     digest: topDigest || targetManifestDigest,
+    targetManifestDigest: targetManifestDigest || topDigest,
+    ...(bundleSignature ? { bundleSignature } : {}),
     platformDigests,
     vcsRef,
     buildDate,

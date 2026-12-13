@@ -257,6 +257,19 @@ export interface StorageDetectedDir {
   has_unsynced_xb?: boolean;
 }
 
+export interface RedundantImportedDir {
+  path: string;
+  wxid: string;
+  raw_wxid: string;
+  kind: "imported_wxbackup" | "stale_default_media";
+  logical_bytes: number;
+  disk_freeable_bytes: number;
+  file_count: number;
+  has_xb: boolean;
+  has_search_index: boolean;
+  all_hardlinked: boolean;
+}
+
 export interface StorageTempCacheReport extends ApiBaseResponse {
   disk_free_bytes: number;
   disk_total_bytes: number;
@@ -264,6 +277,9 @@ export interface StorageTempCacheReport extends ApiBaseResponse {
   active_upload?: boolean;
   has_unsynced_xb?: boolean;
   cleanable_unreferenced_bytes?: number;
+  redundant_imported_bytes?: number;
+  redundant_disk_freeable_bytes?: number;
+  redundant_imported_dirs?: RedundantImportedDir[];
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;
@@ -281,6 +297,8 @@ export interface StorageTempCacheCleanupResponse extends StorageTempCacheReport 
   actual_disk_freed_bytes: number;
   protocol_restarted: boolean;
   readonly_blocked: boolean;
+  removed_redundant_dirs?: number;
+  removed_redundant_logical_bytes?: number;
 }
 
 export interface BackupStatusResponse

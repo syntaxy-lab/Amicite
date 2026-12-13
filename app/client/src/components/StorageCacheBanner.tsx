@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, FolderSearch, HardDrive, Loader2, RefreshCw, Sparkles } from "lucide-react";
+import { AlertTriangle, FolderSearch, HardDrive, Loader2, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { RedundantDirsCleanupDialog } from "@/components/RedundantDirsCleanupDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -19,7 +20,7 @@ import { Progress } from "@/components/ui/progress";
 import { api, formatBytes } from "@/lib/api";
 import { API_CODE } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
-import type { StorageTempCacheReport } from "@/types/amicite";
+import type { RedundantImportedDir, StorageTempCacheReport } from "@/types/amicite";
 
 const BANNER_RECLAIMABLE_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const BANNER_MEDIA_CACHE_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
@@ -43,6 +44,9 @@ export function StorageCacheBanner({
   const [includeMediaCache, setIncludeMediaCache] = useState(false);
   const [includeUnreferencedMigration, setIncludeUnreferencedMigration] = useState(false);
   const [readonlyBlocked, setReadonlyBlocked] = useState(false);
+  const [pendingRedundantDirs, setPendingRedundantDirs] = useState<RedundantImportedDir[] | null>(
+    null
+  );
 
   const loadStats = useCallback(async (force = false) => {
     setLoading(true);
@@ -134,18 +138,37 @@ export function StorageCacheBanner({
   const appCacheBytes = report.reclaimable_bytes + report.media_cache_bytes;
   const totalCacheBytes = appCacheBytes + migrationReviewBytes;
   const detectedDirs = report.detected_dirs ?? [];
+  const redundantDirs = report.redundant_imported_dirs ?? [];
+  const redundantBytes = report.redundant_imported_bytes ?? 0;
+  const redundantFreeableBytes = report.redundant_disk_freeable_bytes ?? 0;
   const primaryDetectedDir =
     detectedDirs.find((d) => d.has_unsynced_xb)?.path ?? detectedDirs[0]?.path;
   const cleanableUnrefBytes = report.cleanable_unreferenced_bytes ?? 0;
   const hasExplicitXbState = report.has_unsynced_xb !== undefined;
   const hasUnsyncedXb = Boolean(report.has_unsynced_xb);
 
+  const redundantConfirmModal = (
+    <RedundantDirsCleanupDialog
+      open={Boolean(pendingRedundantDirs && pendingRedundantDirs.length > 0)}
+      dirs={pendingRedundantDirs ?? []}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setPendingRedundantDirs(null);
+      }}
+      onCompleted={async (res) => {
+        setReport(res);
+        setReadonlyBlocked(Boolean(res.readonly_blocked));
+        await onCleaned?.();
+      }}
+    />
+  );
+
   if (variant === "banner") {
     const hasHighCache =
       migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
       report.reclaimable_bytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
       report.media_cache_bytes >= BANNER_MEDIA_CACHE_THRESHOLD_BYTES ||
-      hasUnsyncedXb;
+      hasUnsyncedXb ||
+      redundantDirs.length > 0;
     // 存储空间告急仅在无用缓存确实占用较多时触发；正在上传数据或仅正常数据占满时不误报
     const lowDiskWithCache = report.disk_low_space && totalCacheBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES;
     const shouldShow = lowDiskWithCache || hasHighCache || readonlyBlocked;
@@ -153,7 +176,8 @@ export function StorageCacheBanner({
       return null;
     }
 
-    const showMigrationReviewAction = migrationReviewBytes > 0 || detectedDirs.length > 0;
+    const showMigrationReviewAction =
+      migrationReviewBytes > 0 || detectedDirs.length > 0 || redundantDirs.length > 0;
     const isCritical = lowDiskWithCache;
     const canOneClickCleanInBanner =
       report.reclaimable_bytes > 0 || (hasExplicitXbState && !hasUnsyncedXb && cleanableUnrefBytes > 0);
@@ -161,6 +185,7 @@ export function StorageCacheBanner({
       hasExplicitXbState && !hasUnsyncedXb && cleanableUnrefBytes > 0;
 
     return (
+      <>
       <Alert variant={isCritical ? "destructive" : "warning"}>
         <AlertTriangle className="size-4" />
         <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
@@ -169,11 +194,13 @@ export function StorageCacheBanner({
               ? `存储空间告急（仅剩 ${formatBytes(diskFree)} 可用，缓存占用 ${formatBytes(totalCacheBytes)}）`
               : hasExplicitXbState && hasUnsyncedXb
                 ? `检测到未导入微备份数据（目录总计 ${formatBytes(migrationReviewBytes || report.reclaimable_bytes)}）`
-                : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
-                  ? `检测到 ${formatBytes(migrationReviewBytes)} 已归档迁移残留（数据已入库）`
-                  : migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
-                    ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移残留`
-                    : `检测到 ${formatBytes(appCacheBytes)} 可清理缓存`}
+                : !hasUnsyncedXb && redundantDirs.length > 0 && migrationReviewBytes < BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                  ? `检测到 ${redundantDirs.length} 个已完整导入的原备份 / 冗余目录（共 ${formatBytes(redundantBytes)}）`
+                  : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                    ? `检测到 ${formatBytes(migrationReviewBytes)} 已归档迁移残留（数据已入库）`
+                    : migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                      ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移残留`
+                      : `检测到 ${formatBytes(appCacheBytes)} 可清理缓存`}
           </span>
           {showMigrationReviewAction ? (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -205,14 +232,38 @@ export function StorageCacheBanner({
                       {cleaning ? "清理中..." : "一键清理"}
                     </Button>
                   )}
+                  {redundantDirs.length > 0 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={cleaning}
+                      onClick={() => setPendingRedundantDirs(redundantDirs)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      清理已导入原目录
+                    </Button>
+                  )}
                 </>
               ) : hasExplicitXbState && !hasUnsyncedXb ? (
                 <>
-                  {canOneClickCleanInBanner && (
+                  {redundantDirs.length > 0 && (
                     <Button
                       type="button"
                       size="xs"
                       variant={isCritical ? "destructive" : "default"}
+                      disabled={cleaning}
+                      onClick={() => setPendingRedundantDirs(redundantDirs)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      一键清理冗余目录
+                    </Button>
+                  )}
+                  {canOneClickCleanInBanner && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={redundantDirs.length > 0 ? "outline" : isCritical ? "destructive" : "default"}
                       disabled={cleaning || Boolean(report.active_upload)}
                       onClick={() =>
                         void handleCleanup(
@@ -232,7 +283,13 @@ export function StorageCacheBanner({
                   <Button
                     type="button"
                     size="xs"
-                    variant={canOneClickCleanInBanner ? "outline" : isCritical ? "destructive" : "default"}
+                    variant={
+                      canOneClickCleanInBanner || redundantDirs.length > 0
+                        ? "outline"
+                        : isCritical
+                          ? "destructive"
+                          : "default"
+                    }
                     disabled={!onReviewMigration}
                     onClick={() => onReviewMigration?.(primaryDetectedDir)}
                   >
@@ -296,7 +353,11 @@ export function StorageCacheBanner({
                 )}，冗余附件 ${formatBytes(
                   report.aborted_unreferenced_bytes
                 )}）。点击「一键导入历史备份」即可打开导入弹窗并自动扫描合并。`
-              : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes > 0
+              : !hasUnsyncedXb && redundantDirs.length > 0 && migrationReviewBytes === 0
+                ? `以下原微备份目录或旧默认路径副本中的消息与媒体已完整归档至兰言独立目录（独立可释放空间约 ${formatBytes(
+                    redundantFreeableBytes
+                  )}），点击「一键清理冗余目录」即可安全移除。`
+                : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes > 0
                 ? `该目录下共有 ${totalTempFiles} 个已无数据库引用的残留文件（加密分片 ${formatBytes(
                     report.encrypted_temp_bytes
                   )}，冗余附件 ${formatBytes(
@@ -316,6 +377,24 @@ export function StorageCacheBanner({
                     ? `当前可用空间不足，且检测到 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}）。`
                     : `发现 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}），可在系统设置中清理。`}
           </p>
+          {redundantDirs.length > 0 && (
+            <div className="space-y-0.5">
+              {redundantDirs.map((dir) => (
+                <p key={dir.path} className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium">
+                    {dir.kind === "imported_wxbackup" ? "已导入原目录：" : "旧路径媒体副本："}
+                  </span>
+                  <code className="font-mono break-all rounded bg-background/60 px-1 py-0.5 text-[11px]">
+                    {dir.path}
+                  </code>
+                  <span className="tabular-nums text-muted-foreground">
+                    （目录 {formatBytes(dir.logical_bytes)}，可释放{" "}
+                    {formatBytes(dir.disk_freeable_bytes)}）
+                  </span>
+                </p>
+              ))}
+            </div>
+          )}
           {detectedDirs.length > 0 && (
             <div className="space-y-0.5">
               {detectedDirs.map((dir) => (
@@ -338,10 +417,13 @@ export function StorageCacheBanner({
           )}
         </AlertDescription>
       </Alert>
+      {redundantConfirmModal}
+      </>
     );
   }
 
   return (
+    <>
     <Card className="gap-4 py-5">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
@@ -410,6 +492,66 @@ export function StorageCacheBanner({
             </p>
           </div>
         </div>
+
+        {redundantDirs.length > 0 && (
+          <div className="rounded-lg border bg-muted/20 px-3 py-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-medium text-foreground">
+                已归档的可清理冗余目录（不影响当前聊天记录与媒体库）
+              </p>
+              {redundantDirs.length > 1 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  disabled={cleaning}
+                  onClick={() => setPendingRedundantDirs(redundantDirs)}
+                >
+                  <Trash2 className="size-3.5" />
+                  一键清理全部 ({redundantDirs.length})
+                </Button>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              {redundantDirs.map((dir) => (
+                <div
+                  key={dir.path}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <code className="font-mono text-[11px] break-all text-foreground">
+                        {dir.path}
+                      </code>
+                      <Badge variant="secondary" className="text-[10px]">
+                        {dir.kind === "imported_wxbackup" ? "已导入原目录" : "旧路径副本"}
+                      </Badge>
+                      {dir.all_hardlinked && (
+                        <Badge variant="outline" className="text-[10px]">
+                          硬链接共享
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground tabular-nums">
+                      {dir.file_count.toLocaleString()} 个文件 · 目录 {formatBytes(dir.logical_bytes)}{" "}
+                      · 可释放 {formatBytes(dir.disk_freeable_bytes)}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={cleaning}
+                    onClick={() => setPendingRedundantDirs([dir])}
+                  >
+                    <Trash2 className="size-3.5" />
+                    删除原目录
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {detectedDirs.length > 0 && (
           <div className="rounded-lg border bg-muted/20 px-3 py-2.5 space-y-1.5">
@@ -526,5 +668,7 @@ export function StorageCacheBanner({
         </Button>
       </CardFooter>
     </Card>
+    {redundantConfirmModal}
+    </>
   );
 }

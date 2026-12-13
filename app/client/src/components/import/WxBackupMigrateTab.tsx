@@ -1,10 +1,13 @@
+import { useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
   FolderOpen,
   Loader2,
   Square,
+  Trash2,
 } from "lucide-react";
+import { RedundantDirsCleanupDialog } from "@/components/RedundantDirsCleanupDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,7 +19,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { formatBytes, formatEta, formatUnixTime } from "@/lib/api";
 import { TASK_STATUS } from "@/lib/constants";
-import type { WxBackupImportResponse, WxBackupScanAccount } from "@/types/amicite";
+import type { RedundantImportedDir, WxBackupImportResponse, WxBackupScanAccount } from "@/types/amicite";
 
 export interface TrackedWxBackupTarget {
   wxid: string;
@@ -74,12 +77,15 @@ interface WxBackupMigrateTabProps {
   mediaMode: "copy" | "reference";
   migrateError: string;
   migrateResult: WxBackupImportResponse | null;
+  redundantSourceDirs?: RedundantImportedDir[];
+  checkingRedundantSources?: boolean;
   onFolderPathChange: (value: string) => void;
   onOpenFolderPicker: () => void;
   onScanFolder: () => void;
   onToggleWxid: (wxid: string, checked: boolean) => void;
   onMediaModeChange: (mode: "copy" | "reference") => void;
   onCancelWxBackup: (targetWxids?: string[]) => void;
+  onRedundantSourcesCleaned?: (removedPaths: string[]) => void | Promise<void>;
 }
 
 export function WxBackupMigrateTab({
@@ -102,13 +108,68 @@ export function WxBackupMigrateTab({
   mediaMode,
   migrateError,
   migrateResult,
+  redundantSourceDirs = [],
+  checkingRedundantSources = false,
   onFolderPathChange,
   onOpenFolderPicker,
   onScanFolder,
   onToggleWxid,
   onMediaModeChange,
   onCancelWxBackup,
+  onRedundantSourcesCleaned,
 }: WxBackupMigrateTabProps) {
+  const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
+
+  const redundantBanner =
+    redundantSourceDirs.length > 0 ? (
+      <Alert variant="info">
+        <Trash2 className="size-4" />
+        <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
+          <span>已识别可清理的原微备份目录</span>
+          <Button
+            type="button"
+            size="xs"
+            variant="destructive"
+            onClick={() => setCleanupDialogOpen(true)}
+          >
+            <Trash2 className="size-3.5" />
+            一键删除原备份目录
+          </Button>
+        </AlertTitle>
+        <AlertDescription className="space-y-1 text-xs">
+          <p>
+            以下原目录中的数据、索引与媒体文件已全部确认归档至兰言独立存储目录，可安全删除：
+          </p>
+          {redundantSourceDirs.map((dir) => (
+            <p key={dir.path} className="flex flex-wrap items-center gap-1.5">
+              <code className="font-mono break-all rounded bg-background/60 px-1 py-0.5 text-[11px] text-foreground">
+                {dir.path}
+              </code>
+              <span className="tabular-nums text-muted-foreground">
+                （{formatBytes(dir.logical_bytes)}，可释放 {formatBytes(dir.disk_freeable_bytes)}）
+              </span>
+            </p>
+          ))}
+        </AlertDescription>
+      </Alert>
+    ) : checkingRedundantSources ? (
+      <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" />
+        正在核验原微备份目录是否已可安全删除...
+      </p>
+    ) : null;
+
+  const redundantDialog = (
+    <RedundantDirsCleanupDialog
+      open={cleanupDialogOpen && redundantSourceDirs.length > 0}
+      dirs={redundantSourceDirs}
+      onOpenChange={setCleanupDialogOpen}
+      onCompleted={async () => {
+        await onRedundantSourcesCleaned?.(redundantSourceDirs.map((d) => d.path));
+      }}
+    />
+  );
+
   if (inLiveWxBackupView) {
     return (
       <div className="space-y-3">
@@ -204,23 +265,26 @@ export function WxBackupMigrateTab({
           wxBackupErrorRows.length === 0 &&
           wxBackupCancelledRows.length === 0 &&
           wxBackupCompletedRows.length > 0 && (
-            <Alert variant="success">
-              <CheckCircle2 className="size-4" />
-              <AlertTitle>微备份数据迁移完成</AlertTitle>
-              <AlertDescription className="space-y-1">
-                {wxBackupCompletedRows.map((row) => (
-                  <p key={row.wxid} className="text-xs tabular-nums">
-                    <strong className="text-foreground">{row.nickname}</strong>{" "}
-                    <span className="font-mono text-muted-foreground">
-                      ({row.wxid})
-                    </span>
-                    ：共{" "}
-                    {row.snapshot.sessions_count.toLocaleString()} 个会话、
-                    {row.snapshot.messages_count.toLocaleString()} 条消息
-                  </p>
-                ))}
-              </AlertDescription>
-            </Alert>
+            <>
+              <Alert variant="success">
+                <CheckCircle2 className="size-4" />
+                <AlertTitle>微备份数据迁移完成</AlertTitle>
+                <AlertDescription className="space-y-1">
+                  {wxBackupCompletedRows.map((row) => (
+                    <p key={row.wxid} className="text-xs tabular-nums">
+                      <strong className="text-foreground">{row.nickname}</strong>{" "}
+                      <span className="font-mono text-muted-foreground">
+                        ({row.wxid})
+                      </span>
+                      ：共{" "}
+                      {row.snapshot.sessions_count.toLocaleString()} 个会话、
+                      {row.snapshot.messages_count.toLocaleString()} 条消息
+                    </p>
+                  ))}
+                </AlertDescription>
+              </Alert>
+              {redundantBanner}
+            </>
           )}
 
         {wxBackupErrorRows.length > 0 && (
@@ -248,6 +312,7 @@ export function WxBackupMigrateTab({
               </AlertDescription>
             </Alert>
           )}
+          {redundantDialog}
       </div>
     );
   }
@@ -322,6 +387,7 @@ export function WxBackupMigrateTab({
 
       {scannedAccounts.length > 0 && !migrateResult && (
         <div className="space-y-3">
+          {redundantBanner}
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
               已识别 {scannedAccounts.length} 个账号（已选 {selectedWxids.length} 个）
@@ -447,32 +513,36 @@ export function WxBackupMigrateTab({
       )}
 
       {migrateResult && (
-        <Alert variant="success">
-          <CheckCircle2 className="size-4" />
-          <AlertTitle>微备份数据迁移完成</AlertTitle>
-          <AlertDescription className="space-y-1.5">
-            {(migrateResult.accounts ?? []).map((acc) => (
-              <div key={acc.wxid} className="text-xs space-y-0.5">
-                <p>
-                  账号：<strong className="text-foreground">{acc.nickname}</strong>{" "}
-                  <span className="font-mono text-muted-foreground">({acc.wxid})</span>
-                </p>
-                <p className="tabular-nums text-muted-foreground">
-                  共 {acc.sessions_count.toLocaleString()} 个会话、
-                  {acc.messages_count.toLocaleString()} 条消息（本次新增{" "}
-                  {acc.added_messages.toLocaleString()} 条
-                  {acc.media_files_copied > 0
-                    ? `，复制 ${acc.media_files_copied.toLocaleString()} 个媒体文件`
-                    : acc.media_mode === "reference"
-                    ? "，已关联原目录媒体"
-                    : ""}
-                  ）
-                </p>
-              </div>
-            ))}
-          </AlertDescription>
-        </Alert>
+        <>
+          <Alert variant="success">
+            <CheckCircle2 className="size-4" />
+            <AlertTitle>微备份数据迁移完成</AlertTitle>
+            <AlertDescription className="space-y-1.5">
+              {(migrateResult.accounts ?? []).map((acc) => (
+                <div key={acc.wxid} className="text-xs space-y-0.5">
+                  <p>
+                    账号：<strong className="text-foreground">{acc.nickname}</strong>{" "}
+                    <span className="font-mono text-muted-foreground">({acc.wxid})</span>
+                  </p>
+                  <p className="tabular-nums text-muted-foreground">
+                    共 {acc.sessions_count.toLocaleString()} 个会话、
+                    {acc.messages_count.toLocaleString()} 条消息（本次新增{" "}
+                    {acc.added_messages.toLocaleString()} 条
+                    {acc.media_files_copied > 0
+                      ? `，复制 ${acc.media_files_copied.toLocaleString()} 个媒体文件`
+                      : acc.media_mode === "reference"
+                      ? "，已关联原目录媒体"
+                      : ""}
+                    ）
+                  </p>
+                </div>
+              ))}
+            </AlertDescription>
+          </Alert>
+          {redundantBanner}
+        </>
       )}
+      {redundantDialog}
     </>
   );
 }

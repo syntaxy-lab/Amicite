@@ -3,8 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { FastifyReply, FastifyRequest } from "fastify";
-import { MEDIA_CACHE_CONTROL } from "../constants.js";
+import type {
+  HttpByteStreamRequest,
+  HttpByteStreamResponder,
+} from "../domain/httpStream.js";
+import type { MediaStoragePort } from "../domain/ports.js";
+import { MEDIA_CACHE_CONTROL } from "../shared/constants.js";
 import {
   ACCOUNT_BUCKET_REL_RE,
   ACTIVE_DOCUMENT_CT_RE,
@@ -35,7 +39,7 @@ export {
  * 1. 对本地媒体目录（如导入的 WeChatFiles）提供零拷贝静态直出（支持 Range 206 视频流）
  * 2. 对本地磁盘 media_cache 提供 O(1) 有界 LRU 缓存与水位线滞回淘汰
  */
-export class MediaServer {
+export class MediaServer implements MediaStoragePort {
   private readonly localMediaRoot: string;
   private readonly cacheDir: string;
   private readonly maxCacheBytes: number;
@@ -219,10 +223,6 @@ export class MediaServer {
     return this.materializeLocalWxenToCache(rawUrl);
   }
 
-  /**
-   * Fetch an arbitrary upstream-relative binary resource (e.g. `/api/msg/convert_voice`) into
-   * the disk cache under a deterministic cache key.
-   */
   private async fetchUpstreamRelativeBinaryToCache(
     cacheKeyRaw: string,
     relativeUrl: string
@@ -304,10 +304,6 @@ export class MediaServer {
     }
   }
 
-  /**
-   * Best-effort fallback to resolve or fetch voice audio from the upstream protocol container
-   * when local files and direct `/WeChatFiles/` proxy paths are unavailable.
-   */
   async fetchUpstreamVoiceFallback(params: {
     wxid: string;
     sess: string;
@@ -379,10 +375,6 @@ export class MediaServer {
     return null;
   }
 
-  /**
-   * Resolve a readable file path across all local storage roots, disk cache, upstream bridge,
-   * and transparent `wxen` unwrapping.
-   */
   async resolveReadableLocalOrCachedFilePath(rawUrl: string): Promise<string | null> {
     if (!isCacheableMediaPath(rawUrl)) return null;
     const localHit = await this.findLocalMediaFile(rawUrl);
@@ -566,8 +558,8 @@ export class MediaServer {
   }
 
   async tryProxyExternalEmoji(
-    req: FastifyRequest,
-    reply: FastifyReply,
+    req: HttpByteStreamRequest,
+    reply: HttpByteStreamResponder,
     rawUrl: string
   ): Promise<boolean> {
     if (req.method.toUpperCase() !== "GET") return false;
@@ -649,12 +641,10 @@ export class MediaServer {
         }
 
         if (!this.cacheDir || this.maxCacheBytes <= 0) {
-          // Cache disabled: serve directly from memory
-          reply
-            .code(200)
-            .header("Content-Type", contentType)
-            .header("Content-Length", String(bodyBuf.length))
-            .header("Cache-Control", MEDIA_CACHE_CONTROL);
+          reply.code(200);
+          reply.header("Content-Type", contentType);
+          reply.header("Content-Length", String(bodyBuf.length));
+          reply.header("Cache-Control", MEDIA_CACHE_CONTROL);
           for (const [hk, hv] of Object.entries(
             buildSafeMediaHeaders(contentType, { "X-Media-Cache": "BYPASS" })
           )) {
@@ -720,7 +710,10 @@ export class MediaServer {
     );
   }
 
-  async tryProxyAndCacheMedia(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+  async tryProxyAndCacheMedia(
+    req: HttpByteStreamRequest,
+    reply: HttpByteStreamResponder
+  ): Promise<boolean> {
     if (req.method.toUpperCase() !== "GET") {
       return false;
     }
@@ -844,7 +837,6 @@ export class MediaServer {
         }
       }
 
-      // 清理没有对应 .bin 的孤立 .json 元数据文件
       for (const key of jsonKeys) {
         if (!binKeys.has(key)) {
           try {
@@ -855,7 +847,6 @@ export class MediaServer {
         }
       }
 
-      // 仅当存量超出上限时才按 mtime 排序执行淘汰，常规启动保持 O(N)
       if (this.currentCacheBytes > this.maxCacheBytes) {
         list.sort((a, b) => a.mtimeMs - b.mtimeMs);
       }
@@ -892,8 +883,8 @@ export class MediaServer {
   }
 
   async tryServeLocalFile(
-    req: FastifyRequest,
-    reply: FastifyReply,
+    req: HttpByteStreamRequest,
+    reply: HttpByteStreamResponder,
     rawPathname: string
   ): Promise<boolean> {
     const hit = await this.findLocalMediaFile(rawPathname);
@@ -931,7 +922,10 @@ export class MediaServer {
     );
   }
 
-  async tryServeCachedMedia(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+  async tryServeCachedMedia(
+    req: HttpByteStreamRequest,
+    reply: HttpByteStreamResponder
+  ): Promise<boolean> {
     if (req.method.toUpperCase() !== "GET") {
       return false;
     }
@@ -980,7 +974,6 @@ export class MediaServer {
       }
     }
 
-    // 检查各账号独立存储目录下的 media_cache
     for (const dir of this.extraStorageDirs) {
       const perUserCacheDir = path.join(dir, "media_cache");
       if (this.cacheDir && perUserCacheDir === this.cacheDir) continue;

@@ -1,59 +1,18 @@
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
+import { readUpdateRuntimeEnv } from "../core/config.js";
 import {
   DOCKER_SOCK,
+  dockerRequest,
+  restartProtocolContainerIfPresent,
   type DockerContainerInspect,
   type DockerImageInspect,
   type InspectedSelfContainer,
-  type RegistryCredentials,
-} from "./types.js";
+} from "../docker/dockerEngineClient.js";
+import type { RegistryCredentials } from "./types.js";
 
-export function dockerRequest<T = unknown>(
-  method: string,
-  reqPath: string,
-  body?: unknown,
-  timeoutMs = 15_000,
-  sockPath = DOCKER_SOCK
-): Promise<{ status: number; data: T }> {
-  return new Promise((resolve, reject) => {
-    const payload = body !== undefined ? JSON.stringify(body) : undefined;
-    const req = http.request(
-      {
-        socketPath: sockPath,
-        path: reqPath,
-        method,
-        timeout: timeoutMs,
-        headers: payload
-          ? {
-              "Content-Type": "application/json",
-              "Content-Length": Buffer.byteLength(payload),
-            }
-          : undefined,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let data: unknown = text;
-          try {
-            data = text ? JSON.parse(text) : null;
-          } catch {
-            // keep raw text
-          }
-          resolve({ status: res.statusCode ?? 0, data: data as T });
-        });
-      }
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Docker API timeout: ${method} ${reqPath}`));
-    });
-    req.on("error", reject);
-    if (payload) req.write(payload);
-    req.end();
-  });
-}
+export { dockerRequest, restartProtocolContainerIfPresent };
 
 function formatPullSize(bytes: number): string {
   if (bytes >= 1024 * 100) {
@@ -325,7 +284,6 @@ export function dockerPullImage(
             }
             lastObservedCumulativeBytes = cumulativeDownloadedBytes;
 
-            // Only reset byte-stall timer when bytes advance >= 16 KB or layer hits a milestone stage
             let shouldResetStall = cumulativeDownloadedBytes - lastStallResetBytes >= 16 * 1024;
             if (shouldResetStall) {
               lastStallResetBytes = cumulativeDownloadedBytes;
@@ -471,10 +429,8 @@ export async function inspectSelfContainer(
 ): Promise<InspectedSelfContainer | null> {
   if (!fs.existsSync(sockPath)) return null;
   const hostname = os.hostname().trim();
-  const candidates = [
-    hostname,
-    process.env.AMICITE_CONTAINER_NAME || "amicite-app",
-  ].filter(Boolean);
+  const { containerName } = readUpdateRuntimeEnv();
+  const candidates = [hostname, containerName || "amicite-app"].filter(Boolean);
 
   let container: DockerContainerInspect | null = null;
   for (const idOrName of candidates) {
@@ -626,60 +582,6 @@ export function sanitizeInheritedHostConfig(
     });
   }
   return cloned;
-}
-
-export async function restartProtocolContainerIfPresent(
-  sockPath = DOCKER_SOCK
-): Promise<boolean> {
-  if (!fs.existsSync(sockPath)) return false;
-  const directCandidates = [
-    process.env.AMICITE_PROTOCOL_CONTAINER_NAME || "amicite-protocol",
-  ];
-  for (const name of directCandidates) {
-    if (!name) continue;
-    try {
-      const res = await dockerRequest(
-        "POST",
-        `/containers/${encodeURIComponent(name)}/restart?t=3`,
-        undefined,
-        12_000,
-        sockPath
-      );
-      if (res.status >= 200 && res.status < 300) {
-        return true;
-      }
-    } catch {
-      // fall through to container list discovery
-    }
-  }
-
-  try {
-    const listRes = await dockerRequest<
-      Array<{ Id?: string; Names?: string[]; Image?: string }>
-    >("GET", "/containers/json", undefined, 8000, sockPath);
-    if (listRes.status === 200 && Array.isArray(listRes.data)) {
-      const hit = listRes.data.find((c) => {
-        const names = Array.isArray(c.Names) ? c.Names.join(" ") : "";
-        const img = typeof c.Image === "string" ? c.Image : "";
-        return (
-          /amicite[-_]protocol/i.test(names) || /amicite[-:]protocol/i.test(img)
-        );
-      });
-      if (hit?.Id) {
-        const res = await dockerRequest(
-          "POST",
-          `/containers/${encodeURIComponent(hit.Id)}/restart?t=3`,
-          undefined,
-          12_000,
-          sockPath
-        );
-        return res.status >= 200 && res.status < 300;
-      }
-    }
-  } catch {
-    // ignore docker socket discovery errors
-  }
-  return false;
 }
 
 export async function recreateSelfContainerViaHelper(params: {

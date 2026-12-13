@@ -13,7 +13,10 @@ import type { SqliteStore } from "../db/sqliteStore.js";
 import type { StoredGroupMember, StoredMessage } from "../db/types.js";
 import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
-import { invalidateStorageTempCache } from "../sync/storageCacheRelief.js";
+import {
+  invalidateStorageTempCache,
+  recordImportedWxBackupSource,
+} from "../sync/storageCacheRelief.js";
 import {
   copyWxBackupAccountMedia,
   throwIfImportAborted,
@@ -655,6 +658,15 @@ export async function importWxBackupFolder(
         );
       }
       store.setKV(`media_root:${destWxid}`, effectiveMediaRoot);
+      store.setKV(`wxbackup_media_mode:${destWxid}`, mediaMode);
+      recordImportedWxBackupSource(store, {
+        sourceDir: target.account_dir,
+        xbPath: target.xb_path,
+        wxid: destWxid,
+        rawWxid: target.wxid,
+        mediaMode,
+        targetMediaRoot: effectiveMediaRoot,
+      });
 
       appLogStore.info("backup", `微备份迁移 [${destWxid}] 正在写入归档元数据与检查点`);
       opts.onProgress?.({

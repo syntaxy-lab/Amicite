@@ -1030,4 +1030,165 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       store.close();
     }
   });
+
+  it("recognizes and safely cleans already-imported WxBackup source dirs and stale default media copies while protecting reference mode", async () => {
+    const root = makeTempDir("amicite-redundant-");
+    const cfg = makeConfig(root);
+    const store = new SqliteStore(cfg.dataDir);
+    const mediaServer = new MediaServer(cfg.localMediaDir ?? "", cfg.mediaCacheDir ?? "", 16);
+    try {
+      const wxid = "wxid_redundant_1";
+      const customStorageDir = path.join(root, "custom-wechat");
+      fs.mkdirSync(customStorageDir, { recursive: true });
+      store.upsertAccountProfile({ wxid, nickname: "CleanUser", status: 0 });
+      store.setKV(`user_path:${wxid}`, customStorageDir);
+
+      // Stand-alone WxBackup directory directly under customStorageDir + unrelated sibling Weixin/
+      const srcAccountDir = path.join(customStorageDir, wxid);
+      const xbPath = path.join(srcAccountDir, `${wxid}.xb`);
+      createSyntheticXbDb(xbPath, wxid, [
+        { id: 1, session: "peer_a", speak: "peer_a", msg_type: 1, content: "first", create_time: 1700000100 },
+        { id: 2, session: "peer_b", speak: wxid, msg_type: 1, content: "last", create_time: 1700000200 },
+      ]);
+      const srcMediaFile = path.join(
+        srcAccountDir,
+        "BackupFiles",
+        "android_1",
+        "media",
+        "h1",
+        "pic.jpg"
+      );
+      fs.mkdirSync(path.dirname(srcMediaFile), { recursive: true });
+      fs.writeFileSync(srcMediaFile, Buffer.alloc(1024, 7));
+      const searchIdxFile = path.join(srcAccountDir, "search.index", "store", "meta.bin");
+      fs.mkdirSync(path.dirname(searchIdxFile), { recursive: true });
+      fs.writeFileSync(searchIdxFile, Buffer.alloc(2048, 8));
+
+      const unrelatedPCFile = path.join(customStorageDir, "Weixin", "Cache", "keep.bin");
+      fs.mkdirSync(path.dirname(unrelatedPCFile), { recursive: true });
+      fs.writeFileSync(unrelatedPCFile, Buffer.from("keep"));
+
+      // Stale copy in default cfg.dataDir/WeChatFiles when active storage is customStorageDir
+      const staleDefaultMedia = path.join(
+        cfg.dataDir,
+        "WeChatFiles",
+        wxid,
+        "BackupFiles",
+        "android_1",
+        "media",
+        "h1",
+        "pic.jpg"
+      );
+      fs.mkdirSync(path.dirname(staleDefaultMedia), { recursive: true });
+      fs.writeFileSync(staleDefaultMedia, Buffer.alloc(1024, 7));
+
+      // Before import: unsynced .xb must be flagged, never marked redundant
+      const beforeReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.equal(beforeReport.has_unsynced_xb, true);
+      assert.equal(beforeReport.redundant_imported_dirs?.length ?? 0, 0);
+
+      // Import with copy mode -> creates target WeChatFiles media + records copy source
+      await importWxBackupFolder(cfg, store, mediaServer, {
+        folderPath: srcAccountDir,
+        mediaMode: "copy",
+      });
+
+      const afterImportReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.equal(afterImportReport.has_unsynced_xb, false);
+      const redundantPaths = (afterImportReport.redundant_imported_dirs ?? []).map((d) => d.path);
+      assert.ok(redundantPaths.includes(fs.realpathSync(srcAccountDir)));
+      assert.ok(redundantPaths.includes(fs.realpathSync(path.join(cfg.dataDir, "WeChatFiles", wxid))));
+      const srcEntry = afterImportReport.redundant_imported_dirs!.find(
+        (d) => d.path === fs.realpathSync(srcAccountDir)
+      )!;
+      assert.equal(srcEntry.kind, "imported_wxbackup");
+      assert.equal(srcEntry.has_xb, true);
+      assert.equal(srcEntry.has_search_index, true);
+
+      // Even if KV ledger is absent (pre-upgrade already-imported folder fallback), DB+media verification still recognizes it
+      store.setKV("wxbackup_imported_sources", "");
+      const fallbackReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.ok(
+        (fallbackReport.redundant_imported_dirs ?? []).some(
+          (d) => d.path === fs.realpathSync(srcAccountDir)
+        )
+      );
+
+      // Simulate active phone upload while cleaning imported source via HTTP endpoint
+      store.upsertAccountProfile({ wxid, nickname: "CleanUser", status: 1 });
+      const app = await buildServer(cfg, store, { enableAccessLog: false });
+      try {
+        const cleanRes = await app.inject({
+          method: "POST",
+          url: "/api/app/storage/temp_cache",
+          payload: {
+            include_media_cache: false,
+            include_encrypted_temp: false,
+            include_unreferenced_migration: false,
+            include_imported_dirs: true,
+            cleanup_imported_dirs: [srcAccountDir],
+          },
+        });
+        assert.equal(cleanRes.statusCode, 200);
+        const body = cleanRes.json() as {
+          code: number;
+          removed_redundant_dirs?: number;
+          redundant_imported_dirs?: Array<{ path: string }>;
+        };
+        assert.equal(body.code, 1);
+        assert.equal(body.removed_redundant_dirs, 1);
+        assert.equal(fs.existsSync(srcAccountDir), false);
+        // Active WeChatFiles target & unrelated Weixin dir must stay intact
+        const liveTargetPic = path.join(
+          customStorageDir,
+          "WeChatFiles",
+          wxid,
+          "BackupFiles",
+          "android_1",
+          "media",
+          "h1",
+          "pic.jpg"
+        );
+        assert.equal(fs.existsSync(liveTargetPic), true);
+        assert.equal(fs.statSync(liveTargetPic).size, 1024);
+        assert.equal(fs.existsSync(unrelatedPCFile), true);
+      } finally {
+        await app.close();
+      }
+
+      // Clean stale default media copy too
+      const cleanStale = await executeDeepTempCacheCleanup({
+        cfg,
+        store,
+        mediaServer,
+        includeEncryptedTemp: false,
+        includeImportedDirs: true,
+      });
+      assert.equal(cleanStale.removed_redundant_dirs, 1);
+      assert.equal(fs.existsSync(path.join(cfg.dataDir, "WeChatFiles", wxid)), false);
+
+      // Reference mode source must NEVER be marked redundant
+      const refWxid = "wxid_ref_protect";
+      store.upsertAccountProfile({ wxid: refWxid, nickname: "RefUser", status: 0 });
+      const refSrcDir = path.join(root, "ref-backup", refWxid);
+      createSyntheticXbDb(path.join(refSrcDir, `${refWxid}.xb`), refWxid, [
+        { id: 1, session: "peer_r", speak: "peer_r", msg_type: 1, content: "ref", create_time: 1700000500 },
+      ]);
+      const refMedia = path.join(refSrcDir, "BackupFiles", "s_r", "media", "h2", "keep.jpg");
+      fs.mkdirSync(path.dirname(refMedia), { recursive: true });
+      fs.writeFileSync(refMedia, Buffer.alloc(512, 9));
+      await importWxBackupFolder(cfg, store, mediaServer, {
+        folderPath: refSrcDir,
+        mediaMode: "reference",
+      });
+      const refReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.equal(
+        (refReport.redundant_imported_dirs ?? []).some((d) => d.path === fs.realpathSync(refSrcDir)),
+        false
+      );
+      assert.equal(fs.existsSync(refMedia), true);
+    } finally {
+      store.close();
+    }
+  });
 });

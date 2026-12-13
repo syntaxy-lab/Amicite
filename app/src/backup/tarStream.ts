@@ -1,101 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import {
+  createTarHeader,
+  parseTarOctalOrBinarySize,
+  readTarCString,
+  TAR_BLOCK_SIZE,
+} from "../tar/tarHeader.js";
 
-export const TAR_BLOCK_SIZE = 512;
+export { createTarHeader, TAR_BLOCK_SIZE };
+
+export const DEFAULT_MAX_TAR_UNPACK_BYTES = 32 * 1024 * 1024 * 1024; // 32 GiB
+export const DEFAULT_MAX_TAR_ENTRIES = 250_000;
 const MAX_IMPORT_MANIFEST_BYTES = 16 * 1024 * 1024;
 const SMALL_TAR_ENTRY_LIMIT = 512 * 1024;
-
-function encodeOctal(value: number, length: number): Buffer {
-  const buf = Buffer.alloc(length, 0x30);
-  const oct = Math.max(0, Math.floor(value)).toString(8);
-  const maxDigits = length - 1;
-  const trimmed = oct.length > maxDigits ? oct.slice(-maxDigits) : oct;
-  buf.write(trimmed, maxDigits - trimmed.length, "ascii");
-  buf[length - 1] = 0;
-  return buf;
-}
-
-function encodeTarSize(size: number): Buffer {
-  // Standard ustar uses 11 octal digits (up to ~8 GiB). Above that, GNU base-256 handles arbitrary sizes.
-  if (size <= 0o77777777777) {
-    return encodeOctal(size, 12);
-  }
-  const buf = Buffer.alloc(12, 0);
-  buf[0] = 0x80;
-  let remaining = BigInt(Math.floor(size));
-  for (let i = 11; i >= 1; i -= 1) {
-    buf[i] = Number(remaining & 0xffn);
-    remaining >>= 8n;
-  }
-  return buf;
-}
-
-function splitTarPath(rawName: string): { name: string; prefix: string } {
-  const clean = rawName.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (Buffer.byteLength(clean, "utf8") <= 100) {
-    return { name: clean, prefix: "" };
-  }
-  const parts = clean.split("/");
-  let name = parts.pop() ?? clean;
-  while (parts.length > 0 && Buffer.byteLength(`${parts[parts.length - 1]}/${name}`, "utf8") <= 100) {
-    name = `${parts.pop()}/${name}`;
-  }
-  const prefix = parts.join("/");
-  if (Buffer.byteLength(name, "utf8") > 100 || Buffer.byteLength(prefix, "utf8") > 155) {
-    throw new Error(`归档文件路径过长，无法打包: ${rawName}`);
-  }
-  return { name, prefix };
-}
-
-/** Build a 512-byte POSIX USTAR header (with GNU base-256 size fallback >8 GiB). */
-export function createTarHeader(
-  entryPath: string,
-  size: number,
-  mtimeSec: number,
-  typeFlag = "0"
-): Buffer {
-  const header = Buffer.alloc(TAR_BLOCK_SIZE, 0);
-  const { name, prefix } = splitTarPath(entryPath);
-
-  header.write(name, 0, 100, "utf8");
-  encodeOctal(typeFlag === "5" ? 0o755 : 0o644, 8).copy(header, 100);
-  encodeOctal(0, 8).copy(header, 108);
-  encodeOctal(0, 8).copy(header, 116);
-  encodeTarSize(size).copy(header, 124);
-  encodeOctal(mtimeSec, 12).copy(header, 136);
-  // Checksum field filled with ASCII spaces prior to computing checksum
-  header.fill(0x20, 148, 156);
-  header.write(typeFlag, 156, 1, "ascii");
-  header.write("ustar\0", 257, 6, "ascii");
-  header.write("00", 263, 2, "ascii");
-  if (prefix) {
-    header.write(prefix, 345, 155, "utf8");
-  }
-
-  let sum = 0;
-  for (let i = 0; i < TAR_BLOCK_SIZE; i += 1) {
-    sum += header[i] ?? 0;
-  }
-  const chk = encodeOctal(sum, 7);
-  chk.copy(header, 148);
-  header[155] = 0x20;
-  return header;
-}
-
-function parseTarSize(buf: Buffer): number {
-  if (((buf[0] ?? 0) & 0x80) !== 0) {
-    let val = 0n;
-    for (let i = 1; i < 12; i += 1) {
-      val = (val << 8n) + BigInt(buf[i] ?? 0);
-    }
-    return Number(val);
-  }
-  const raw = buf.toString("ascii").replace(/\0.*$/, "").trim();
-  if (!raw) return 0;
-  const parsed = Number.parseInt(raw, 8);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
 
 function sanitizeArchiveEntryPath(rawPath: string): string | null {
   const normalized = path.posix.normalize(`/${rawPath.replace(/\\/g, "/")}`).replace(/^\/+/, "");
@@ -227,21 +145,46 @@ class TarChunkQueue {
   }
 }
 
-/** Stream-unpack a `.tar.gz` archive safely into `destDir` (and optional direct `media_cache/`). */
+export interface UnpackTarOptions {
+  directMediaCacheDir?: string;
+  maxTotalBytes?: number;
+  maxEntries?: number;
+  onProgress?: (info: { bytesRead: number; totalBytes: number; extractedFiles: number }) => void;
+}
+
+/**
+ * Stream-unpack a `.tar.gz` archive safely into `destDir` (and optional direct `media_cache/`)
+ * with decompression-bomb byte & entry circuit breakers and non-blocking async file writes.
+ */
 export async function unpackTarArchiveToDir(
   tarGzPath: string,
   destDir: string,
-  opts: {
-    directMediaCacheDir?: string;
-    onProgress?: (info: { bytesRead: number; totalBytes: number; extractedFiles: number }) => void;
-  } = {}
+  opts: UnpackTarOptions = {}
 ): Promise<{ directMediaRestored: number }> {
   const resolvedDestDir = path.resolve(destDir);
   const resolvedDirectMediaDir = opts.directMediaCacheDir
     ? path.resolve(opts.directMediaCacheDir)
     : "";
-  const totalBytes = fs.existsSync(tarGzPath) ? fs.statSync(tarGzPath).size : 0;
+  const maxTotalBytes =
+    typeof opts.maxTotalBytes === "number" && opts.maxTotalBytes > 0
+      ? opts.maxTotalBytes
+      : DEFAULT_MAX_TAR_UNPACK_BYTES;
+  const maxEntries =
+    typeof opts.maxEntries === "number" && opts.maxEntries > 0
+      ? opts.maxEntries
+      : DEFAULT_MAX_TAR_ENTRIES;
+
+  let totalBytes = 0;
+  try {
+    totalBytes = (await fs.promises.stat(tarGzPath)).size;
+  } catch {
+    totalBytes = 0;
+  }
+
   let bytesRead = 0;
+  let decompressedBytes = 0;
+  let extractedPayloadBytes = 0;
+  let entryCount = 0;
   let extractedFiles = 0;
   let lastProgressEmitAt = 0;
   const emitProgress = (force = false) => {
@@ -268,9 +211,9 @@ export async function unpackTarArchiveToDir(
   const unpacked = input.pipe(gunzip);
 
   const createdDirs = new Set<string>();
-  const ensureDir = (dirPath: string) => {
+  const ensureDirAsync = async (dirPath: string): Promise<void> => {
     if (createdDirs.has(dirPath)) return;
-    fs.mkdirSync(dirPath, { recursive: true });
+    await fs.promises.mkdir(dirPath, { recursive: true });
     createdDirs.add(dirPath);
   };
 
@@ -293,8 +236,12 @@ export async function unpackTarArchiveToDir(
       curSmallTargetPath = null;
       curSmallChunks = null;
       const data =
-        chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks);
-      fs.writeFileSync(target, data);
+        chunks.length === 0
+          ? Buffer.alloc(0)
+          : chunks.length === 1
+          ? (chunks[0] ?? Buffer.alloc(0))
+          : Buffer.concat(chunks);
+      await fs.promises.writeFile(target, data);
       extractedFiles += 1;
       if (curIsDirectMedia) {
         directMediaRestored += 1;
@@ -369,6 +316,12 @@ export async function unpackTarArchiveToDir(
     for await (const rawChunk of unpacked) {
       if (state === "done") continue;
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      decompressedBytes += chunk.length;
+      if (decompressedBytes > maxTotalBytes) {
+        throw new Error(
+          `归档解压总体积超出安全上限 (${Math.round(maxTotalBytes / (1024 * 1024))} MB)，已触发防炸弹熔断`
+        );
+      }
       queue.push(chunk);
 
       while (queue.available > 0) {
@@ -389,11 +342,25 @@ export async function unpackTarArchiveToDir(
             break;
           }
 
-          const rawName = hdr.toString("utf8", 0, 100).replace(/\0.*$/, "");
-          const rawPrefix = hdr.toString("utf8", 345, 500).replace(/\0.*$/, "");
+          entryCount += 1;
+          if (entryCount > maxEntries) {
+            throw new Error(`归档包含的文件条目数超出安全上限 (${maxEntries})，已中止解包`);
+          }
+
+          const rawName = readTarCString(hdr, 0, 100);
+          const rawPrefix = readTarCString(hdr, 345, 155);
           const joinedName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
           const typeFlag = hdr.toString("ascii", 156, 157);
-          const size = parseTarSize(hdr.subarray(124, 136));
+          const size = parseTarOctalOrBinarySize(hdr, 124, 12);
+          if (size < 0) {
+            throw new Error(`归档条目大小字段损坏: ${joinedName}`);
+          }
+          extractedPayloadBytes += size;
+          if (extractedPayloadBytes > maxTotalBytes) {
+            throw new Error(
+              `归档声明的文件总大小超出安全上限 (${Math.round(maxTotalBytes / (1024 * 1024))} MB)，已触发防炸弹熔断`
+            );
+          }
           remainingPad = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
 
           const safeRel = sanitizeArchiveEntryPath(joinedName);
@@ -418,7 +385,7 @@ export async function unpackTarArchiveToDir(
           if (resolvedDirectMediaDir && safeRel.startsWith("media_cache/")) {
             const mediaSubRel = safeRel.slice("media_cache/".length);
             if (!mediaSubRel) {
-              ensureDir(resolvedDirectMediaDir);
+              await ensureDirAsync(resolvedDirectMediaDir);
               state = "header";
               continue;
             }
@@ -430,11 +397,18 @@ export async function unpackTarArchiveToDir(
               throw new Error(`非法归档路径: ${joinedName}`);
             }
             if (typeFlag === "5") {
-              ensureDir(mediaTarget);
+              await ensureDirAsync(mediaTarget);
               state = "header";
               continue;
             }
-            if (fs.existsSync(mediaTarget)) {
+            let mediaExists = false;
+            try {
+              await fs.promises.access(mediaTarget);
+              mediaExists = true;
+            } catch {
+              mediaExists = false;
+            }
+            if (mediaExists) {
               curSkipBody = true;
               remainingBody = size;
               state = size > 0 ? "body" : remainingPad > 0 ? "pad" : "header";
@@ -446,15 +420,15 @@ export async function unpackTarArchiveToDir(
           }
 
           if (typeFlag === "5") {
-            ensureDir(targetPath);
+            await ensureDirAsync(targetPath);
             state = "header";
             continue;
           }
 
-          ensureDir(path.dirname(targetPath));
+          await ensureDirAsync(path.dirname(targetPath));
           remainingBody = size;
           if (remainingBody === 0) {
-            fs.writeFileSync(targetPath, Buffer.alloc(0));
+            await fs.promises.writeFile(targetPath, Buffer.alloc(0));
             extractedFiles += 1;
             if (curIsDirectMedia) {
               directMediaRestored += 1;

@@ -224,6 +224,8 @@ export const api = {
     includeMediaCache?: boolean;
     includeEncryptedTemp?: boolean;
     includeUnreferencedMigration?: boolean;
+    includeImportedDirs?: boolean;
+    cleanupImportedDirs?: string[];
   }) =>
     postJson<StorageTempCacheCleanupResponse>("/api/app/storage/temp_cache", {
       ...(opts?.includeMediaCache !== undefined
@@ -234,6 +236,12 @@ export const api = {
         : {}),
       ...(opts?.includeUnreferencedMigration !== undefined
         ? { include_unreferenced_migration: opts.includeUnreferencedMigration }
+        : {}),
+      ...(opts?.includeImportedDirs !== undefined
+        ? { include_imported_dirs: opts.includeImportedDirs }
+        : {}),
+      ...(opts?.cleanupImportedDirs !== undefined
+        ? { cleanup_imported_dirs: opts.cleanupImportedDirs }
         : {}),
     }),
 

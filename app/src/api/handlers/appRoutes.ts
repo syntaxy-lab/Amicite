@@ -133,6 +133,7 @@ export function createAppRoutes(
 
   const collectActiveUploadState = () => {
     const activeUploadWxids = new Set<string>();
+    const activeWxBackupImportWxids = new Set<string>();
     const protection = backupCoordinator.getActiveBackupProtectionState();
     for (const wxid of protection.activeWxids) {
       activeUploadWxids.add(wxid);
@@ -141,14 +142,18 @@ export function createAppRoutes(
       }
     }
     for (const u of store.listUsers()) {
-      if (backupCoordinator.getStatus(u.wxid).status === 1) {
+      const st = backupCoordinator.getStatus(u.wxid);
+      if (st.status === 1) {
         activeUploadWxids.add(u.wxid);
         for (const alias of store.getRemoteAliasesForCanonical(u.wxid)) {
           activeUploadWxids.add(alias);
         }
+        if (st.stage === "wxbackup_import") {
+          activeWxBackupImportWxids.add(u.wxid);
+        }
       }
     }
-    return { activeUploadWxids, protection };
+    return { activeUploadWxids, activeWxBackupImportWxids, protection };
   };
 
   return {
@@ -598,15 +603,36 @@ export function createAppRoutes(
     },
 
     "/api/app/storage/temp_cache": async (req, reply) => {
-      const { activeUploadWxids, protection } = collectActiveUploadState();
+      const { activeUploadWxids, activeWxBackupImportWxids, protection } = collectActiveUploadState();
 
       if (req.method === "POST") {
         if (!auth.ensureAdminAccess(req, reply)) return;
         const body = readBodyObject(req);
+        const includeMediaCache = Boolean(body.include_media_cache);
+        const includeEncryptedTemp =
+          body.include_encrypted_temp === undefined ? true : Boolean(body.include_encrypted_temp);
+        const includeUnreferencedMigration = Boolean(body.include_unreferenced_migration);
+        const includeImportedDirs = Boolean(body.include_imported_dirs);
+        const cleanupImportedDirs = Array.isArray(body.cleanup_imported_dirs)
+          ? body.cleanup_imported_dirs.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+          : undefined;
+        const redundantOnlyCleanup =
+          Boolean(cleanupImportedDirs && cleanupImportedDirs.length > 0) &&
+          !includeMediaCache &&
+          !includeEncryptedTemp &&
+          !includeUnreferencedMigration;
+
         const activeTaskUser = store.listUsers().find(
           (u) => backupCoordinator.getStatus(u.wxid).status === 1
         );
-        if (activeTaskUser || protection.busy) {
+        if (redundantOnlyCleanup) {
+          if (activeWxBackupImportWxids.size > 0) {
+            return reply.send({
+              code: API_CODE.BAD_PARAMS,
+              msg: "微备份目录正在导入中，请等待导入完成后再清理原目录",
+            });
+          }
+        } else if (activeTaskUser || protection.busy) {
           return reply.send({
             code: API_CODE.BAD_PARAMS,
             msg: protection.reason || "当前有备份或迁移任务正在执行，请等待完成后再清理缓存",
@@ -616,11 +642,13 @@ export function createAppRoutes(
           cfg,
           store,
           mediaServer,
-          includeMediaCache: Boolean(body.include_media_cache),
-          includeEncryptedTemp:
-            body.include_encrypted_temp === undefined ? true : Boolean(body.include_encrypted_temp),
-          includeUnreferencedMigration: Boolean(body.include_unreferenced_migration),
+          includeMediaCache,
+          includeEncryptedTemp,
+          includeUnreferencedMigration,
+          includeImportedDirs,
+          cleanupImportedDirs,
           activeUploadWxids,
+          activeWxBackupImportWxids,
         });
         return reply.send({
           code: API_CODE.OK,
@@ -637,6 +665,7 @@ export function createAppRoutes(
         mediaServer,
         force,
         activeUploadWxids,
+        activeWxBackupImportWxids,
       });
       return reply.send({
         code: API_CODE.OK,

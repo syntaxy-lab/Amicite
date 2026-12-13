@@ -1,14 +1,17 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { FastifyReply, FastifyRequest } from "fastify";
 import { decode as decodeSilkPcm } from "silk-wasm";
-import type { FileMessageMeta } from "../db/types.js";
+import type { FileMessageMeta } from "../domain/entities.js";
+import type {
+  HttpByteStreamRequest,
+  HttpByteStreamResponder,
+} from "../domain/httpStream.js";
+import { normalizeWxBackupMediaUrl } from "../shared/mediaPath.js";
+import { runFfmpegToAtomicTarget } from "./ffmpegRunner.js";
 import { buildContentDisposition } from "./filePreview.js";
-import { normalizeWxBackupMediaUrl } from "./mediaPath.js";
 import { isCacheableMediaPath, sendFileWithRange } from "./mediaServer.js";
 import { detectWxenPayloadOffsetAsync, isWxenFileAsync } from "./wxenFormat.js";
 
@@ -104,9 +107,6 @@ const CODEC_FORMAT_META: Record<
   webm: { format: "webm", mime: "audio/webm" },
 };
 
-/**
- * Wrap mono 16-bit signed little-endian PCM frames into a standard RIFF/WAV buffer.
- */
 export function buildWavBufferFromPcmS16le(
   pcm: Uint8Array,
   sampleRate = SILK_SAMPLE_RATE
@@ -118,8 +118,8 @@ export function buildWavBufferFromPcmS16le(
   header.write("WAVE", 8, "ascii");
   header.write("fmt ", 12, "ascii");
   header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
   header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(sampleRate * 2, 28);
   header.writeUInt16LE(2, 32);
@@ -129,9 +129,6 @@ export function buildWavBufferFromPcmS16le(
   return Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]);
 }
 
-/**
- * Sniff the actual audio codec from raw file header bytes (ignoring misleading `.aud` extensions).
- */
 export function sniffVoiceCodecFromBuffer(
   buf: Buffer,
   hintExt = ""
@@ -215,9 +212,6 @@ async function sniffVoiceCodecFromFile(
   }
 }
 
-/**
- * Decode a raw SILK v3 stream (with or without leading `0x02` byte) into a 24 kHz mono WAV buffer.
- */
 export async function decodeSilkBufferToWav(
   silkBuf: Buffer
 ): Promise<{ wavBuffer: Buffer; durationSec: number }> {
@@ -229,7 +223,7 @@ export async function decodeSilkBufferToWav(
   const wavBuffer = buildWavBufferFromPcmS16le(decoded.data, SILK_SAMPLE_RATE);
   const durationSec = Math.max(
     1,
-    Math.round((decoded.duration > 0 ? decoded.duration : (decoded.data.byteLength / 48)) / 1000)
+    Math.round((decoded.duration > 0 ? decoded.duration : decoded.data.byteLength / 48) / 1000)
   );
   return { wavBuffer, durationSec };
 }
@@ -296,75 +290,25 @@ async function materializeOffsetSlice(
 }
 
 function runFfmpegVoiceToWav(inputPath: string, outputPath: string): Promise<void> {
-  const ffmpegBin = process.env.WX_FFMPEG_PATH?.trim() || "ffmpeg";
-  const dir = path.dirname(outputPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `${path.basename(outputPath, ".wav")}.tmp.${process.pid}.${Date.now()}.wav`
-  );
-
-  const args = [
-    "-y",
-    "-i",
-    inputPath,
-    "-vn",
-    "-ar",
-    String(SILK_SAMPLE_RATE),
-    "-ac",
-    "1",
-    "-f",
-    "wav",
-    tmpPath,
-  ];
-
-  return new Promise<void>((resolve, reject) => {
-    const child = spawn(ffmpegBin, args, {
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-
-    let stderrTail = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrTail += chunk.toString("utf8");
-      if (stderrTail.length > 4096) {
-        stderrTail = stderrTail.slice(-4096);
-      }
-    });
-
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      fs.rmSync(tmpPath, { force: true });
-      reject(new Error(`ffmpeg 语音转码超时（>${Math.round(TRANSCODE_TIMEOUT_MS / 1000)}s）`));
-    }, TRANSCODE_TIMEOUT_MS);
-
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      fs.rmSync(tmpPath, { force: true });
-      reject(new Error(`启动 ffmpeg 失败: ${err.message}`));
-    });
-
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        fs.rmSync(tmpPath, { force: true });
-        const detail = stderrTail.trim().split("\n").slice(-3).join(" | ");
-        reject(new Error(`ffmpeg 语音转码失败 (exit=${code ?? -1})${detail ? `: ${detail}` : ""}`));
-        return;
-      }
-      try {
-        const st = fs.statSync(tmpPath);
-        if (!st.isFile() || st.size <= 44) {
-          fs.rmSync(tmpPath, { force: true });
-          reject(new Error("ffmpeg 未生成有效的输出音频文件"));
-          return;
-        }
-        fs.renameSync(tmpPath, outputPath);
-        resolve();
-      } catch (err) {
-        fs.rmSync(tmpPath, { force: true });
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+  return runFfmpegToAtomicTarget({
+    outputPath,
+    outputExt: "wav",
+    timeoutMs: TRANSCODE_TIMEOUT_MS,
+    label: "语音",
+    minValidBytes: 45,
+    buildArgs: (tmpPath) => [
+      "-y",
+      "-i",
+      inputPath,
+      "-vn",
+      "-ar",
+      String(SILK_SAMPLE_RATE),
+      "-ac",
+      "1",
+      "-f",
+      "wav",
+      tmpPath,
+    ],
   });
 }
 
@@ -635,7 +579,6 @@ async function resolvePlayableVoice(ctx: VoiceResolutionContext): Promise<Resolv
     };
   }
 
-  // SILK / AMR / forced / unknown container -> decode or transcode to 24kHz mono WAV
   const cacheKey = crypto
     .createHash("sha256")
     .update(`${matchedUrl || sourcePath}:${srcStat.size}:${sourceOffset}:wav`)
@@ -714,9 +657,6 @@ async function resolvePlayableVoice(ctx: VoiceResolutionContext): Promise<Resolv
   };
 }
 
-/**
- * Resolve, unwrap, and decode a WeChat voice message into a browser-playable audio descriptor.
- */
 export async function preparePlayableVoice(
   ctx: VoiceResolutionContext
 ): Promise<VoiceConvertPayload> {
@@ -740,30 +680,45 @@ export async function preparePlayableVoice(
   };
 }
 
-/**
- * Stream the decoded/playable audio file (or raw download when `forceDownload` is true)
- * with HTTP 206 byte-range support.
- */
 export async function serveResolvedVoiceRaw(
-  req: FastifyRequest,
-  reply: FastifyReply,
+  req: HttpByteStreamRequest,
+  reply: HttpByteStreamResponder,
   ctx: VoiceResolutionContext & { forceDownload?: boolean }
 ): Promise<boolean> {
   const resolved = await resolvePlayableVoice(ctx);
   if (!resolved.available) {
-    reply.code(404).send({
+    const detail = resolved.unavailableReason || "离线归档未包含可播放的音频文件";
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:voice-not-found",
+      title: "音频文件不可用",
+      status: 404,
+      detail,
+      error_code: "VOICE_NOT_FOUND",
       code: 404,
-      msg: resolved.unavailableReason || "离线归档未包含可播放的音频文件",
+      msg: detail,
     });
     return false;
   }
 
   if (resolved.externalUrl) {
-    return reply.redirect(resolved.externalUrl);
+    reply.redirect(resolved.externalUrl);
+    return true;
   }
 
   if (!resolved.filePath) {
-    reply.code(404).send({ code: 404, msg: "音频文件读取失败" });
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:voice-read-failed",
+      title: "音频文件读取失败",
+      status: 404,
+      detail: "音频文件读取失败",
+      error_code: "VOICE_READ_FAILED",
+      code: 404,
+      msg: "音频文件读取失败",
+    });
     return false;
   }
 
@@ -781,7 +736,17 @@ export async function serveResolvedVoiceRaw(
     }
   );
   if (!ok) {
-    reply.code(404).send({ code: 404, msg: "音频实体文件读取失败" });
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:voice-read-failed",
+      title: "音频实体读取失败",
+      status: 404,
+      detail: "音频实体文件读取失败",
+      error_code: "VOICE_READ_FAILED",
+      code: 404,
+      msg: "音频实体文件读取失败",
+    });
     return false;
   }
   return true;

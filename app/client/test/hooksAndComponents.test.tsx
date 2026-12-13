@@ -2151,4 +2151,201 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       api.getBackupStatus = origGetBackupStatus;
     }
   });
+
+  it("StorageCacheBanner surfaces redundant imported dirs and confirms deletion via AlertDialog", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    const origCleanupTempCache = api.cleanupTempCache;
+    const cleanupCalls: Array<Record<string, unknown>> = [];
+
+    api.getTempCacheStats = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 500 * 1024 ** 3,
+      disk_total_bytes: 1024 ** 4,
+      disk_low_space: false,
+      active_upload: false,
+      has_unsynced_xb: false,
+      cleanable_unreferenced_bytes: 0,
+      redundant_imported_bytes: 80 * 1024 ** 3,
+      redundant_disk_freeable_bytes: 900 * 1024 ** 2,
+      redundant_imported_dirs: [
+        {
+          path: "/vol1/1000/Wechat/wxid_wpmp5zoekljn22",
+          wxid: "canon_1",
+          raw_wxid: "wxid_wpmp5zoekljn22",
+          kind: "imported_wxbackup",
+          logical_bytes: 80 * 1024 ** 3,
+          disk_freeable_bytes: 900 * 1024 ** 2,
+          file_count: 1200,
+          has_xb: true,
+          has_search_index: true,
+          all_hardlinked: false,
+        },
+      ],
+      encrypted_temp_bytes: 0,
+      encrypted_temp_files: 0,
+      aborted_unreferenced_bytes: 0,
+      aborted_unreferenced_files: 0,
+      update_staging_bytes: 0,
+      media_cache_bytes: 0,
+      reclaimable_bytes: 0,
+      scanned_roots: ["/vol1/1000/Wechat"],
+      detected_dirs: [],
+    });
+
+    api.cleanupTempCache = async (opts) => {
+      cleanupCalls.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        disk_free_bytes: 501 * 1024 ** 3,
+        disk_total_bytes: 1024 ** 4,
+        disk_low_space: false,
+        has_unsynced_xb: false,
+        cleanable_unreferenced_bytes: 0,
+        redundant_imported_bytes: 0,
+        redundant_disk_freeable_bytes: 0,
+        redundant_imported_dirs: [],
+        encrypted_temp_bytes: 0,
+        encrypted_temp_files: 0,
+        aborted_unreferenced_bytes: 0,
+        aborted_unreferenced_files: 0,
+        update_staging_bytes: 0,
+        media_cache_bytes: 0,
+        reclaimable_bytes: 0,
+        scanned_roots: ["/vol1/1000/Wechat"],
+        detected_dirs: [],
+        deleted_files: 1200,
+        unlinked_bytes: 900 * 1024 ** 2,
+        actual_disk_freed_bytes: 900 * 1024 ** 2,
+        protocol_restarted: false,
+        readonly_blocked: false,
+        removed_redundant_dirs: 1,
+        removed_redundant_logical_bytes: 80 * 1024 ** 3,
+      };
+    };
+
+    try {
+      const { getByRole, getByText, queryByRole } = render(
+        <TooltipProvider>
+          <StorageCacheBanner variant="banner" onReviewMigration={() => undefined} />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText(/检测到 1 个已完整导入的原备份 \/ 冗余目录/));
+        assert.ok(getByRole("button", { name: /一键清理冗余目录/ }));
+      });
+
+      fireEvent.click(getByRole("button", { name: /一键清理冗余目录/ }));
+
+      await waitFor(() => {
+        assert.ok(getByText("确认删除已归档的冗余目录？"));
+        assert.ok(getByRole("button", { name: /确认删除冗余目录/ }));
+      });
+
+      fireEvent.click(getByRole("button", { name: /确认删除冗余目录/ }));
+
+      await waitFor(() => {
+        assert.equal(cleanupCalls.length, 1);
+        assert.deepEqual(cleanupCalls[0]?.cleanupImportedDirs, [
+          "/vol1/1000/Wechat/wxid_wpmp5zoekljn22",
+        ]);
+        assert.equal(queryByRole("button", { name: /一键清理冗余目录/ }), null);
+      });
+    } finally {
+      api.getTempCacheStats = origGetTempCacheStats;
+      api.cleanupTempCache = origCleanupTempCache;
+    }
+  });
+
+  it("ImportArchiveDialog detects cleanable redundant source folder after scanning/importing copy mode", async () => {
+    const origScan = api.scanWxBackupFolder;
+    const origGetTempCacheStats = api.getTempCacheStats;
+
+    api.scanWxBackupFolder = async (folderPath: string) => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      folder_path: folderPath,
+      accounts: [
+        {
+          wxid: "wxid_wpmp5zoekljn22",
+          nickname: "John Tao",
+          xb_path: `${folderPath}/wxid_wpmp5zoekljn22/wxid_wpmp5zoekljn22.xb`,
+          account_dir: `${folderPath}/wxid_wpmp5zoekljn22`,
+          media_root_dir: folderPath,
+          sessions_count: 934,
+          friends_count: 100,
+          groups_count: 20,
+          messages_count: 857582,
+          first_msg_time: 1654251975,
+          last_msg_time: 1795452284,
+          estimated_size_bytes: 80 * 1024 ** 3,
+          has_backup_media: true,
+          has_migration_media: true,
+          already_exists: true,
+          existing_messages: 869303,
+        },
+      ],
+      hints: [],
+    });
+
+    api.getTempCacheStats = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 500 * 1024 ** 3,
+      disk_total_bytes: 1024 ** 4,
+      disk_low_space: false,
+      has_unsynced_xb: false,
+      cleanable_unreferenced_bytes: 0,
+      redundant_imported_bytes: 80 * 1024 ** 3,
+      redundant_disk_freeable_bytes: 900 * 1024 ** 2,
+      redundant_imported_dirs: [
+        {
+          path: "/vol1/1000/Wechat/wxid_wpmp5zoekljn22",
+          wxid: "canon_1",
+          raw_wxid: "wxid_wpmp5zoekljn22",
+          kind: "imported_wxbackup",
+          logical_bytes: 80 * 1024 ** 3,
+          disk_freeable_bytes: 900 * 1024 ** 2,
+          file_count: 1200,
+          has_xb: true,
+          has_search_index: true,
+          all_hardlinked: false,
+        },
+      ],
+      encrypted_temp_bytes: 0,
+      encrypted_temp_files: 0,
+      aborted_unreferenced_bytes: 0,
+      aborted_unreferenced_files: 0,
+      update_staging_bytes: 0,
+      media_cache_bytes: 0,
+      reclaimable_bytes: 0,
+      scanned_roots: ["/vol1/1000/Wechat"],
+      detected_dirs: [],
+    });
+
+    try {
+      const { getByRole, getByText } = render(
+        <TooltipProvider>
+          <ImportArchiveDialog
+            open={true}
+            accounts={[]}
+            initialFolderPath="/vol1/1000/Wechat"
+            autoScanOnOpen={true}
+            onOpenChange={() => undefined}
+            onImported={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("已识别可清理的原微备份目录"));
+        assert.ok(getByRole("button", { name: /一键删除原备份目录/ }));
+      });
+    } finally {
+      api.scanWxBackupFolder = origScan;
+      api.getTempCacheStats = origGetTempCacheStats;
+    }
+  });
 });

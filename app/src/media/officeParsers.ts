@@ -1,5 +1,6 @@
 import {
   extractZipEntryBuffer,
+  extractZipEntryBufferAsync,
   type InternalZipEntry,
   normalizeZipPath,
   parseZipDirectory,
@@ -67,9 +68,6 @@ function getXmlAttr(attrs: string, name: string): string | undefined {
   return decodeXmlEntities(m[1] ?? m[2] ?? "");
 }
 
-/**
- * 智能识别文本编码：支持 BOM、UTF-8 (带流式边界保护，避免截断时切分中文字符) 及 GB18030 自动回退。
- */
 export function decodeTextSmart(
   buf: Buffer,
   truncated = false
@@ -161,21 +159,7 @@ function detectWordHeadingLevel(styleVal?: string, outlineLvl?: string): 1 | 2 |
   return undefined;
 }
 
-/**
- * 解析 .docx 内部 word/document.xml，提取结构化标题、段落与表格。
- */
-export function parseDocxBuffer(buf: Buffer): { blocks: DocxPreviewBlock[]; truncated: boolean } {
-  const zip = parseZipDirectory(buf);
-  if (!zip) throw new Error("无效的 DOCX/ZIP 文件结构");
-  const docEntry =
-    zip.byName.get("word/document.xml") ??
-    zip.entries.find((e) => e.name.toLowerCase() === "word/document.xml");
-  if (!docEntry) throw new Error("DOCX 中未找到 word/document.xml");
-
-  const docBuf = extractZipEntryBuffer(buf, docEntry);
-  if (!docBuf) throw new Error("DOCX 正文解压失败");
-  const xml = docBuf.toString("utf8");
-
+function parseDocxXml(xml: string): { blocks: DocxPreviewBlock[]; truncated: boolean } {
   const blocks: DocxPreviewBlock[] = [];
   let truncated = false;
   let tblDepth = 0;
@@ -320,6 +304,32 @@ export function parseDocxBuffer(buf: Buffer): { blocks: DocxPreviewBlock[]; trun
   return { blocks, truncated };
 }
 
+export function parseDocxBuffer(buf: Buffer): { blocks: DocxPreviewBlock[]; truncated: boolean } {
+  const zip = parseZipDirectory(buf);
+  if (!zip) throw new Error("无效的 DOCX/ZIP 文件结构");
+  const docEntry =
+    zip.byName.get("word/document.xml") ??
+    zip.entries.find((e) => e.name.toLowerCase() === "word/document.xml");
+  if (!docEntry) throw new Error("DOCX 中未找到 word/document.xml");
+  const docBuf = extractZipEntryBuffer(buf, docEntry);
+  if (!docBuf) throw new Error("DOCX 正文解压失败");
+  return parseDocxXml(docBuf.toString("utf8"));
+}
+
+export async function parseDocxBufferAsync(
+  buf: Buffer
+): Promise<{ blocks: DocxPreviewBlock[]; truncated: boolean }> {
+  const zip = parseZipDirectory(buf);
+  if (!zip) throw new Error("无效的 DOCX/ZIP 文件结构");
+  const docEntry =
+    zip.byName.get("word/document.xml") ??
+    zip.entries.find((e) => e.name.toLowerCase() === "word/document.xml");
+  if (!docEntry) throw new Error("DOCX 中未找到 word/document.xml");
+  const docBuf = await extractZipEntryBufferAsync(buf, docEntry);
+  if (!docBuf) throw new Error("DOCX 正文解压失败");
+  return parseDocxXml(docBuf.toString("utf8"));
+}
+
 function parseSharedStringsXml(xml: string): string[] {
   const strings: string[] = [];
   const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/gi;
@@ -387,7 +397,10 @@ function parseWorksheetXml(xml: string, sharedStrings: string[]): SpreadsheetPre
         const rawVal = vMatch ? decodeXmlEntities(vMatch[1] ?? "") : "";
         if (cellType === "s") {
           const idx = Number.parseInt(rawVal, 10);
-          value = Number.isFinite(idx) && idx >= 0 && idx < sharedStrings.length ? (sharedStrings[idx] ?? "") : "";
+          value =
+            Number.isFinite(idx) && idx >= 0 && idx < sharedStrings.length
+              ? (sharedStrings[idx] ?? "")
+              : "";
         } else if (cellType === "b") {
           value = rawVal === "1" ? "TRUE" : rawVal === "0" ? "FALSE" : rawVal;
         } else {
@@ -429,55 +442,36 @@ function parseWorksheetXml(xml: string, sharedStrings: string[]): SpreadsheetPre
   };
 }
 
-/**
- * 解析 .xlsx 工作簿与各工作表单元格内容。
- */
-export function parseXlsxBuffer(buf: Buffer): SpreadsheetPreviewSheet[] {
-  const zip = parseZipDirectory(buf);
-  if (!zip) throw new Error("无效的 XLSX/ZIP 文件结构");
-
-  const sharedEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/sharedstrings.xml");
-  let sharedStrings: string[] = [];
-  if (sharedEntry) {
-    const ssBuf = extractZipEntryBuffer(buf, sharedEntry);
-    if (ssBuf) sharedStrings = parseSharedStringsXml(ssBuf.toString("utf8"));
-  }
-
+function resolveWorkbookSheetTargets(
+  zip: NonNullable<ReturnType<typeof parseZipDirectory>>,
+  relsXml: string | null,
+  wbXml: string | null
+): Array<{ name: string; entryName: string }> {
   const relMap = new Map<string, string>();
-  const relsEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/_rels/workbook.xml.rels");
-  if (relsEntry) {
-    const relsBuf = extractZipEntryBuffer(buf, relsEntry);
-    if (relsBuf) {
-      const relsXml = relsBuf.toString("utf8");
-      const relRe = /<Relationship\b([^>]+)\/?>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = relRe.exec(relsXml)) !== null) {
-        const relAttrs = m[1] ?? "";
-        const id = getXmlAttr(relAttrs, "Id");
-        const target = getXmlAttr(relAttrs, "Target");
-        if (id && target) {
-          relMap.set(id, normalizeZipPath(target, "xl"));
-        }
+  if (relsXml) {
+    const relRe = /<Relationship\b([^>]+)\/?>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = relRe.exec(relsXml)) !== null) {
+      const relAttrs = m[1] ?? "";
+      const id = getXmlAttr(relAttrs, "Id");
+      const target = getXmlAttr(relAttrs, "Target");
+      if (id && target) {
+        relMap.set(id, normalizeZipPath(target, "xl"));
       }
     }
   }
 
   const sheetsToRead: Array<{ name: string; entryName: string }> = [];
-  const wbEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/workbook.xml");
-  if (wbEntry) {
-    const wbBuf = extractZipEntryBuffer(buf, wbEntry);
-    if (wbBuf) {
-      const wbXml = wbBuf.toString("utf8");
-      const sheetRe = /<sheet\b([^>]+)\/?>/gi;
-      let sm: RegExpExecArray | null;
-      while ((sm = sheetRe.exec(wbXml)) !== null) {
-        const attrs = sm[1] ?? "";
-        const name = getXmlAttr(attrs, "name") || `Sheet${sheetsToRead.length + 1}`;
-        const rid = getXmlAttr(attrs, "r:id") || getXmlAttr(attrs, "id");
-        const resolved = rid ? relMap.get(rid) : undefined;
-        if (resolved) {
-          sheetsToRead.push({ name, entryName: resolved });
-        }
+  if (wbXml) {
+    const sheetRe = /<sheet\b([^>]+)\/?>/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = sheetRe.exec(wbXml)) !== null) {
+      const attrs = sm[1] ?? "";
+      const name = getXmlAttr(attrs, "name") || `Sheet${sheetsToRead.length + 1}`;
+      const rid = getXmlAttr(attrs, "r:id") || getXmlAttr(attrs, "id");
+      const resolved = rid ? relMap.get(rid) : undefined;
+      if (resolved) {
+        sheetsToRead.push({ name, entryName: resolved });
       }
     }
   }
@@ -495,13 +489,75 @@ export function parseXlsxBuffer(buf: Buffer): SpreadsheetPreviewSheet[] {
     });
   }
 
+  return sheetsToRead.slice(0, MAX_XLSX_SHEETS);
+}
+
+export function parseXlsxBuffer(buf: Buffer): SpreadsheetPreviewSheet[] {
+  const zip = parseZipDirectory(buf);
+  if (!zip) throw new Error("无效的 XLSX/ZIP 文件结构");
+
+  const sharedEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/sharedstrings.xml");
+  let sharedStrings: string[] = [];
+  if (sharedEntry) {
+    const ssBuf = extractZipEntryBuffer(buf, sharedEntry);
+    if (ssBuf) sharedStrings = parseSharedStringsXml(ssBuf.toString("utf8"));
+  }
+
+  const relsEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/_rels/workbook.xml.rels");
+  const relsXml = relsEntry ? (extractZipEntryBuffer(buf, relsEntry)?.toString("utf8") ?? null) : null;
+
+  const wbEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/workbook.xml");
+  const wbXml = wbEntry ? (extractZipEntryBuffer(buf, wbEntry)?.toString("utf8") ?? null) : null;
+
+  const sheetsToRead = resolveWorkbookSheetTargets(zip, relsXml, wbXml);
   const result: SpreadsheetPreviewSheet[] = [];
-  for (const item of sheetsToRead.slice(0, MAX_XLSX_SHEETS)) {
+  for (const item of sheetsToRead) {
     const entry =
       zip.byName.get(item.entryName) ??
       zip.entries.find((e) => e.name.toLowerCase() === item.entryName.toLowerCase());
     if (!entry) continue;
     const sheetBuf = extractZipEntryBuffer(buf, entry);
+    if (!sheetBuf) continue;
+    const parsed = parseWorksheetXml(sheetBuf.toString("utf8"), sharedStrings);
+    parsed.name = item.name;
+    result.push(parsed);
+  }
+
+  if (result.length === 0) {
+    throw new Error("XLSX 中未找到可读取的工作表");
+  }
+  return result;
+}
+
+export async function parseXlsxBufferAsync(buf: Buffer): Promise<SpreadsheetPreviewSheet[]> {
+  const zip = parseZipDirectory(buf);
+  if (!zip) throw new Error("无效的 XLSX/ZIP 文件结构");
+
+  const sharedEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/sharedstrings.xml");
+  let sharedStrings: string[] = [];
+  if (sharedEntry) {
+    const ssBuf = await extractZipEntryBufferAsync(buf, sharedEntry);
+    if (ssBuf) sharedStrings = parseSharedStringsXml(ssBuf.toString("utf8"));
+  }
+
+  const relsEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/_rels/workbook.xml.rels");
+  const relsXml = relsEntry
+    ? ((await extractZipEntryBufferAsync(buf, relsEntry))?.toString("utf8") ?? null)
+    : null;
+
+  const wbEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/workbook.xml");
+  const wbXml = wbEntry
+    ? ((await extractZipEntryBufferAsync(buf, wbEntry))?.toString("utf8") ?? null)
+    : null;
+
+  const sheetsToRead = resolveWorkbookSheetTargets(zip, relsXml, wbXml);
+  const result: SpreadsheetPreviewSheet[] = [];
+  for (const item of sheetsToRead) {
+    const entry =
+      zip.byName.get(item.entryName) ??
+      zip.entries.find((e) => e.name.toLowerCase() === item.entryName.toLowerCase());
+    if (!entry) continue;
+    const sheetBuf = await extractZipEntryBufferAsync(buf, entry);
     if (!sheetBuf) continue;
     const parsed = parseWorksheetXml(sheetBuf.toString("utf8"), sharedStrings);
     parsed.name = item.name;
@@ -532,9 +588,56 @@ function extractDrawingParagraphs(fragment: string): string[] {
   return paras;
 }
 
-/**
- * 按页顺序解析 .pptx 幻灯片标题、文本段落与表格内容。
- */
+function parseSlideXml(xml: string, index: number): PptxPreviewSlide {
+  let title = "";
+  const paragraphs: string[] = [];
+  const spRe = /<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/gi;
+  let sm: RegExpExecArray | null;
+  while ((sm = spRe.exec(xml)) !== null) {
+    const spBody = sm[1] ?? "";
+    const phMatch = /<p:ph\b([^>]*)/i.exec(spBody);
+    const phType = phMatch ? (getXmlAttr(phMatch[1] ?? "", "type") ?? "").toLowerCase() : "";
+    const spParas = extractDrawingParagraphs(spBody);
+    if (spParas.length === 0) continue;
+
+    if (!title && (phType === "title" || phType === "ctrtitle")) {
+      title = spParas.join(" ");
+    } else {
+      paragraphs.push(...spParas);
+    }
+  }
+
+  const tables: string[][][] = [];
+  const tblRe = /<a:tbl\b[^>]*>([\s\S]*?)<\/a:tbl>/gi;
+  let tm: RegExpExecArray | null;
+  while ((tm = tblRe.exec(xml)) !== null) {
+    const tableRows: string[][] = [];
+    const trRe = /<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/gi;
+    let trm: RegExpExecArray | null;
+    while ((trm = trRe.exec(tm[1] ?? "")) !== null) {
+      const rowCells: string[] = [];
+      const tcRe = /<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/gi;
+      let tcm: RegExpExecArray | null;
+      while ((tcm = tcRe.exec(trm[1] ?? "")) !== null) {
+        rowCells.push(extractDrawingParagraphs(tcm[1] ?? "").join("\n"));
+      }
+      if (rowCells.length > 0) tableRows.push(rowCells);
+    }
+    if (tableRows.length > 0) tables.push(tableRows);
+  }
+
+  if (!title && paragraphs.length > 0) {
+    title = paragraphs.shift() ?? "";
+  }
+
+  return {
+    index,
+    title: title || `第 ${index} 页`,
+    paragraphs,
+    tables,
+  };
+}
+
 export function parsePptxBuffer(buf: Buffer): PptxPreviewSlide[] {
   const zip = parseZipDirectory(buf);
   if (!zip) throw new Error("无效的 PPTX/ZIP 文件结构");
@@ -555,63 +658,38 @@ export function parsePptxBuffer(buf: Buffer): PptxPreviewSlide[] {
   for (const { entry, index } of slideEntries.slice(0, MAX_PPTX_SLIDES)) {
     const slideBuf = extractZipEntryBuffer(buf, entry);
     if (!slideBuf) continue;
-    const xml = slideBuf.toString("utf8");
-
-    let title = "";
-    const paragraphs: string[] = [];
-    const spRe = /<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/gi;
-    let sm: RegExpExecArray | null;
-    while ((sm = spRe.exec(xml)) !== null) {
-      const spBody = sm[1] ?? "";
-      const phMatch = /<p:ph\b([^>]*)/i.exec(spBody);
-      const phType = phMatch ? (getXmlAttr(phMatch[1] ?? "", "type") ?? "").toLowerCase() : "";
-      const spParas = extractDrawingParagraphs(spBody);
-      if (spParas.length === 0) continue;
-
-      if (!title && (phType === "title" || phType === "ctrtitle")) {
-        title = spParas.join(" ");
-      } else {
-        paragraphs.push(...spParas);
-      }
-    }
-
-    const tables: string[][][] = [];
-    const tblRe = /<a:tbl\b[^>]*>([\s\S]*?)<\/a:tbl>/gi;
-    let tm: RegExpExecArray | null;
-    while ((tm = tblRe.exec(xml)) !== null) {
-      const tableRows: string[][] = [];
-      const trRe = /<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/gi;
-      let trm: RegExpExecArray | null;
-      while ((trm = trRe.exec(tm[1] ?? "")) !== null) {
-        const rowCells: string[] = [];
-        const tcRe = /<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/gi;
-        let tcm: RegExpExecArray | null;
-        while ((tcm = tcRe.exec(trm[1] ?? "")) !== null) {
-          rowCells.push(extractDrawingParagraphs(tcm[1] ?? "").join("\n"));
-        }
-        if (rowCells.length > 0) tableRows.push(rowCells);
-      }
-      if (tableRows.length > 0) tables.push(tableRows);
-    }
-
-    if (!title && paragraphs.length > 0) {
-      title = paragraphs.shift() ?? "";
-    }
-
-    slides.push({
-      index,
-      title: title || `第 ${index} 页`,
-      paragraphs,
-      tables,
-    });
+    slides.push(parseSlideXml(slideBuf.toString("utf8"), index));
   }
 
   return slides;
 }
 
-/**
- * 解析 CSV / TSV 表格文本（RFC-4180 引号转义）。
- */
+export async function parsePptxBufferAsync(buf: Buffer): Promise<PptxPreviewSlide[]> {
+  const zip = parseZipDirectory(buf);
+  if (!zip) throw new Error("无效的 PPTX/ZIP 文件结构");
+
+  const slideEntries = zip.entries
+    .map((e) => {
+      const m = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(e.name);
+      return m ? { entry: e, index: Number.parseInt(m[1] ?? "0", 10) } : null;
+    })
+    .filter((v): v is { entry: InternalZipEntry; index: number } => Boolean(v))
+    .sort((a, b) => a.index - b.index);
+
+  if (slideEntries.length === 0) {
+    throw new Error("PPTX 中未找到幻灯片页面");
+  }
+
+  const slides: PptxPreviewSlide[] = [];
+  for (const { entry, index } of slideEntries.slice(0, MAX_PPTX_SLIDES)) {
+    const slideBuf = await extractZipEntryBufferAsync(buf, entry);
+    if (!slideBuf) continue;
+    slides.push(parseSlideXml(slideBuf.toString("utf8"), index));
+  }
+
+  return slides;
+}
+
 export function parseDelimitedText(
   text: string,
   forcedDelimiter?: string

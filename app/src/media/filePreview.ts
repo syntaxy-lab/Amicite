@@ -1,18 +1,24 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { FastifyReply, FastifyRequest } from "fastify";
-import type { FileMessageMeta } from "../db/types.js";
+import type { FileMessageMeta } from "../domain/entities.js";
+import type {
+  HttpByteStreamRequest,
+  HttpByteStreamResponder,
+} from "../domain/httpStream.js";
 import { isCacheableMediaPath, sendFileWithRange } from "./mediaServer.js";
-import { isWxenFileSync } from "./wxenFormat.js";
+import { isWxenFileAsync, isWxenFileSync } from "./wxenFormat.js";
 import {
   decodeTextSmart,
   decodeXmlEntities,
   type DocxPreviewBlock,
   parseDelimitedText,
   parseDocxBuffer,
+  parseDocxBufferAsync,
   parsePptxBuffer,
+  parsePptxBufferAsync,
   parseXlsxBuffer,
+  parseXlsxBufferAsync,
   type PptxPreviewSlide,
   type SpreadsheetPreviewSheet,
 } from "./officeParsers.js";
@@ -20,6 +26,7 @@ import {
   type InternalZipEntry,
   type ParsedZipArchive,
   extractZipEntryBuffer,
+  extractZipEntryBufferAsync,
   isZipBuffer,
   normalizeZipPath,
   parseZipDirectory,
@@ -30,13 +37,17 @@ export {
   decodeXmlEntities,
   type DocxPreviewBlock,
   extractZipEntryBuffer,
+  extractZipEntryBufferAsync,
   type InternalZipEntry,
   isZipBuffer,
   normalizeZipPath,
   parseDelimitedText,
   parseDocxBuffer,
+  parseDocxBufferAsync,
   parsePptxBuffer,
+  parsePptxBufferAsync,
   parseXlsxBuffer,
+  parseXlsxBufferAsync,
   parseZipDirectory,
   type ParsedZipArchive,
   type PptxPreviewSlide,
@@ -298,21 +309,67 @@ function resolveCachedFilePath(mediaCacheDir: string | undefined, mediaUrl: stri
   return null;
 }
 
-function readLocalFileSlice(
+async function resolveLocalShareFilePathAsync(
+  localMediaDir: string | undefined,
+  mediaUrl: string
+): Promise<string | null> {
+  if (!localMediaDir || !mediaUrl) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(mediaUrl.split("?")[0] ?? "");
+  } catch {
+    return null;
+  }
+  if (!decoded.startsWith("/WeChatFiles/")) return null;
+  const mediaRoot = path.resolve(localMediaDir);
+  const candidates = [
+    path.resolve(mediaRoot, "data", decoded.slice(1)),
+    path.resolve(mediaRoot, decoded.slice(1)),
+  ];
+  for (const fullPath of candidates) {
+    if (fullPath !== mediaRoot && !fullPath.startsWith(mediaRoot + path.sep)) continue;
+    try {
+      const st = await fs.promises.stat(fullPath);
+      if (st.isFile() && st.size > 0 && !(await isWxenFileAsync(fullPath))) return fullPath;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+async function resolveCachedFilePathAsync(
+  mediaCacheDir: string | undefined,
+  mediaUrl: string
+): Promise<string | null> {
+  if (!mediaCacheDir || !isCacheableMediaPath(mediaUrl)) return null;
+  const resolvedDir = path.resolve(mediaCacheDir);
+  const key = crypto.createHash("sha256").update(mediaUrl).digest("hex");
+  const binPath = path.join(resolvedDir, `${key}.bin`);
+  try {
+    const st = await fs.promises.stat(binPath);
+    if (st.isFile() && st.size > 0) return binPath;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function readLocalFileSliceAsync(
   filePath: string,
   maxBytes: number
-): { buffer: Buffer; totalSize: number; truncated: boolean } {
-  const st = fs.statSync(filePath);
+): Promise<{ buffer: Buffer; totalSize: number; truncated: boolean }> {
+  const st = await fs.promises.stat(filePath);
   const totalSize = st.size;
   const toRead = Math.min(totalSize, maxBytes);
-  const fd = fs.openSync(filePath, "r");
+  const fh = await fs.promises.open(filePath, "r");
   try {
     const buffer = Buffer.allocUnsafe(toRead);
     let offset = 0;
     while (offset < toRead) {
-      const read = fs.readSync(fd, buffer, offset, toRead - offset, offset);
-      if (read <= 0) break;
-      offset += read;
+      const { bytesRead } = await fh.read(buffer, offset, toRead - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
     }
     return {
       buffer: offset === toRead ? buffer : buffer.subarray(0, offset),
@@ -320,7 +377,7 @@ function readLocalFileSlice(
       truncated: totalSize > toRead,
     };
   } finally {
-    fs.closeSync(fd);
+    await fh.close();
   }
 }
 
@@ -354,16 +411,16 @@ export function resolveLocalOrCachedFilePath(ctx: FileResolutionContext): string
 export async function resolveLocalOrCachedFilePathAsync(
   ctx: FileResolutionContext
 ): Promise<string | null> {
-  const local = resolveLocalOrCachedFilePath(ctx);
-  if (local) return local;
   const mediaUrl = ctx.meta?.media_url ?? "";
-  if (!mediaUrl || !ctx.ensureMediaCached) return null;
+  if (!mediaUrl) return null;
+  const local =
+    (await resolveLocalShareFilePathAsync(ctx.localMediaDir, mediaUrl)) ??
+    (await resolveCachedFilePathAsync(ctx.mediaCacheDir, mediaUrl));
+  if (local) return local;
+  if (!ctx.ensureMediaCached) return null;
   return ctx.ensureMediaCached(mediaUrl);
 }
 
-/**
- * 构建结构化文件在线预览响应载荷。
- */
 export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promise<FilePreviewPayload> {
   const { wxid, sess, id, meta } = ctx;
   const { rawUrl, downloadUrl } = buildRawUrls(wxid, sess, id);
@@ -403,7 +460,6 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
 
   const localPath = await resolveLocalOrCachedFilePathAsync(ctx);
 
-  // 对无需后端全量解析的类型，只探测首部字节验证可用性（避免对网关使用返回 405 的 HEAD）
   const isDirectStreamKind =
     previewKind === "pdf" ||
     previewKind === "image" ||
@@ -413,10 +469,11 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
 
   if (isDirectStreamKind) {
     if (localPath) {
+      const st = await fs.promises.stat(localPath);
       return {
         available: true,
         file_name: meta.file_name,
-        file_size: fileSize || fs.statSync(localPath).size,
+        file_size: fileSize || st.size,
         file_ext: ext,
         mime_type: mimeType,
         preview_kind: previewKind,
@@ -437,7 +494,6 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     };
   }
 
-  // 对文本、CSV、HTML 类文件：支持大文件截断预览
   if (
     previewKind === "text" ||
     previewKind === "csv" ||
@@ -459,7 +515,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
       };
     }
     const maxBytes = previewKind === "html" ? MAX_HTML_PREVIEW_BYTES : MAX_TEXT_PREVIEW_BYTES;
-    const slice = readLocalFileSlice(localPath, maxBytes);
+    const slice = await readLocalFileSliceAsync(localPath, maxBytes);
 
     const decoded = decodeTextSmart(slice.buffer, slice.truncated);
     if (decoded.isBinary) {
@@ -496,7 +552,6 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     return basePayload;
   }
 
-  // ZIP / Office OOXML (.docx, .xlsx, .pptx, 含伪装扩展名 .doc/.xls/.ppt) 需从本地缓存读取解析
   const fullPath = localPath;
 
   if (!fullPath) {
@@ -516,7 +571,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     };
   }
 
-  const realSize = fs.statSync(fullPath).size;
+  const realSize = (await fs.promises.stat(fullPath)).size;
   if (realSize > MAX_PREFETCH_FILE_BYTES) {
     return {
       available: true,
@@ -531,7 +586,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     };
   }
 
-  const archiveBuf = fs.readFileSync(fullPath);
+  const archiveBuf = await fs.promises.readFile(fullPath);
 
   if (ext === "doc" || ext === "xls" || ext === "ppt") {
     if (isZipBuffer(archiveBuf)) {
@@ -553,7 +608,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
 
   try {
     if (previewKind === "docx") {
-      const parsed = parseDocxBuffer(archiveBuf);
+      const parsed = await parseDocxBufferAsync(archiveBuf);
       return {
         available: true,
         file_name: meta.file_name,
@@ -569,7 +624,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     }
 
     if (previewKind === "xlsx") {
-      const sheets = parseXlsxBuffer(archiveBuf);
+      const sheets = await parseXlsxBufferAsync(archiveBuf);
       return {
         available: true,
         file_name: meta.file_name,
@@ -585,7 +640,7 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
     }
 
     if (previewKind === "pptx") {
-      const slides = parsePptxBuffer(archiveBuf);
+      const slides = await parsePptxBufferAsync(archiveBuf);
       return {
         available: true,
         file_name: meta.file_name,
@@ -657,17 +712,24 @@ export async function buildFilePreviewPayload(ctx: FileResolutionContext): Promi
   };
 }
 
-/**
- * 以精确 MIME 类型与文件名安全头直出或下载聊天文件附件（支持 HTTP Range 206）。
- */
 export async function serveMessageFileRaw(
-  req: FastifyRequest,
-  reply: FastifyReply,
+  req: HttpByteStreamRequest,
+  reply: HttpByteStreamResponder,
   ctx: FileResolutionContext & { forceDownload?: boolean }
 ): Promise<boolean> {
   const { meta } = ctx;
   if (!meta || !meta.media_url) {
-    reply.code(404).send({ code: 404, msg: "文件实体不存在" });
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:file-not-found",
+      title: "文件实体不存在",
+      status: 404,
+      detail: "文件实体不存在",
+      error_code: "FILE_NOT_FOUND",
+      code: 404,
+      msg: "文件实体不存在",
+    });
     return false;
   }
 
@@ -694,6 +756,16 @@ export async function serveMessageFileRaw(
     );
   }
 
-  reply.code(404).send({ code: 404, msg: "文件实体不存在" });
+  reply.code(404);
+  reply.header("Content-Type", "application/problem+json; charset=utf-8");
+  reply.send({
+    type: "urn:amicite:problem:file-not-found",
+    title: "文件实体不存在",
+    status: 404,
+    detail: "文件实体不存在",
+    error_code: "FILE_NOT_FOUND",
+    code: 404,
+    msg: "文件实体不存在",
+  });
   return false;
 }

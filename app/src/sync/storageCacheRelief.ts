@@ -4,6 +4,8 @@ import type { AppConfig } from "../config.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
+import { openWxBackupDbReadOnly } from "../xb-parser/xbScanner.js";
+import { normalizeWxBackupTimestamp, sqliteCursorValue, toSafeNumber } from "../xb-parser/xbTypes.js";
 import { inspectSharedXbSyncState } from "./localXbFastSync.js";
 
 const ENCRYPTED_OR_TEMP_FILE_RE =
@@ -24,6 +26,19 @@ export interface StorageDetectedDir {
   has_unsynced_xb?: boolean;
 }
 
+export interface RedundantImportedDir {
+  path: string;
+  wxid: string;
+  raw_wxid: string;
+  kind: "imported_wxbackup" | "stale_default_media";
+  logical_bytes: number;
+  disk_freeable_bytes: number;
+  file_count: number;
+  has_xb: boolean;
+  has_search_index: boolean;
+  all_hardlinked: boolean;
+}
+
 export interface StorageTempCacheReport {
   disk_free_bytes: number;
   disk_total_bytes: number;
@@ -31,6 +46,9 @@ export interface StorageTempCacheReport {
   active_upload?: boolean;
   has_unsynced_xb?: boolean;
   cleanable_unreferenced_bytes?: number;
+  redundant_imported_bytes?: number;
+  redundant_disk_freeable_bytes?: number;
+  redundant_imported_dirs?: RedundantImportedDir[];
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;
@@ -103,6 +121,8 @@ export interface DeepTempCacheCleanupResult extends StorageTempCacheReport {
   actual_disk_freed_bytes: number;
   protocol_restarted: boolean;
   readonly_blocked: boolean;
+  removed_redundant_dirs?: number;
+  removed_redundant_logical_bytes?: number;
 }
 
 function isReadOnlyOrPermError(err: unknown): boolean {
@@ -179,8 +199,134 @@ async function collectAllReferencedMediaKeysAsync(store: SqliteStore): Promise<S
   return keys;
 }
 
+const WXBACKUP_IMPORTED_SOURCES_KV = "wxbackup_imported_sources";
+
+export interface ImportedWxBackupSourceRecord {
+  source_dir: string;
+  wxid: string;
+  raw_wxid: string;
+  xb_path: string;
+  xb_stamp: string;
+  media_mode: "copy";
+  target_media_root: string;
+  imported_at: number;
+}
+
+function readFileStatStampSync(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function safeRealpathSync(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function loadImportedWxBackupSources(store: SqliteStore): ImportedWxBackupSourceRecord[] {
+  const raw = store.getKV(WXBACKUP_IMPORTED_SOURCES_KV).trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ImportedWxBackupSourceRecord =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as ImportedWxBackupSourceRecord).source_dir === "string" &&
+        typeof (item as ImportedWxBackupSourceRecord).wxid === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveImportedWxBackupSources(
+  store: SqliteStore,
+  records: ImportedWxBackupSourceRecord[]
+): void {
+  store.setKV(WXBACKUP_IMPORTED_SOURCES_KV, JSON.stringify(records.slice(0, 50)));
+}
+
+/**
+ * 记录已完成迁移的微备份原目录（仅 `copy` 模式写入；若改用 `reference` 模式则清除记录避免误删原地媒体）。
+ */
+export function recordImportedWxBackupSource(
+  store: SqliteStore,
+  params: {
+    sourceDir: string;
+    xbPath: string;
+    wxid: string;
+    rawWxid: string;
+    mediaMode: "copy" | "reference";
+    targetMediaRoot: string;
+  }
+): void {
+  const realSourceDir = safeRealpathSync(params.sourceDir);
+  const existing = loadImportedWxBackupSources(store).filter(
+    (r) => safeRealpathSync(r.source_dir) !== realSourceDir
+  );
+  if (params.mediaMode !== "copy") {
+    saveImportedWxBackupSources(store, existing);
+    return;
+  }
+  const realTargetMedia = safeRealpathSync(
+    path.join(params.targetMediaRoot, "WeChatFiles", params.rawWxid)
+  );
+  if (realSourceDir === realTargetMedia) {
+    saveImportedWxBackupSources(store, existing);
+    return;
+  }
+  const xbStamp = `${readFileStatStampSync(params.xbPath)}|${readFileStatStampSync(`${params.xbPath}-wal`)}`;
+  existing.unshift({
+    source_dir: realSourceDir,
+    wxid: params.wxid,
+    raw_wxid: params.rawWxid,
+    xb_path: params.xbPath,
+    xb_stamp: xbStamp,
+    media_mode: "copy",
+    target_media_root: safeRealpathSync(params.targetMediaRoot),
+    imported_at: Date.now(),
+  });
+  saveImportedWxBackupSources(store, existing);
+}
+
+export function unrecordImportedWxBackupSource(store: SqliteStore, dirPath: string): void {
+  const realDir = safeRealpathSync(dirPath);
+  const existing = loadImportedWxBackupSources(store);
+  const filtered = existing.filter((r) => safeRealpathSync(r.source_dir) !== realDir);
+  if (filtered.length !== existing.length) {
+    saveImportedWxBackupSources(store, filtered);
+  }
+}
+
+function isProtocolUploadRoot(cfg: AppConfig, resolvedRoot: string): boolean {
+  const cleanRoot = resolvedRoot.replace(/\\/g, "/").toLowerCase();
+  if (
+    cleanRoot === "/protocol-shares" ||
+    cleanRoot.endsWith("/protocol-data/shares") ||
+    cleanRoot.includes("/protocol-shares/")
+  ) {
+    return true;
+  }
+  if (cfg.localMediaDir?.trim()) {
+    const realLocal = safeRealpathSync(cfg.localMediaDir);
+    if (resolvedRoot === realLocal) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function resolveUniqueRoots(cfg: AppConfig, store: SqliteStore): Promise<string[]> {
   const rawCandidates = new Set<string>();
+  if (cfg.dataDir) rawCandidates.add(cfg.dataDir);
   if (cfg.localMediaDir) rawCandidates.add(cfg.localMediaDir);
   for (const d of store.getAllConfiguredStorageDirs()) {
     rawCandidates.add(d);
@@ -244,10 +390,59 @@ async function findAccountDirsInRoot(root: string): Promise<string[]> {
   return out;
 }
 
+const SKIP_DIRECT_ACCOUNT_DIRS = new Set([
+  "WeChatFiles",
+  "data",
+  "accounts",
+  "media_cache",
+  "app_update",
+  "app_update.staging",
+  "app_update.tmp",
+  "app_update.old",
+  "deploy-backups",
+  "protocol-data",
+]);
+
+async function directoryHasDirectXbFile(dirPath: string): Promise<string | null> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.toLowerCase().endsWith(".xb")) {
+      return path.join(dirPath, entry.name);
+    }
+  }
+  return null;
+}
+
+async function findDirectXbAccountDirsInRoot(root: string): Promise<Array<{ dir: string; xbPath: string }>> {
+  const out: Array<{ dir: string; xbPath: string }> = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+    if (SKIP_DIRECT_ACCOUNT_DIRS.has(entry.name)) continue;
+    const candidateDir = path.join(root, entry.name);
+    const xbPath = await directoryHasDirectXbFile(candidateDir);
+    if (xbPath) {
+      out.push({ dir: candidateDir, xbPath });
+    }
+  }
+  return out;
+}
+
 interface ScannedCleanupTargets {
   encryptedFiles: Array<{ root: string; path: string; size: number }>;
   abortedUnreferencedFiles: Array<{ root: string; path: string; size: number; safeToClean: boolean }>;
   stagingPaths: Array<{ path: string; size: number; isDir: boolean }>;
+  redundantImportedDirs: RedundantImportedDir[];
   scannedRoots: string[];
   detectedDirs: StorageDetectedDir[];
 }
@@ -413,14 +608,344 @@ function isAccountDirActiveUpload(
   return Boolean(resolved && activeUploadSet.has(resolved));
 }
 
+function buildProtectedTargetAccountDirs(cfg: AppConfig, store: SqliteStore): {
+  protectedRoots: Set<string>;
+  liveAccountWeChatFilesDirs: Set<string>;
+} {
+  const protectedRoots = new Set<string>(["/"]);
+  if (cfg.dataDir) protectedRoots.add(safeRealpathSync(cfg.dataDir));
+  if (cfg.localMediaDir) protectedRoots.add(safeRealpathSync(cfg.localMediaDir));
+
+  const liveAccountWeChatFilesDirs = new Set<string>();
+  const users = store.listUsers();
+  for (const dir of store.getAllConfiguredStorageDirs()) {
+    protectedRoots.add(safeRealpathSync(dir));
+  }
+  for (const user of users) {
+    const baseDir = store.getAccountStorageDir(user.wxid) || cfg.dataDir;
+    if (!baseDir) continue;
+    const realBase = safeRealpathSync(baseDir);
+    protectedRoots.add(realBase);
+    protectedRoots.add(safeRealpathSync(path.join(realBase, "WeChatFiles")));
+
+    const candidateNames = new Set<string>([
+      user.wxid,
+      ...store.getRemoteAliasesForCanonical(user.wxid),
+    ]);
+    if (user.alias?.trim()) candidateNames.add(user.alias.trim());
+    for (const name of candidateNames) {
+      liveAccountWeChatFilesDirs.add(safeRealpathSync(path.join(realBase, "WeChatFiles", name)));
+    }
+  }
+  return { protectedRoots, liveAccountWeChatFilesDirs };
+}
+
+function resolveUserTargetWeChatFilesDirs(
+  cfg: AppConfig,
+  store: SqliteStore,
+  canonicalWxid: string,
+  rawWxid: string
+): string[] {
+  const baseDir = store.getAccountStorageDir(canonicalWxid) || cfg.dataDir;
+  if (!baseDir) return [];
+  const names = new Set<string>([rawWxid, canonicalWxid, ...store.getRemoteAliasesForCanonical(canonicalWxid)]);
+  const out: string[] = [];
+  for (const name of names) {
+    if (!name.trim()) continue;
+    out.push(path.join(baseDir, "WeChatFiles", name));
+  }
+  return out;
+}
+
+function verifyXbCoverageAgainstDb(
+  store: SqliteStore,
+  xbPath: string,
+  canonicalWxid: string,
+  realSourceDir: string
+): { synced: boolean; hasRows: boolean } {
+  const accountDb = store.findAccountDb(canonicalWxid);
+  if (!accountDb) return { synced: false, hasRows: true };
+  if (accountDb.getMetaString("xb_fast_in_progress") === "1") {
+    return { synced: false, hasRows: true };
+  }
+
+  const statStamp = `${readFileStatStampSync(xbPath)}|${readFileStatStampSync(`${xbPath}-wal`)}`;
+  if (statStamp.startsWith("missing|")) {
+    return { synced: false, hasRows: false };
+  }
+
+  // 1. 若有记录显式写入的 copy 迁移凭证且时间戳匹配，直接认为 .xb 已完整导入
+  const recorded = loadImportedWxBackupSources(store).find(
+    (r) =>
+      safeRealpathSync(r.source_dir) === realSourceDir &&
+      r.wxid === canonicalWxid &&
+      r.media_mode === "copy" &&
+      r.xb_stamp === statStamp
+  );
+  if (recorded) {
+    return { synced: true, hasRows: accountDb.getSummary().messages_count > 0 };
+  }
+
+  // 2. 回退校验：读取 .xb 头部计数与首/中/末样本消息是否存在于当前 AccountDb
+  try {
+    const { db: xbDb, close } = openWxBackupDbReadOnly(xbPath);
+    try {
+      const hasChat = xbDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1")
+        .get() as { name?: string } | undefined;
+      if (!hasChat?.name) return { synced: true, hasRows: false };
+
+      const bounds = xbDb
+        .prepare("SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat")
+        .get() as {
+        cnt: number | bigint;
+        min_rid: number | bigint | null;
+        max_rid: number | bigint | null;
+      };
+      const totalInXb = toSafeNumber(bounds?.cnt);
+      if (totalInXb <= 0) return { synced: true, hasRows: false };
+
+      const summary = accountDb.getSummary();
+      if (summary.messages_count < totalInXb) {
+        return { synced: false, hasRows: true };
+      }
+
+      const prevFastPath = accountDb.getMetaString("xb_fast_path");
+      if (
+        prevFastPath &&
+        safeRealpathSync(prevFastPath) === safeRealpathSync(xbPath) &&
+        accountDb.getMetaNumber("xb_fast_count") === totalInXb &&
+        accountDb.getMetaString("xb_fast_max_rowid") === String(sqliteCursorValue(bounds?.max_rid) ?? "")
+      ) {
+        return { synced: true, hasRows: true };
+      }
+
+      const sampleRows: Array<{ session?: string; create_time?: number | bigint | string }> = [];
+      const firstRow = xbDb
+        .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid ASC LIMIT 1")
+        .get() as { session?: string; create_time?: number | bigint | string } | undefined;
+      if (firstRow) sampleRows.push(firstRow);
+      if (totalInXb > 2) {
+        const midRow = xbDb
+          .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid ASC LIMIT 1 OFFSET ?")
+          .get(Math.floor(totalInXb / 2)) as
+          | { session?: string; create_time?: number | bigint | string }
+          | undefined;
+        if (midRow) sampleRows.push(midRow);
+      }
+      const lastRow = xbDb
+        .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid DESC LIMIT 1")
+        .get() as { session?: string; create_time?: number | bigint | string } | undefined;
+      if (lastRow) sampleRows.push(lastRow);
+
+      let checkedSamples = 0;
+      for (const sample of sampleRows) {
+        const sess = (sample.session || "").trim();
+        const ts = normalizeWxBackupTimestamp(sample.create_time);
+        if (!sess || ts <= 0) continue;
+        checkedSamples += 1;
+        if (!accountDb.hasMessageAtTime(sess, ts)) {
+          return { synced: false, hasRows: true };
+        }
+      }
+      return { synced: checkedSamples > 0, hasRows: true };
+    } finally {
+      close();
+    }
+  } catch {
+    return { synced: false, hasRows: true };
+  }
+}
+
+async function targetHasMatchingFile(
+  targetAccountDirs: string[],
+  relFromAccount: string,
+  expectedSize: number
+): Promise<boolean> {
+  for (const base of targetAccountDirs) {
+    try {
+      const st = await fs.promises.stat(path.join(base, relFromAccount));
+      if (st.isFile() && st.size === expectedSize) {
+        return true;
+      }
+    } catch {
+      // try next target candidate
+    }
+  }
+  return false;
+}
+
+async function evaluateRedundantSourceDir(params: {
+  cfg: AppConfig;
+  store: SqliteStore;
+  dirPath: string;
+  kind: "imported_wxbackup" | "stale_default_media";
+  xbPath?: string | null;
+  protectedRoots: Set<string>;
+  liveAccountWeChatFilesDirs: Set<string>;
+}): Promise<{ status: "redundant"; item: RedundantImportedDir } | { status: "unsynced_xb"; wxid: string } | { status: "skip" }> {
+  const realDir = safeRealpathSync(params.dirPath);
+  if (params.protectedRoots.has(realDir) || params.liveAccountWeChatFilesDirs.has(realDir)) {
+    return { status: "skip" };
+  }
+  for (const liveDir of params.liveAccountWeChatFilesDirs) {
+    if (liveDir.startsWith(`${realDir}${path.sep}`)) {
+      return { status: "skip" };
+    }
+  }
+
+  let dirStat: fs.Stats;
+  try {
+    dirStat = await fs.promises.stat(realDir);
+  } catch {
+    return { status: "skip" };
+  }
+  if (!dirStat.isDirectory()) return { status: "skip" };
+
+  const rawDirName = path.basename(realDir);
+  const xbPath = params.xbPath ?? (await directoryHasDirectXbFile(realDir));
+  const rawWxid = xbPath ? path.basename(xbPath, path.extname(xbPath)) : rawDirName;
+  const canonicalWxid = resolveAccountCanonicalWxid(params.store, rawWxid);
+  const accountDb = params.store.findAccountDb(canonicalWxid);
+  if (!accountDb) {
+    return xbPath ? { status: "unsynced_xb", wxid: canonicalWxid } : { status: "skip" };
+  }
+
+  // 若用户在最近一次迁移选择了 reference 原地引用，严禁标记原目录可删
+  if (params.store.getKV(`wxbackup_media_mode:${canonicalWxid}`).trim() === "reference") {
+    return { status: "skip" };
+  }
+
+  if (xbPath) {
+    const xbCov = verifyXbCoverageAgainstDb(params.store, xbPath, canonicalWxid, realDir);
+    if (!xbCov.synced) {
+      return { status: "unsynced_xb", wxid: canonicalWxid };
+    }
+  } else if (accountDb.getSummary().messages_count <= 0) {
+    return { status: "skip" };
+  }
+
+  const targetAccountDirs = resolveUserTargetWeChatFilesDirs(
+    params.cfg,
+    params.store,
+    canonicalWxid,
+    rawWxid
+  );
+  if (targetAccountDirs.length === 0) return { status: "skip" };
+
+  let logicalBytes = 0;
+  let diskFreeableBytes = 0;
+  let fileCount = 0;
+  let hasXb = Boolean(xbPath);
+  let hasSearchIndex = false;
+  let mediaFilesChecked = 0;
+  let allHardlinked = true;
+
+  const stack: Array<{ abs: string; rel: string; depth: number }> = [
+    { abs: realDir, rel: "", depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.depth > 7) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(cur.abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const fileTasks: Array<{ full: string; rel: string; name: string }> = [];
+    for (const entry of entries) {
+      const full = path.join(cur.abs, entry.name);
+      const rel = cur.rel ? `${cur.rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (cur.depth === 0 && entry.name === "search.index") {
+          hasSearchIndex = true;
+        }
+        stack.push({ abs: full, rel, depth: cur.depth + 1 });
+      } else if (entry.isFile()) {
+        if (entry.name.toLowerCase().endsWith(".xb")) hasXb = true;
+        fileTasks.push({ full, rel, name: entry.name });
+      }
+    }
+
+    for (let i = 0; i < fileTasks.length; i += STAT_BATCH_SIZE) {
+      const batch = fileTasks.slice(i, i + STAT_BATCH_SIZE);
+      const stats = await Promise.all(
+        batch.map(async (f) => {
+          try {
+            return await fs.promises.stat(f.full);
+          } catch {
+            return null;
+          }
+        })
+      );
+      const verifyTargetChecks: Array<Promise<boolean>> = [];
+      for (let j = 0; j < batch.length; j += 1) {
+        const st = stats[j];
+        if (!st) continue;
+        const item = batch[j]!;
+        fileCount += 1;
+        logicalBytes += st.size;
+        if (st.nlink <= 1) {
+          diskFreeableBytes += st.size;
+          allHardlinked = false;
+        }
+        const lower = item.name.toLowerCase();
+        const isXbOrSidecar =
+          lower.endsWith(".xb") || lower.endsWith(".xb-wal") || lower.endsWith(".xb-shm");
+        const isInBucketMedia =
+          /^(?:BackupFiles|MigrationFiles)\/[^/]+\/media\//.test(item.rel) &&
+          !ENCRYPTED_OR_TEMP_FILE_RE.test(item.name) &&
+          !isXbOrSidecar;
+        if (isInBucketMedia) {
+          mediaFilesChecked += 1;
+          verifyTargetChecks.push(targetHasMatchingFile(targetAccountDirs, item.rel, st.size));
+        }
+      }
+      if (verifyTargetChecks.length > 0) {
+        const results = await Promise.all(verifyTargetChecks);
+        if (results.some((ok) => !ok)) {
+          return { status: "skip" };
+        }
+      }
+      if (fileCount % 512 < STAT_BATCH_SIZE) {
+        await yieldToEventLoop();
+      }
+    }
+  }
+
+  if (fileCount === 0) return { status: "skip" };
+  if (mediaFilesChecked === 0 && !hasXb && !hasSearchIndex) {
+    return { status: "skip" };
+  }
+
+  return {
+    status: "redundant",
+    item: {
+      path: realDir,
+      wxid: canonicalWxid,
+      raw_wxid: rawWxid,
+      kind: params.kind,
+      logical_bytes: logicalBytes,
+      disk_freeable_bytes: diskFreeableBytes,
+      file_count: fileCount,
+      has_xb: hasXb,
+      has_search_index: hasSearchIndex,
+      all_hardlinked: mediaFilesChecked > 0 ? allHardlinked : false,
+    },
+  };
+}
+
 async function scanAllCleanupTargets(
   cfg: AppConfig,
   store: SqliteStore,
   activeUploadSet: Set<string>,
-  opts?: { includeUnreferencedCandidates?: boolean }
+  opts?: { includeUnreferencedCandidates?: boolean; activeWxBackupImportWxids?: Set<string> }
 ): Promise<ScannedCleanupTargets> {
   const includeUnreferencedCandidates = opts?.includeUnreferencedCandidates !== false;
   const scannedRoots = await resolveUniqueRoots(cfg, store);
+  const { protectedRoots, liveAccountWeChatFilesDirs } = buildProtectedTargetAccountDirs(cfg, store);
   const encryptedFiles: Array<{ root: string; path: string; size: number }> = [];
   const abortedUnreferencedFiles: Array<{
     root: string;
@@ -429,6 +954,8 @@ async function scanAllCleanupTargets(
     safeToClean: boolean;
   }> = [];
   const stagingPaths: Array<{ path: string; size: number; isDir: boolean }> = [];
+  const redundantImportedDirs: RedundantImportedDir[] = [];
+  const seenRedundantPaths = new Set<string>();
   const seenFilePaths = new Set<string>();
   const pendingMigrationCandidates: Array<{
     root: string;
@@ -462,14 +989,68 @@ async function scanAllCleanupTargets(
 
   for (const root of scannedRoots) {
     const rootAcc = getRootAcc(root);
+    const isProtocolRoot = isProtocolUploadRoot(cfg, root);
+    const directXbDirs = await findDirectXbAccountDirsInRoot(root);
+    for (const direct of directXbDirs) {
+      const directReal = safeRealpathSync(direct.dir);
+      const rawDirName = path.basename(directReal);
+      const canonicalWxid = resolveAccountCanonicalWxid(store, path.basename(direct.xbPath, ".xb"));
+      if (isProtocolRoot && isAccountDirActiveUpload(store, rawDirName, activeUploadSet)) {
+        continue;
+      }
+      if (opts?.activeWxBackupImportWxids?.has(canonicalWxid)) {
+        continue;
+      }
+      const evalRes = await evaluateRedundantSourceDir({
+        cfg,
+        store,
+        dirPath: directReal,
+        kind: "imported_wxbackup",
+        xbPath: direct.xbPath,
+        protectedRoots,
+        liveAccountWeChatFilesDirs,
+      });
+      if (evalRes.status === "unsynced_xb") {
+        rootAcc.has_unsynced_xb = true;
+      } else if (evalRes.status === "redundant" && !seenRedundantPaths.has(evalRes.item.path)) {
+        seenRedundantPaths.add(evalRes.item.path);
+        redundantImportedDirs.push(evalRes.item);
+      }
+    }
+
     const accountDirs = await findAccountDirsInRoot(root);
     for (const accountDir of accountDirs) {
       const accountDirName = path.basename(accountDir);
+      const canonicalWxid = resolveAccountCanonicalWxid(store, accountDirName);
+      const realAccountDir = safeRealpathSync(accountDir);
+      const isActiveUpload = isAccountDirActiveUpload(store, accountDirName, activeUploadSet);
+
+      if (
+        !liveAccountWeChatFilesDirs.has(realAccountDir) &&
+        !(isProtocolRoot && isActiveUpload) &&
+        !opts?.activeWxBackupImportWxids?.has(canonicalWxid) &&
+        !seenRedundantPaths.has(realAccountDir)
+      ) {
+        const directXb = await directoryHasDirectXbFile(realAccountDir);
+        const evalRes = await evaluateRedundantSourceDir({
+          cfg,
+          store,
+          dirPath: realAccountDir,
+          kind: directXb ? "imported_wxbackup" : "stale_default_media",
+          xbPath: directXb,
+          protectedRoots,
+          liveAccountWeChatFilesDirs,
+        });
+        if (evalRes.status === "redundant") {
+          seenRedundantPaths.add(evalRes.item.path);
+          redundantImportedDirs.push(evalRes.item);
+        }
+      }
+
       // 正在上传/接收/解密/导入或 .xb 尚未合并入库的账号目录属于活跃迁移数据，不视为无用缓存或残留文件
-      if (isAccountDirActiveUpload(store, accountDirName, activeUploadSet)) {
+      if (isActiveUpload) {
         continue;
       }
-      const canonicalWxid = resolveAccountCanonicalWxid(store, accountDirName);
       const accountDb = store.findAccountDb(canonicalWxid);
       if (accountDb?.getMetaString("xb_fast_in_progress") === "1") {
         rootAcc.has_unsynced_xb = true;
@@ -482,8 +1063,18 @@ async function scanAllCleanupTargets(
         useCache: false,
       });
       if (xbState.hasUnsyncedChanges) {
-        rootAcc.has_unsynced_xb = true;
-        continue;
+        const coveredByImport =
+          Boolean(xbState.xbPath) &&
+          verifyXbCoverageAgainstDb(
+            store,
+            xbState.xbPath!,
+            canonicalWxid,
+            safeRealpathSync(path.dirname(xbState.xbPath!))
+          ).synced;
+        if (!coveredByImport) {
+          rootAcc.has_unsynced_xb = true;
+          continue;
+        }
       }
       const unreferencedSafeToClean =
         (accountDb?.getSummary().messages_count ?? 0) > 0 || !xbState.hasRows;
@@ -595,6 +1186,35 @@ async function scanAllCleanupTargets(
     }
   }
 
+  // 补充扫描用户历史上通过 wxbackup_import 选择过的自定义外部目录
+  for (const rec of loadImportedWxBackupSources(store)) {
+    const recReal = safeRealpathSync(rec.source_dir);
+    if (seenRedundantPaths.has(recReal)) continue;
+    if (opts?.activeWxBackupImportWxids?.has(rec.wxid)) continue;
+    const isUnderProtocol = scannedRoots.some(
+      (r) =>
+        isProtocolUploadRoot(cfg, r) &&
+        (recReal === r || recReal.startsWith(`${r}${path.sep}`))
+    );
+    if (isUnderProtocol && isAccountDirActiveUpload(store, rec.raw_wxid, activeUploadSet)) {
+      continue;
+    }
+    const evalRes = await evaluateRedundantSourceDir({
+      cfg,
+      store,
+      dirPath: recReal,
+      kind: "imported_wxbackup",
+      xbPath: rec.xb_path,
+      protectedRoots,
+      liveAccountWeChatFilesDirs,
+    });
+    if (evalRes.status === "redundant" && !seenRedundantPaths.has(evalRes.item.path)) {
+      seenRedundantPaths.add(evalRes.item.path);
+      redundantImportedDirs.push(evalRes.item);
+    }
+  }
+  redundantImportedDirs.sort((a, b) => b.logical_bytes - a.logical_bytes);
+
   const detectedDirs: StorageDetectedDir[] = [];
   for (const [rootPath, acc] of detectedByRoot.entries()) {
     const totalBytes = acc.encrypted_temp_bytes + acc.aborted_unreferenced_bytes;
@@ -616,6 +1236,7 @@ async function scanAllCleanupTargets(
     encryptedFiles,
     abortedUnreferencedFiles,
     stagingPaths,
+    redundantImportedDirs,
     scannedRoots,
     detectedDirs,
   };
@@ -628,6 +1249,7 @@ export async function inspectStorageTempCache(params: {
   force?: boolean;
   forceRefresh?: boolean;
   activeUploadWxids?: Iterable<string>;
+  activeWxBackupImportWxids?: Iterable<string>;
 }): Promise<StorageTempCacheReport> {
   const { cfg, store, mediaServer } = params;
   const bypassCache = Boolean(params.force || params.forceRefresh);
@@ -636,6 +1258,13 @@ export async function inspectStorageTempCache(params: {
     for (const id of params.activeUploadWxids) {
       const clean = id.trim();
       if (clean) activeUploadSet.add(clean);
+    }
+  }
+  const activeImportSet = new Set<string>();
+  if (params.activeWxBackupImportWxids) {
+    for (const id of params.activeWxBackupImportWxids) {
+      const clean = id.trim();
+      if (clean) activeImportSet.add(clean);
     }
   }
   const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
@@ -652,7 +1281,9 @@ export async function inspectStorageTempCache(params: {
   }
 
   const task = (async (): Promise<StorageTempCacheReport> => {
-    const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet);
+    const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet, {
+      activeWxBackupImportWxids: activeImportSet,
+    });
     const disk = await readDiskSpace([
       ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
       ...targets.scannedRoots,
@@ -683,6 +1314,14 @@ export async function inspectStorageTempCache(params: {
         disk.freeBytes / disk.totalBytes < LOW_DISK_FREE_RATIO);
     const diskLowSpace = rawDiskLowSpace && uselessCacheBytes >= LOW_DISK_CACHE_WARN_BYTES;
 
+    const redundantImportedBytes = targets.redundantImportedDirs.reduce(
+      (acc, d) => acc + d.logical_bytes,
+      0
+    );
+    const redundantDiskFreeableBytes = targets.redundantImportedDirs.reduce(
+      (acc, d) => acc + d.disk_freeable_bytes,
+      0
+    );
     const report: StorageTempCacheReport = {
       disk_free_bytes: disk.freeBytes,
       disk_total_bytes: disk.totalBytes,
@@ -690,6 +1329,9 @@ export async function inspectStorageTempCache(params: {
       active_upload: activeUploadSet.size > 0,
       has_unsynced_xb: hasUnsyncedXb,
       cleanable_unreferenced_bytes: cleanableUnreferencedBytes,
+      redundant_imported_bytes: redundantImportedBytes,
+      redundant_disk_freeable_bytes: redundantDiskFreeableBytes,
+      redundant_imported_dirs: targets.redundantImportedDirs,
       encrypted_temp_bytes: encryptedTempBytes,
       encrypted_temp_files: targets.encryptedFiles.length,
       aborted_unreferenced_bytes: abortedUnreferencedBytes,
@@ -750,7 +1392,10 @@ export async function executeDeepTempCacheCleanup(params: {
   includeMediaCache?: boolean;
   includeEncryptedTemp?: boolean;
   includeUnreferencedMigration?: boolean;
+  includeImportedDirs?: boolean;
+  cleanupImportedDirs?: string[];
   activeUploadWxids?: Iterable<string>;
+  activeWxBackupImportWxids?: Iterable<string>;
 }): Promise<DeepTempCacheCleanupResult> {
   const { cfg, store, mediaServer } = params;
   const activeUploadSet = new Set<string>();
@@ -760,6 +1405,13 @@ export async function executeDeepTempCacheCleanup(params: {
       if (clean) activeUploadSet.add(clean);
     }
   }
+  const activeImportSet = new Set<string>();
+  if (params.activeWxBackupImportWxids) {
+    for (const id of params.activeWxBackupImportWxids) {
+      const clean = id.trim();
+      if (clean) activeImportSet.add(clean);
+    }
+  }
 
   const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
   const cachedEntry = tempCacheReportCache.get(cacheKey);
@@ -767,6 +1419,7 @@ export async function executeDeepTempCacheCleanup(params: {
 
   const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet, {
     includeUnreferencedCandidates: Boolean(params.includeUnreferencedMigration),
+    activeWxBackupImportWxids: activeImportSet,
   });
   const diskCandidates = [
     ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
@@ -778,26 +1431,35 @@ export async function executeDeepTempCacheCleanup(params: {
   let deletedFiles = 0;
   let unlinkedBytes = 0;
   let readonlyBlocked = false;
+  let removedRedundantDirs = 0;
+  let removedRedundantLogicalBytes = 0;
+  const removedRedundantPaths = new Set<string>();
   const touchedDirs = new Set<string>();
   const deletedEncByRoot = new Map<string, { bytes: number; count: number }>();
   const deletedUnrefByRoot = new Map<string, { bytes: number; count: number }>();
 
-  for (const item of targets.stagingPaths) {
-    try {
-      if (item.isDir) {
-        const entries = await fs.promises.readdir(item.path);
-        for (const name of entries) {
-          await fs.promises.rm(path.join(item.path, name), { recursive: true, force: true });
+  const runStagingCleanup =
+    params.includeEncryptedTemp !== false ||
+    Boolean(params.includeMediaCache) ||
+    Boolean(params.includeUnreferencedMigration);
+  if (runStagingCleanup) {
+    for (const item of targets.stagingPaths) {
+      try {
+        if (item.isDir) {
+          const entries = await fs.promises.readdir(item.path);
+          for (const name of entries) {
+            await fs.promises.rm(path.join(item.path, name), { recursive: true, force: true });
+          }
+          deletedFiles += entries.length;
+          unlinkedBytes += item.size;
+        } else {
+          await fs.promises.unlink(item.path);
+          deletedFiles += 1;
+          unlinkedBytes += item.size;
         }
-        deletedFiles += entries.length;
-        unlinkedBytes += item.size;
-      } else {
-        await fs.promises.unlink(item.path);
-        deletedFiles += 1;
-        unlinkedBytes += item.size;
+      } catch (err) {
+        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
       }
-    } catch (err) {
-      if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
     }
   }
 
@@ -844,6 +1506,29 @@ export async function executeDeepTempCacheCleanup(params: {
     if (clearedCacheBytes > 0) {
       unlinkedBytes += clearedCacheBytes;
       deletedFiles += 1;
+    }
+  }
+
+  const requestedRedundantSet =
+    params.cleanupImportedDirs && params.cleanupImportedDirs.length > 0
+      ? new Set(params.cleanupImportedDirs.map((p) => safeRealpathSync(p.trim())).filter(Boolean))
+      : null;
+  if (params.includeImportedDirs || (requestedRedundantSet && requestedRedundantSet.size > 0)) {
+    const toRemove = targets.redundantImportedDirs.filter(
+      (dir) => !requestedRedundantSet || requestedRedundantSet.has(dir.path)
+    );
+    for (const dir of toRemove) {
+      try {
+        await fs.promises.rm(dir.path, { recursive: true, force: true });
+        unrecordImportedWxBackupSource(store, dir.path);
+        deletedFiles += dir.file_count;
+        unlinkedBytes += dir.disk_freeable_bytes;
+        removedRedundantDirs += 1;
+        removedRedundantLogicalBytes += dir.logical_bytes;
+        removedRedundantPaths.add(dir.path);
+      } catch (err) {
+        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
+      }
     }
   }
 
@@ -904,6 +1589,14 @@ export async function executeDeepTempCacheCleanup(params: {
       0,
       (prevReport.cleanable_unreferenced_bytes ?? 0) - totalUnrefDeletedBytes
     );
+    const nextRedundantDirs = (prevReport.redundant_imported_dirs ?? []).filter(
+      (d) => !removedRedundantPaths.has(d.path)
+    );
+    const nextRedundantBytes = nextRedundantDirs.reduce((a, d) => a + d.logical_bytes, 0);
+    const nextRedundantFreeableBytes = nextRedundantDirs.reduce(
+      (a, d) => a + d.disk_freeable_bytes,
+      0
+    );
 
     afterReport = {
       disk_free_bytes: diskAfter.freeBytes,
@@ -912,6 +1605,9 @@ export async function executeDeepTempCacheCleanup(params: {
       active_upload: prevReport.active_upload,
       has_unsynced_xb: prevReport.has_unsynced_xb,
       cleanable_unreferenced_bytes: nextCleanableUnrefBytes,
+      redundant_imported_bytes: nextRedundantBytes,
+      redundant_disk_freeable_bytes: nextRedundantFreeableBytes,
+      redundant_imported_dirs: nextRedundantDirs,
       encrypted_temp_bytes: encryptedTempBytes,
       encrypted_temp_files: encryptedTempFiles,
       aborted_unreferenced_bytes: abortedUnreferencedBytes,
@@ -933,6 +1629,7 @@ export async function executeDeepTempCacheCleanup(params: {
       mediaServer,
       forceRefresh: true,
       activeUploadWxids: activeUploadSet,
+      activeWxBackupImportWxids: activeImportSet,
     });
   }
 
@@ -943,7 +1640,9 @@ export async function executeDeepTempCacheCleanup(params: {
 
   appLogStore.info(
     "backup",
-    `执行存储缓存清理：移除 ${deletedFiles} 项（约 ${unlinkedBytes} B，实测磁盘新增可用 ${actualDiskFreedBytes} B）`
+    `执行存储缓存清理：移除 ${deletedFiles} 项（约 ${unlinkedBytes} B，实测磁盘新增可用 ${actualDiskFreedBytes} B${
+      removedRedundantDirs > 0 ? `，含已导入原备份目录 ${removedRedundantDirs} 个` : ""
+    }）`
   );
 
   return {
@@ -953,5 +1652,7 @@ export async function executeDeepTempCacheCleanup(params: {
     actual_disk_freed_bytes: actualDiskFreedBytes,
     protocol_restarted: false,
     readonly_blocked: readonlyBlocked,
+    removed_redundant_dirs: removedRedundantDirs,
+    removed_redundant_logical_bytes: removedRedundantLogicalBytes,
   };
 }

@@ -444,6 +444,12 @@ export async function* streamProtocolSessionMessages(
   }
 }
 
+export interface ProtocolRestoreResponse {
+  code?: number;
+  msg?: string;
+  accepted?: number;
+}
+
 export async function pushProtocolRestoreBatch(
   http: ResilientHttpClient,
   restoreCooldown: Map<string, number>,
@@ -455,21 +461,47 @@ export async function pushProtocolRestoreBatch(
   if (signal?.aborted) {
     throw new DOMException("Restore aborted", "AbortError");
   }
-  const dedupeKey = `${wxid}::${sess.wxid}`;
+  const cleanWxid = wxid.trim();
+  const cleanSess = sess.wxid.trim();
+  if (!cleanWxid || !cleanSess) {
+    throw new BridgeClientError("回传手机参数缺失：账号或会话标识为空", 400);
+  }
+  if (!http.isConfigured()) {
+    throw new BridgeClientError("未配置本地协议服务地址 (WX_PROTOCOL_URL)，无法执行传回手机", 503);
+  }
+
+  const dedupeKey = `${cleanWxid}::${cleanSess}`;
   const now = Date.now();
   pruneRestoreCooldown(restoreCooldown, now);
   const lastTriggered = restoreCooldown.get(dedupeKey) ?? 0;
 
-  if (wxid && sess.wxid && now - lastTriggered > RESTORE_COOLDOWN_MS) {
-    restoreCooldown.set(dedupeKey, now);
-    const sp = new URLSearchParams({ w: wxid, sessions: sess.wxid });
-    await http
-      .requestJson(`/api/wx/restore?${sp.toString()}`, {
+  let acceptedCount = messages.length;
+  if (now - lastTriggered > RESTORE_COOLDOWN_MS) {
+    const sp = new URLSearchParams({ w: cleanWxid, sessions: cleanSess });
+    const data = await http.requestJson<ProtocolRestoreResponse>(
+      `/api/wx/restore?${sp.toString()}`,
+      {
         method: "GET",
         signal,
         timeoutMs: 15_000,
-      })
-      .catch(() => null);
+      }
+    );
+    if (isProtocolNotLoggedIn(data?.code)) {
+      throw new ProtocolNotLoggedInError(data?.msg || "请先扫码登录微信后再执行回传手机");
+    }
+    if (data?.code === 1104) {
+      throw new BridgeRateLimitError(data?.msg || "协议端回传通道繁忙，请稍后重试", 2);
+    }
+    if (!data || typeof data.code !== "number" || data.code !== 1) {
+      throw new BridgeClientError(
+        data?.msg || `协议端拒绝回传请求 (code=${String(data?.code ?? "invalid")})`,
+        502
+      );
+    }
+    restoreCooldown.set(dedupeKey, now);
+    if (typeof data.accepted === "number" && Number.isFinite(data.accepted) && data.accepted >= 0) {
+      acceptedCount = Math.min(messages.length, data.accepted);
+    }
   }
 
   let bytesSent = 0;
@@ -477,7 +509,7 @@ export async function pushProtocolRestoreBatch(
     bytesSent += estimateMessageSize(m);
   }
   return {
-    accepted: messages.length,
+    accepted: acceptedCount,
     bytesSent,
   };
 }

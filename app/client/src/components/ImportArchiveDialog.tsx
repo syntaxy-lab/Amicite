@@ -31,6 +31,7 @@ import type {
   ArchiveImportJob,
   ArchiveImportProgressEvent,
   ImportArchiveResult,
+  RedundantImportedDir,
   WxAccount,
   WxBackupImportResponse,
   WxBackupScanAccount,
@@ -71,7 +72,33 @@ export function ImportArchiveDialog({
   const [trackedTargets, setTrackedTargets] = useState<TrackedWxBackupTarget[]>([]);
   const [targetSnapshots, setTargetSnapshots] = useState<Record<string, TargetSnapshot>>({});
   const [cancellingWxids, setCancellingWxids] = useState<Record<string, boolean>>({});
+  const [redundantSourceDirs, setRedundantSourceDirs] = useState<RedundantImportedDir[]>([]);
+  const [checkingRedundantSources, setCheckingRedundantSources] = useState(false);
   const notifiedWxBackupCompletionRef = useRef(false);
+
+  const refreshRedundantSourcesForPath = useCallback(async (basePath?: string) => {
+    const cleanBase = (basePath ?? "").trim().replace(/\/+$/, "");
+    setCheckingRedundantSources(true);
+    try {
+      const res = await api.getTempCacheStats({ force: true });
+      if (res.code === 1 && Array.isArray(res.redundant_imported_dirs)) {
+        const matched = res.redundant_imported_dirs.filter((d) => {
+          if (!cleanBase) return true;
+          const dp = d.path.replace(/\/+$/, "");
+          return (
+            dp === cleanBase ||
+            dp.startsWith(`${cleanBase}/`) ||
+            cleanBase.startsWith(`${dp}/`)
+          );
+        });
+        setRedundantSourceDirs(matched);
+      }
+    } catch {
+      // ignore if temp cache check is unavailable in isolated test mocks
+    } finally {
+      setCheckingRedundantSources(false);
+    }
+  }, []);
 
   // ---- Tab 2: 兰言迁移包 / .db ----
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -246,6 +273,9 @@ export function ImportArchiveDialog({
       !notifiedWxBackupCompletionRef.current
     ) {
       notifiedWxBackupCompletionRef.current = true;
+      if (mediaMode === "copy") {
+        void refreshRedundantSourcesForPath((scannedPath || folderPath).trim());
+      }
       void Promise.resolve(onImported());
     }
   }, [
@@ -253,6 +283,10 @@ export function ImportArchiveDialog({
     wxBackupErrorRows.length,
     wxBackupCancelledRows.length,
     wxBackupCompletedRows.length,
+    mediaMode,
+    scannedPath,
+    folderPath,
+    refreshRedundantSourcesForPath,
     onImported,
   ]);
 
@@ -392,6 +426,8 @@ export function ImportArchiveDialog({
     setTrackedTargets([]);
     setTargetSnapshots({});
     setCancellingWxids({});
+    setRedundantSourceDirs([]);
+    setCheckingRedundantSources(false);
     notifiedWxBackupCompletionRef.current = false;
 
     setSelectedFile(null);
@@ -444,8 +480,12 @@ export function ImportArchiveDialog({
         setScannedAccounts(res.accounts);
         setSelectedWxids(res.accounts.map((a) => a.wxid));
         setScanHints(res.hints ?? []);
+        setRedundantSourceDirs([]);
         if (res.accounts.length > 0) {
           toast.success(`已识别 ${res.accounts.length} 个微备份账号`);
+          if (res.accounts.some((a) => a.already_exists)) {
+            void refreshRedundantSourcesForPath(res.folder_path || target);
+          }
         } else {
           toast.info(res.hints?.[0] || "未发现可迁移的微备份数据库");
         }
@@ -459,7 +499,7 @@ export function ImportArchiveDialog({
         setScanning(false);
       }
     },
-    [folderPath]
+    [folderPath, refreshRedundantSourcesForPath]
   );
 
   useEffect(() => {
@@ -507,6 +547,7 @@ export function ImportArchiveDialog({
     }
     setMigrating(true);
     setMigrateError("");
+    setRedundantSourceDirs([]);
     notifiedWxBackupCompletionRef.current = false;
     try {
       const res = await api.importWxBackupFolder({
@@ -559,6 +600,9 @@ export function ImportArchiveDialog({
       toast.success(
         `已迁移 ${migratedAccounts.length} 个账号，新增 ${(res.total_added_messages ?? 0).toLocaleString()} 条消息`
       );
+      if (mediaMode === "copy") {
+        void refreshRedundantSourcesForPath(target);
+      }
       await Promise.resolve(onImported());
     } catch (err) {
       const msg = err instanceof Error ? err.message : "微备份数据迁移失败";
@@ -736,12 +780,19 @@ export function ImportArchiveDialog({
                 mediaMode={mediaMode}
                 migrateError={migrateError}
                 migrateResult={migrateResult}
+                redundantSourceDirs={redundantSourceDirs}
+                checkingRedundantSources={checkingRedundantSources}
                 onFolderPathChange={setFolderPath}
                 onOpenFolderPicker={() => setFolderPickerOpen(true)}
                 onScanFolder={() => void handleScanFolder()}
                 onToggleWxid={toggleWxid}
                 onMediaModeChange={setMediaMode}
                 onCancelWxBackup={(wxids) => void handleCancelWxBackup(wxids)}
+                onRedundantSourcesCleaned={(removedPaths) => {
+                  const removedSet = new Set(removedPaths);
+                  setRedundantSourceDirs((prev) => prev.filter((d) => !removedSet.has(d.path)));
+                  void Promise.resolve(onImported());
+                }}
               />
             </TabsContent>
 
