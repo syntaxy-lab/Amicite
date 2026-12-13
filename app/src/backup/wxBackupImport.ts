@@ -270,9 +270,9 @@ export async function importWxBackupFolder(
 
         const displayNick = formatSessionDisplayName({
           talker: sessWxid,
-          rawNick: isgroup ? grp?.nickName : fr?.nickname,
+          rawNick: isgroup ? grp?.nickName || fr?.nickname : fr?.nickname,
           matchedNickname: fr?.nickname,
-          matchedRemark: isgroup ? grp?.remark : fr?.remark,
+          matchedRemark: isgroup ? grp?.remark || fr?.remark : fr?.remark,
           matchedWxid: sessWxid,
           isgroup,
         });
@@ -291,14 +291,14 @@ export async function importWxBackupFolder(
             }))
           : undefined;
 
-        const rawHead = isgroup ? grp?.smallHeadImgUrl : fr?.small_head;
+        const rawHead = isgroup ? grp?.smallHeadImgUrl || fr?.small_head : fr?.small_head;
         const smallHead = normalizeWxBackupMediaUrl(rawHead, target.wxid) || (rawHead || "").trim();
         const region = [fr?.country, fr?.provice, fr?.city].filter(Boolean).join(" ").trim();
 
         sessionInputs.push({
           wxid: sessWxid,
           nickname: displayNick,
-          remark: (isgroup ? grp?.remark : fr?.remark) || undefined,
+          remark: (isgroup ? grp?.remark || fr?.remark : fr?.remark) || undefined,
           small_head: smallHead || undefined,
           alias: fr?.alias || undefined,
           contact_type: classified.contact_type,

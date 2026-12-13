@@ -526,6 +526,11 @@ export class AccountDb {
     const nowSec = Math.floor(Date.now() / 1000);
     const groupWxidExpr = groupWxidSql("excluded.");
     const definiteNonGroupExpr = `(${definitePersonalWxidSql("excluded.")} OR ${wecomAliasSql("excluded.")})`;
+    const placeholderNickSql = (nickCol: string, wxidCol: string) =>
+      `(${nickCol} = '' OR ${nickCol} = ${wxidCol}` +
+      ` OR ${nickCol} = ('微信群聊 (' || replace(${wxidCol}, '@chatroom', '') || ')')` +
+      ` OR ${nickCol} = ('企微群聊 (' || replace(${wxidCol}, '@im.chatroom', '') || ')')` +
+      ` OR (length(${nickCol}) >= 16 AND ${nickCol} NOT GLOB '*[^0-9a-fA-F]*'))`;
     const insertSess = this.stmt(`
       INSERT INTO sessions (
         wxid, nickname, remark, small_head, alias, contact_type, isgroup, isquit,
@@ -534,9 +539,14 @@ export class AccountDb {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(wxid) DO UPDATE SET
         nickname = CASE
-          WHEN excluded.nickname != '' AND (excluded.nickname != excluded.wxid OR sessions.nickname = '')
-          THEN excluded.nickname
-          ELSE sessions.nickname
+          WHEN excluded.nickname = '' THEN sessions.nickname
+          WHEN ${placeholderNickSql("excluded.nickname", "excluded.wxid")}
+            THEN CASE
+              WHEN sessions.nickname = '' OR (sessions.nickname = sessions.wxid AND excluded.nickname != excluded.wxid)
+              THEN excluded.nickname
+              ELSE sessions.nickname
+            END
+          ELSE excluded.nickname
         END,
         remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE sessions.remark END,
         small_head = CASE WHEN excluded.small_head != '' THEN excluded.small_head ELSE sessions.small_head END,

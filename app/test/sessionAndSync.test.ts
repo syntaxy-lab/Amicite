@@ -1713,7 +1713,17 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
     const store = SqliteStore.open(cfg.dataDir);
     const wxid = "wxid_xb_rescue";
     store.upsertAccountProfile({ wxid, nickname: "RescueUser", status: 1 });
-    store.openAccountDb(wxid).upsertMessagesBatch(wxid, "peer_existing", [
+    const accountDb = store.openAccountDb(wxid);
+    accountDb.upsertSessions([
+      {
+        wxid: "123456@chatroom",
+        nickname: "AI 核心交流群",
+        contact_type: 2,
+        isgroup: true,
+        gateway_member_count: 88,
+      },
+    ]);
+    accountDb.upsertMessagesBatch(wxid, "peer_existing", [
       {
         id: "m_existing_1",
         msg_type: 1,
@@ -1736,10 +1746,10 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
     writeTestXbDb(xbPath, wxid, [
       {
         id: 1,
-        session: "peer_xb",
+        session: "123456@chatroom",
         speak: "peer_xb",
         msg_type: 1,
-        content: "rescued row 1",
+        content: "rescued group row 1",
         create_time: 1700000100,
         new_msgid: 9001,
       },
@@ -1818,6 +1828,22 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
       assert.equal(fs.existsSync(encDbPath), false);
       assert.equal(fs.existsSync(xbPath), true);
       assert.equal(fs.existsSync(keptMediaPath), true);
+      // Partial .xb rescue (0 groups in wx_group) must preserve real existing group name
+      assert.equal(accountDb.getSessionRow("123456@chatroom")?.nickname, "AI 核心交流群");
+      // Upgrading a placeholder group name when real metadata arrives still works
+      accountDb.upsertSessions([
+        { wxid: "789012@chatroom", nickname: "微信群聊 (789012)", contact_type: 2, isgroup: true },
+      ]);
+      assert.equal(accountDb.getSessionRow("789012@chatroom")?.nickname, "微信群聊 (789012)");
+      accountDb.upsertSessions([
+        { wxid: "789012@chatroom", nickname: "微信群聊 (789012)", contact_type: 2, isgroup: true },
+        { wxid: "123456@chatroom", nickname: "deadbeef0123456789", contact_type: 2, isgroup: true },
+      ]);
+      assert.equal(accountDb.getSessionRow("123456@chatroom")?.nickname, "AI 核心交流群");
+      accountDb.upsertSessions([
+        { wxid: "789012@chatroom", nickname: "真实群名称恢复", contact_type: 2, isgroup: true },
+      ]);
+      assert.equal(accountDb.getSessionRow("789012@chatroom")?.nickname, "真实群名称恢复");
     } finally {
       store.close();
     }
