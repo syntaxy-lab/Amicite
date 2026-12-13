@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import type { NavTab } from "@/components/AppShell";
-import type { LoginModalTarget } from "@/components/LoginDialog";
 import {
   useAccountBootstrapAndEvents,
   useDocumentTitleSync,
@@ -10,12 +8,19 @@ import {
 import { api } from "@/lib/api";
 import {
   ACCOUNT_COUNT_STORAGE_KEY,
+  ACCOUNT_UNLOCKED_EVENT,
   API_CODE,
   NEED_PWD_EVENT,
 } from "@/lib/constants";
 import { type ChatSubTab, useAppRouter } from "@/lib/router";
 import { getErrorMessage } from "@/lib/utils";
-import type { AppVersionResponse, WxAccount } from "@/types/amicite";
+import type {
+  AppVersionResponse,
+  LoginModalTarget,
+  NavTab,
+  PasswordDialogState,
+  WxAccount,
+} from "@/types/amicite";
 
 const UNLOCK_KEY_PREFIX = "amicite-unlocked:";
 
@@ -37,11 +42,7 @@ export function setAccountUnlocked(wxid: string, unlocked: boolean): void {
   }
 }
 
-export interface PasswordDialogState {
-  open: boolean;
-  account: WxAccount | null;
-  purpose: "chat" | "backup" | "restore" | "archive";
-}
+export type { PasswordDialogState };
 
 export function useAppController() {
   const { route, navigate } = useAppRouter();
@@ -128,7 +129,11 @@ export function useAppController() {
       setUnlockTick((n) => n + 1);
       const acc = accounts.find((a) => a.wxid === targetWxid);
       if (acc) {
-        setPwdDialog({ open: true, account: acc, purpose: "chat" });
+        setPwdDialog({
+          open: true,
+          account: acc,
+          purpose: routeRef.current.page === "chat" ? "chat" : "unlock",
+        });
       }
     };
     window.addEventListener(NEED_PWD_EVENT, onNeedPwd);
@@ -347,13 +352,19 @@ export function useAppController() {
 
   const handlePasswordVerified = () => {
     if (!pwdDialog.account) return;
-    setAccountUnlocked(pwdDialog.account.wxid, true);
+    const unlockedWxid = pwdDialog.account.wxid;
+    setAccountUnlocked(unlockedWxid, true);
     setUnlockTick((n) => n + 1);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent(ACCOUNT_UNLOCKED_EVENT, { detail: { wxid: unlockedWxid } })
+      );
+    }
     if (pwdDialog.purpose === "chat") {
-      if (route.page !== "chat" || route.wxid !== pwdDialog.account.wxid) {
+      if (route.page !== "chat" || route.wxid !== unlockedWxid) {
         navigate({
           page: "chat",
-          wxid: pwdDialog.account.wxid,
+          wxid: unlockedWxid,
           subTab: "messages",
         });
       }

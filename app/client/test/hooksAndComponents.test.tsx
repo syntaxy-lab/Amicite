@@ -1,7 +1,7 @@
 import { ensureTestDom } from "./setupDom";
 import { afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { MessageBubble } from "@/components/MessageBubble";
 import { AppShell } from "@/components/AppShell";
 import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
@@ -18,11 +18,18 @@ import {
 } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ARCHIVE_IMPORT_PROGRESS_EVENT } from "@/hooks/useAppEnvironment";
+import { isAccountUnlocked, useAppController } from "@/hooks/useAppController";
 import { StorageCacheBanner } from "@/components/StorageCacheBanner";
 import { HomePage } from "@/pages/HomePage";
 import { LogsPage } from "@/pages/LogsPage";
-import { api } from "@/lib/api";
-import { API_CODE, MSG_TYPE, TASK_STATUS } from "@/lib/constants";
+import { api, ApiHttpError } from "@/lib/api";
+import {
+  ACCOUNT_UNLOCKED_EVENT,
+  API_CODE,
+  MSG_TYPE,
+  NEED_PWD_EVENT,
+  TASK_STATUS,
+} from "@/lib/constants";
 import { getPlayableVoiceUrl, stopVoicePlayback, toggleVoicePlayback } from "@/lib/voicePlayer";
 import type { ArchiveImportProgressEvent, ChatMessage, ChatSession, WxAccount } from "@/types/amicite";
 
@@ -1317,6 +1324,156 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       });
     } finally {
       api.scanWxBackupFolder = origScan;
+    }
+  });
+
+  it("useAppController handles NEED_PWD_EVENT outside /chat with unlock purpose and emits ACCOUNT_UNLOCKED_EVENT without redirecting", async () => {
+    const origBootstrap = api.getBootstrap;
+    const lockedAcc: WxAccount = {
+      wxid: "wxid_locked_logs",
+      nickname: "加密账号",
+      head: "",
+      status: 1,
+      conn_state: "online",
+      have_pwd: true,
+    };
+    api.getBootstrap = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      version: "1.1.18",
+      device: {
+        code: API_CODE.OK,
+        msg: "ok",
+        device_name: "Test-Mac",
+        local_device_name: "Test-Mac",
+        custom_device_name: "",
+        source: "local",
+      },
+      bridge_configured: true,
+      users: [lockedAcc],
+    });
+
+    const unlockedEvents: Array<string | undefined> = [];
+    const onUnlocked = (ev: Event) => {
+      unlockedEvents.push((ev as CustomEvent<{ wxid?: string }>).detail?.wxid);
+    };
+    window.addEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+    window.history.replaceState(null, "", "/logs");
+
+    try {
+      const { result } = renderHook(() => useAppController());
+      await waitFor(() => {
+        assert.equal(result.current.listReady, true);
+      });
+      assert.equal(result.current.route.page, "logs");
+
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(NEED_PWD_EVENT, { detail: { wxid: lockedAcc.wxid } })
+        );
+      });
+      assert.equal(result.current.pwdDialog.open, true);
+      assert.equal(result.current.pwdDialog.purpose, "unlock");
+      assert.equal(isAccountUnlocked(lockedAcc.wxid), false);
+
+      act(() => {
+        result.current.handlePasswordVerified();
+      });
+      assert.equal(isAccountUnlocked(lockedAcc.wxid), true);
+      assert.equal(result.current.route.page, "logs");
+      assert.deepEqual(unlockedEvents, [lockedAcc.wxid]);
+    } finally {
+      window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+      window.history.replaceState(null, "", "/");
+      sessionStorage.clear();
+      api.getBootstrap = origBootstrap;
+    }
+  });
+
+  it("LogsPage pauses polling on 401 ApiHttpError until ACCOUNT_UNLOCKED_EVENT fires, then re-fetches", async () => {
+    const origGetAppLogs = api.getAppLogs;
+    const origSetInterval = window.setInterval;
+    const origClearInterval = window.clearInterval;
+
+    let calls = 0;
+    let locked = true;
+    const intervalCallbacks: Array<() => void> = [];
+    const activeIntervals = new Set<number>();
+    let nextTimerId = 100;
+
+    window.setInterval = ((cb: TimerHandler) => {
+      const id = ++nextTimerId;
+      activeIntervals.add(id);
+      if (typeof cb === "function") {
+        intervalCallbacks.push(cb as () => void);
+      }
+      return id;
+    }) as typeof window.setInterval;
+
+    window.clearInterval = ((id?: number) => {
+      if (typeof id === "number") {
+        activeIntervals.delete(id);
+      }
+    }) as typeof window.clearInterval;
+
+    api.getAppLogs = async () => {
+      calls += 1;
+      if (locked) {
+        throw new ApiHttpError(401, "需要输入访问密码解锁此账号");
+      }
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        logs: [
+          {
+            id: 1,
+            ts: 1_797_106_227_266,
+            level: "info",
+            source: "app",
+            message: "解锁后日志加载成功",
+          },
+        ],
+        live: {
+          bridgeConfigured: true,
+          driverName: "direct-protocol",
+          accounts: [],
+        },
+      };
+    };
+
+    try {
+      const { getByText, queryByText } = render(
+        <TooltipProvider>
+          <LogsPage />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("需要验证访问密码"));
+        assert.ok(getByText("需要输入访问密码解锁此账号"));
+      });
+      assert.equal(calls, 1);
+      // Polling interval must be paused/cleared while authBlocked is true
+      assert.equal(activeIntervals.size, 0);
+
+      // Unlocking fires ACCOUNT_UNLOCKED_EVENT -> clears authBlocked, immediately re-fetches, and resumes polling
+      locked = false;
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(ACCOUNT_UNLOCKED_EVENT, { detail: { wxid: "wxid_locked_logs" } })
+        );
+      });
+
+      await waitFor(() => {
+        assert.ok(getByText("解锁后日志加载成功"));
+      });
+      assert.equal(calls, 2);
+      assert.equal(queryByText("需要验证访问密码"), null);
+      assert.equal(activeIntervals.size, 1);
+    } finally {
+      window.setInterval = origSetInterval;
+      window.clearInterval = origClearInterval;
+      api.getAppLogs = origGetAppLogs;
     }
   });
 });

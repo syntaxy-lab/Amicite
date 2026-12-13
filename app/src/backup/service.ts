@@ -14,6 +14,7 @@ import type {
   BackupHistoryItem,
   FileMessageMeta,
 } from "../db/types.js";
+import type { ExportOptions } from "./exportTypes.js";
 import {
   formatExportSenderName,
   streamCsvExport,
@@ -21,6 +22,8 @@ import {
   streamJsonExport,
   streamTxtExport,
 } from "./exporters.js";
+
+export type { ExportOptions };
 
 export interface SelectableSessionItem {
   wxid: string;
@@ -61,19 +64,6 @@ export interface BackupJobState {
   updated_at: number;
 }
 
-export interface ExportOptions {
-  wxid: string;
-  sessionIds?: string[];
-  messageIds?: string[];
-  format: "html" | "txt" | "csv" | "json";
-  dateStart?: string;
-  dateEnd?: string;
-  msgTypes?: number[];
-  keyword?: string;
-  includeWxid?: boolean;
-  includeSystem?: boolean;
-  order?: "asc" | "desc";
-}
 
 export class BackupService {
   private readonly cfg: AppConfig;

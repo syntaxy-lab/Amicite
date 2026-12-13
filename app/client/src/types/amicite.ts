@@ -716,3 +716,17 @@ export interface WxBackupImportResponse extends ApiBaseResponse {
   total_added_messages?: number;
   total_media_files_copied?: number;
 }
+
+export type NavTab = "backup" | "logs" | "setting" | "help";
+
+export interface LoginModalTarget {
+  wxid: string;
+  nickname?: string;
+  head?: string;
+}
+
+export interface PasswordDialogState {
+  open: boolean;
+  account: WxAccount | null;
+  purpose: "chat" | "backup" | "restore" | "archive" | "unlock";
+}

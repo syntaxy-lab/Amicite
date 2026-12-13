@@ -587,11 +587,7 @@ export async function buildServer(
         if (LOCAL_MEDIA_PREFIXES.some((mp) => pathname.startsWith(mp))) {
           return handleMediaRequest(req, reply);
         }
-        if (req.method === "GET" && /^\/[^/]+\/(?:BackupFiles|MigrationFiles)\//.test(pathname)) {
-      return handleMediaRequest(req, reply);
-    }
-
-    return serveStaticAsset(req, reply, cfg.webDir);
+        return serveStaticAsset(req, reply, cfg.webDir);
       }
     }
 

@@ -32,6 +32,8 @@ export const THEME_STORAGE_KEY = "amicite-theme";
 export type ThemeMode = "system" | "light" | "dark";
 export const ACCOUNT_COUNT_STORAGE_KEY = "amicite-account-count";
 export const NEED_PWD_EVENT = "amicite:need-pwd";
+export const ACCOUNT_UNLOCKED_EVENT = "amicite:account-unlocked";
+export const ARCHIVE_IMPORT_PROGRESS_EVENT = "amicite:archive-import-progress";
 
 export const BRAND_EN = "Amicite";
 export const BRAND_ZH = "兰言";

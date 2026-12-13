@@ -63,12 +63,12 @@ async function throwUnauthorizedError(res: Response): Promise<never> {
   try {
     body = (await res.json()) as { wxid?: string; msg?: string; need_pwd?: boolean };
   } catch {
-    throw new Error("HTTP 401");
+    throw new ApiHttpError(401, "HTTP 401");
   }
   if (body.need_pwd && body.wxid && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(NEED_PWD_EVENT, { detail: { wxid: body.wxid } }));
   }
-  throw new Error(body.msg || "需要输入访问密码解锁此账号");
+  throw new ApiHttpError(401, body.msg || "需要输入访问密码解锁此账号");
 }
 
 export function detectPreferredVideoFormat(): "mp4" | "webm" {

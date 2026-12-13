@@ -1,8 +1,6 @@
-export interface LoginModalTarget {
-  wxid: string;
-  nickname?: string;
-  head?: string;
-}
+import type { LoginModalTarget } from "@/types/amicite";
+
+export type { LoginModalTarget };
 
 export interface LoginDialogProps {
   open: boolean;

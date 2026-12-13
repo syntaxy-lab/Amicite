@@ -218,4 +218,15 @@ export class AccountAuthManager {
     });
     return false;
   }
+
+  /**
+   * 系统级高敏管理路由门禁：若系统内存在已设密账号，要求当前会话至少已解锁任一受保护账号。
+   */
+  ensureAdminAccess(req: FastifyRequest, reply: FastifyReply): boolean {
+    const lockedUsers = this.store.listUsers().filter((u) => this.store.hasPassword(u.wxid));
+    if (lockedUsers.length === 0) return true;
+    if (lockedUsers.some((u) => this.isUnlocked(req, u.wxid))) return true;
+    const firstLocked = lockedUsers[0];
+    return firstLocked ? this.ensureAccess(req, reply, firstLocked.wxid) : true;
+  }
 }

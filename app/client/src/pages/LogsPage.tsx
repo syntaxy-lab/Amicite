@@ -42,8 +42,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { api, ApiHttpError } from "@/lib/api";
 import { copyTextWithToast } from "@/lib/browser";
+import { ACCOUNT_UNLOCKED_EVENT } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
 import type { AppLogEntry, AppLogsResponse } from "@/types/amicite";
 
@@ -99,6 +100,7 @@ export function LogsPage() {
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [authBlocked, setAuthBlocked] = useState(false);
 
   const [levelFilter, setLevelFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
@@ -152,6 +154,7 @@ export function LogsPage() {
         if (seq !== reqSeqRef.current) return;
         setAppData(res);
         setFetchError(null);
+        setAuthBlocked(false);
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         const errName = err instanceof Error ? err.name : "";
@@ -162,9 +165,13 @@ export function LogsPage() {
         if (errName === "AbortError" && !isTimeout) {
           return;
         }
+        const isUnauthorized = err instanceof ApiHttpError && err.status === 401;
+        setAuthBlocked(isUnauthorized);
         setFetchError(
           isTimeout
             ? "获取运行日志超时，后台可能正在处理大批量数据"
+            : isUnauthorized
+            ? err.message || "需要输入访问密码解锁后查看运行日志"
             : getErrorMessage(err, "获取运行日志失败")
         );
       } finally {
@@ -200,13 +207,23 @@ export function LogsPage() {
   }, [fetchAppLogs]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!autoRefresh || authBlocked) return;
     const timer = window.setInterval(() => {
       if (document.hidden || inFlightRef.current) return;
       void fetchAppLogs();
     }, LOG_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, fetchAppLogs]);
+  }, [autoRefresh, authBlocked, fetchAppLogs]);
+
+  useEffect(() => {
+    const onAccountUnlocked = () => {
+      setAuthBlocked(false);
+      setFetchError(null);
+      void fetchAppLogs({ force: true });
+    };
+    window.addEventListener(ACCOUNT_UNLOCKED_EVENT, onAccountUnlocked);
+    return () => window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onAccountUnlocked);
+  }, [fetchAppLogs]);
 
   const handleClearAppLogs = async () => {
     try {
@@ -366,7 +383,7 @@ export function LogsPage() {
           {fetchError && (
             <Alert variant="destructive">
               <AlertCircle />
-              <AlertTitle>日志加载异常</AlertTitle>
+              <AlertTitle>{authBlocked ? "需要验证访问密码" : "日志加载异常"}</AlertTitle>
               <AlertDescription className="flex w-full flex-wrap items-center justify-between gap-2">
                 <span>{fetchError}</span>
                 <Button

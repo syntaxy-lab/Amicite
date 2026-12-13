@@ -7,7 +7,7 @@ import {
   messageTypeLabel,
 } from "../db/helpers.js";
 import { readCachedMediaDataUri } from "../media/mediaServer.js";
-import type { ExportOptions } from "./service.js";
+import type { ExportOptions } from "./exportTypes.js";
 
 export type ExportSessionSummary = {
   wxid: string;

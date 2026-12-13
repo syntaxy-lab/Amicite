@@ -206,6 +206,7 @@ export function createAppRoutes(
 
     "/api/app/device_name": async (req, reply) => {
       if (req.method === "POST") {
+        if (!auth.ensureAdminAccess(req, reply)) return;
         const body = readBodyObject(req);
         const nextCustom =
           typeof body.device_name === "string" ? body.device_name.trim().slice(0, 64) : "";
@@ -239,6 +240,7 @@ export function createAppRoutes(
       if (req.method !== "POST") {
         return reply.code(405).send({ code: API_CODE.BAD_PARAMS, msg: "Method Not Allowed" });
       }
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const { started, blocked, reason, state } = await selfUpdateManager.startUpdate();
       if (blocked) {
         return reply.code(409).send({
@@ -271,6 +273,7 @@ export function createAppRoutes(
       }),
 
     "/api/app/logs": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       if (req.method === "POST") {
         appLogStore.clear();
         appLogStore.info("app", "已清空运行日志缓冲区");
@@ -298,6 +301,7 @@ export function createAppRoutes(
     },
 
     "/api/app/folders": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const q = req.query as Record<string, string | undefined>;
       if (req.method === "POST") {
         const body = readBodyObject(req);
@@ -422,7 +426,11 @@ export function createAppRoutes(
         const q = req.query as Record<string, string | undefined>;
         const body = readBodyObject(req);
         const w = extractWxidFromBodyOrQuery(req, body).trim();
-        if (w && !auth.ensureAccess(req, reply, w)) return;
+        if (w) {
+          if (!auth.ensureAccess(req, reply, w)) return;
+        } else if (!auth.ensureAdminAccess(req, reply)) {
+          return;
+        }
         const nextPath =
           typeof body.path === "string"
             ? body.path
@@ -452,7 +460,7 @@ export function createAppRoutes(
             });
           }
           try {
-            const migrated = store.migrateAccountStorage(w, nextPath, cfg.mediaCacheDir);
+            const migrated = await store.migrateAccountStorageAsync(w, nextPath, cfg.mediaCacheDir);
             mediaServer.setExtraStorageDirs(store.getAllConfiguredStorageDirs());
             return reply.send({
               code: API_CODE.OK,
@@ -546,6 +554,7 @@ export function createAppRoutes(
 
     "/api/app/storage/temp_cache": async (req, reply) => {
       if (req.method === "POST") {
+        if (!auth.ensureAdminAccess(req, reply)) return;
         const body = readBodyObject(req);
         const activeTaskUser = store.listUsers().find(
           (u) => backupCoordinator.getStatus(u.wxid).status === 1

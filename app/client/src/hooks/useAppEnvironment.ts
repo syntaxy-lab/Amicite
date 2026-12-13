@@ -4,6 +4,7 @@ import { api } from "@/lib/api";
 import {
   ACCOUNT_COUNT_STORAGE_KEY,
   API_CODE,
+  ARCHIVE_IMPORT_PROGRESS_EVENT,
   BRAND_NAME,
   TASK_STATUS,
   THEME_STORAGE_KEY,
@@ -17,7 +18,7 @@ import type {
   WxAccount,
 } from "@/types/amicite";
 
-export const ARCHIVE_IMPORT_PROGRESS_EVENT = "amicite:archive-import-progress";
+export { ARCHIVE_IMPORT_PROGRESS_EVENT };
 
 export function useThemePreference() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {

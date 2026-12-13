@@ -734,4 +734,148 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       store.close();
     }
   });
+
+  it("guards concurrent migration and DB handle reopens during migrateAccountStorageAsync and deduplicates refUrls", async () => {
+    const dir = makeTempDir("amicite-async-migrate-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const wxid = "wxid_async_mig";
+
+    try {
+      store.upsertAccountProfile({ wxid, nickname: "Async Mig", status: 0 });
+      const db = store.openAccountDb(wxid);
+      const sharedMediaUrl = `/WeChatFiles/${wxid}/BackupFiles/s1/media/shared_pic.jpg`;
+      db.upsertSessions([{ wxid: "wxid_p", nickname: "P", contact_type: 1, isgroup: false }]);
+      // Insert two messages referencing the exact same media_url
+      db.upsertMessagesBatch(wxid, "wxid_p", [
+        {
+          id: "m_dup_1",
+          msg_type: 3,
+          create_time: 1780000100,
+          speak: wxid,
+          content: "[图片]",
+          media_url: sharedMediaUrl,
+        },
+        {
+          id: "m_dup_2",
+          msg_type: 3,
+          create_time: 1780000200,
+          speak: wxid,
+          content: "[图片]",
+          media_url: sharedMediaUrl,
+        },
+      ]);
+
+      const srcMedia = path.join(cfg.dataDir, sharedMediaUrl.slice(1));
+      fs.mkdirSync(path.dirname(srcMedia), { recursive: true });
+      fs.writeFileSync(srcMedia, Buffer.from("ASYNC_MEDIA_PAYLOAD"));
+
+      const nextDir = path.join(dir, "async-custom-dir");
+      const origRename = fs.promises.rename;
+      let releaseDbRename!: () => void;
+      const dbRenameEntered = new Promise<void>((resolveEnter) => {
+        const dbRenameGate = new Promise<void>((resolveGate) => {
+          releaseDbRename = resolveGate;
+        });
+        fs.promises.rename = (async (src: fs.PathLike, dst: fs.PathLike) => {
+          if (String(src).endsWith(".db")) {
+            resolveEnter();
+            await dbRenameGate;
+          }
+          return origRename.call(fs.promises, src, dst);
+        }) as typeof fs.promises.rename;
+      });
+
+      const migrationPromise = store.migrateAccountStorageAsync(
+        wxid,
+        nextDir,
+        cfg.mediaCacheDir
+      );
+
+      try {
+        await dbRenameEntered;
+
+        // While DB move is in flight, findAccountDb returns undefined & openAccountDb/concurrent migrate throw
+        assert.equal(store.findAccountDb(wxid), undefined);
+        assert.throws(() => store.openAccountDb(wxid), /账号存储目录正在迁移中/);
+        await assert.rejects(
+          () => store.migrateAccountStorageAsync(wxid, path.join(dir, "other"), cfg.mediaCacheDir),
+          /账号存储目录正在迁移中/
+        );
+      } finally {
+        releaseDbRename();
+        fs.promises.rename = origRename;
+      }
+
+      const res = await migrationPromise;
+      assert.equal(res.migrated, true);
+      assert.equal(fs.existsSync(res.dbPath), true);
+      assert.equal(fs.existsSync(path.join(nextDir, sharedMediaUrl.slice(1))), true);
+      assert.equal(fs.existsSync(srcMedia), false);
+      assert.equal(fs.existsSync(path.join(cfg.dataDir, "WeChatFiles")), false);
+      assert.equal(store.getKV(`media_root:${wxid}`), path.resolve(nextDir));
+      assert.equal(store.openAccountDb(wxid).getSummary().messages_count, 2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("enforces ensureAdminAccess on POST /api/app/device_name when locked accounts exist", async () => {
+    const dir = makeTempDir("amicite-admin-device-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const app = await buildServer(cfg, store, { enableAccessLog: false });
+    const wxid = "wxid_admin_lock";
+
+    try {
+      // Allowed when no account has a password
+      const openPost = await app.inject({
+        method: "POST",
+        url: "/api/app/device_name",
+        payload: { device_name: "Open NAS" },
+      });
+      assert.equal(openPost.statusCode, 200);
+      assert.equal(openPost.json().custom_device_name, "Open NAS");
+
+      // Lock an account with a password
+      store.upsertAccountProfile({ wxid, nickname: "Admin Lock", status: 0 });
+      store.setPassword(wxid, "", "adminpass123");
+
+      // GET remains accessible; POST without unlock cookie returns 401 need_pwd: true
+      const getRes = await app.inject({ method: "GET", url: "/api/app/device_name" });
+      assert.equal(getRes.statusCode, 200);
+
+      const blockedPost = await app.inject({
+        method: "POST",
+        url: "/api/app/device_name",
+        payload: { device_name: "Unauthorized Rename" },
+      });
+      assert.equal(blockedPost.statusCode, 401);
+      assert.equal(blockedPost.json().need_pwd, true);
+      assert.equal(store.getKV("device_name"), "Open NAS");
+
+      // Unlock the protected account -> POST /api/app/device_name succeeds
+      const unlockRes = await app.inject({
+        method: "POST",
+        url: "/api/pwd",
+        payload: { action: "valid", w: wxid, pwd: "adminpass123" },
+      });
+      assert.equal(unlockRes.statusCode, 200);
+      assert.equal(unlockRes.json().isok, true);
+      const cookie = String(unlockRes.headers["set-cookie"]).split(";")[0]!;
+
+      const allowedPost = await app.inject({
+        method: "POST",
+        url: "/api/app/device_name",
+        headers: { cookie },
+        payload: { device_name: "Authorized NAS" },
+      });
+      assert.equal(allowedPost.statusCode, 200);
+      assert.equal(allowedPost.json().custom_device_name, "Authorized NAS");
+      assert.equal(store.getKV("device_name"), "Authorized NAS");
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
 });

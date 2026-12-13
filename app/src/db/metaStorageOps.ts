@@ -38,7 +38,92 @@ export interface MetaStorageContext {
   ) => { absPath: string; storedDbFile: string };
   findAccountDb: (wxid: string) => AccountDb | undefined;
   closeAccountDbHandle: (wxid: string) => void;
+  beginDbMove?: (wxid: string) => void;
+  endDbMove?: (wxid: string) => void;
   listUsers: () => User[];
+}
+
+function validateTargetDirPath(ctx: MetaStorageContext, rawNextDir: string): string {
+  const trimmed = rawNextDir.trim();
+  const resolvedDir = trimmed ? path.resolve(trimmed) : "";
+  if (resolvedDir && (resolvedDir === "/" || resolvedDir === path.resolve(ctx.metaDbPath))) {
+    throw new Error("目标存储目录不合法，请选择专用子目录");
+  }
+  return resolvedDir;
+}
+
+function prepareStorageMigrationPlan(
+  ctx: MetaStorageContext,
+  wxid: string,
+  resolvedDir: string,
+  defaultMediaCacheDir?: string
+) {
+  const oldCustomDir = ctx.hasCustomAccountStorageDir(wxid) ? ctx.getAccountStorageDir(wxid) : "";
+  const oldDbPath = ctx.getAccountDbPath(wxid);
+  const oldMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
+  const oldDb = ctx.findAccountDb(wxid);
+  const uniqueRefUrls = Array.from(
+    new Set((oldDb?.collectReferencedMediaUrls() ?? []).filter(Boolean))
+  );
+
+  const globalBackupPath = ctx.getKV("backup_path").trim();
+  const effectiveNextDir = resolvedDir || (globalBackupPath ? path.resolve(globalBackupPath) : "");
+  const { absPath: nextDbPath, storedDbFile } = ctx.resolveDbLocationForDir(wxid, effectiveNextDir);
+  const oldMediaBase = oldCustomDir ? path.resolve(oldCustomDir) : path.resolve(ctx.dataDir);
+  const nextMediaBase = effectiveNextDir
+    ? path.resolve(effectiveNextDir)
+    : path.resolve(ctx.dataDir);
+
+  return {
+    oldCustomDir,
+    oldDbPath,
+    oldMediaCacheDir,
+    oldDb,
+    uniqueRefUrls,
+    effectiveNextDir,
+    nextDbPath,
+    storedDbFile,
+    oldMediaBase,
+    nextMediaBase,
+  };
+}
+
+function resolveWeChatMediaMovePair(
+  rawUrl: string,
+  oldMediaBase: string,
+  nextMediaBase: string
+): { src: string; dst: string } | null {
+  let decoded = rawUrl;
+  try {
+    decoded = decodeURIComponent(rawUrl);
+  } catch {
+    // keep original
+  }
+  if (!decoded.startsWith("/WeChatFiles/")) return null;
+  const rel = decoded.slice(1);
+  const src = path.resolve(oldMediaBase, rel);
+  const dst = path.resolve(nextMediaBase, rel);
+  if (!src.startsWith(oldMediaBase + path.sep)) return null;
+  if (!dst.startsWith(nextMediaBase + path.sep)) return null;
+  return { src, dst };
+}
+
+function updateMediaRootAfterMigration(
+  ctx: MetaStorageContext,
+  wxid: string,
+  oldMediaBase: string,
+  nextMediaBase: string
+): void {
+  const currentMediaRoot = ctx.getKV(`media_root:${wxid}`).trim();
+  if (!currentMediaRoot || path.resolve(currentMediaRoot) === oldMediaBase) {
+    ctx.setKV(`media_root:${wxid}`, nextMediaBase);
+  }
+}
+
+function collectUniqueMediaHashes(refUrls: string[]): string[] {
+  return Array.from(
+    new Set(refUrls.filter(Boolean).map((u) => crypto.createHash("sha256").update(u).digest("hex")))
+  );
 }
 
 export function migrateAccountStorageImpl(
@@ -47,12 +132,8 @@ export function migrateAccountStorageImpl(
   rawNextDir: string,
   defaultMediaCacheDir?: string
 ): { path: string; dbPath: string; mediaCacheDir: string; migrated: boolean } {
-  const trimmed = rawNextDir.trim();
-  const resolvedDir = trimmed ? path.resolve(trimmed) : "";
+  const resolvedDir = validateTargetDirPath(ctx, rawNextDir);
   if (resolvedDir) {
-    if (resolvedDir === "/" || resolvedDir === path.resolve(ctx.metaDbPath)) {
-      throw new Error("目标存储目录不合法，请选择专用子目录");
-    }
     if (fs.existsSync(resolvedDir)) {
       const st = fs.statSync(resolvedDir);
       if (!st.isDirectory()) {
@@ -64,45 +145,52 @@ export function migrateAccountStorageImpl(
     fs.accessSync(resolvedDir, fs.constants.W_OK);
   }
 
-  const oldCustomDir = ctx.hasCustomAccountStorageDir(wxid) ? ctx.getAccountStorageDir(wxid) : "";
-  const oldDbPath = ctx.getAccountDbPath(wxid);
-  const oldMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
-  const oldDb = ctx.findAccountDb(wxid);
-  const refUrls = oldDb?.collectReferencedMediaUrls() ?? [];
-
-  const globalBackupPath = ctx.getKV("backup_path").trim();
-  const effectiveNextDir = resolvedDir || (globalBackupPath ? path.resolve(globalBackupPath) : "");
-  const { absPath: nextDbPath, storedDbFile } = ctx.resolveDbLocationForDir(wxid, effectiveNextDir);
+  const {
+    oldCustomDir,
+    oldDbPath,
+    oldMediaCacheDir,
+    oldDb,
+    uniqueRefUrls,
+    nextDbPath,
+    storedDbFile,
+    oldMediaBase,
+    nextMediaBase,
+  } = prepareStorageMigrationPlan(ctx, wxid, resolvedDir, defaultMediaCacheDir);
 
   let movedDb = false;
-  if (path.resolve(oldDbPath) !== path.resolve(nextDbPath)) {
-    if (oldDb) {
-      oldDb.checkpointWal("TRUNCATE");
-    }
-    ctx.closeAccountDbHandle(wxid);
-
-    if (fs.existsSync(oldDbPath)) {
-      fs.mkdirSync(path.dirname(nextDbPath), { recursive: true });
-      if (!fs.existsSync(nextDbPath)) {
-        moveFileCrossDevice(oldDbPath, nextDbPath);
-        movedDb = true;
+  ctx.beginDbMove?.(wxid);
+  try {
+    if (path.resolve(oldDbPath) !== path.resolve(nextDbPath)) {
+      if (oldDb) {
+        oldDb.checkpointWal("TRUNCATE");
       }
-      for (const suffix of ["-wal", "-shm"]) {
-        const oldSide = `${oldDbPath}${suffix}`;
-        if (fs.existsSync(oldSide)) {
-          try {
-            fs.unlinkSync(oldSide);
-          } catch {
-            // ignore stale wal/shm cleanup
+      ctx.closeAccountDbHandle(wxid);
+
+      if (fs.existsSync(oldDbPath)) {
+        fs.mkdirSync(path.dirname(nextDbPath), { recursive: true });
+        if (!fs.existsSync(nextDbPath)) {
+          moveFileCrossDevice(oldDbPath, nextDbPath);
+          movedDb = true;
+        }
+        for (const suffix of ["-wal", "-shm"]) {
+          const oldSide = `${oldDbPath}${suffix}`;
+          if (fs.existsSync(oldSide)) {
+            try {
+              fs.unlinkSync(oldSide);
+            } catch {
+              // ignore stale wal/shm cleanup
+            }
           }
         }
       }
     }
-  }
 
-  ctx.metaStmt("UPDATE accounts SET db_file = ? WHERE wxid = ?").run(storedDbFile, wxid);
-  ctx.setKV(`user_path:${wxid}`, resolvedDir);
-  ctx.setKV(`backup_path:${wxid}`, resolvedDir);
+    ctx.metaStmt("UPDATE accounts SET db_file = ? WHERE wxid = ?").run(storedDbFile, wxid);
+    ctx.setKV(`user_path:${wxid}`, resolvedDir);
+    ctx.setKV(`backup_path:${wxid}`, resolvedDir);
+  } finally {
+    ctx.endDbMove?.(wxid);
+  }
 
   const nextMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
   const moveOldMediaCache =
@@ -112,16 +200,11 @@ export function migrateAccountStorageImpl(
     oldMediaCacheDir &&
     nextMediaCacheDir &&
     path.resolve(oldMediaCacheDir) !== path.resolve(nextMediaCacheDir) &&
-    refUrls.length > 0 &&
+    uniqueRefUrls.length > 0 &&
     fs.existsSync(oldMediaCacheDir)
   ) {
     fs.mkdirSync(nextMediaCacheDir, { recursive: true });
-    const seenHashes = new Set<string>();
-    for (const u of refUrls) {
-      if (!u) continue;
-      const hash = crypto.createHash("sha256").update(u).digest("hex");
-      if (seenHashes.has(hash)) continue;
-      seenHashes.add(hash);
+    for (const hash of collectUniqueMediaHashes(uniqueRefUrls)) {
       for (const ext of [".bin", ".json"]) {
         const src = path.join(oldMediaCacheDir, `${hash}${ext}`);
         const dst = path.join(nextMediaCacheDir, `${hash}${ext}`);
@@ -147,35 +230,19 @@ export function migrateAccountStorageImpl(
     }
   }
 
-  const oldMediaBase = oldCustomDir ? path.resolve(oldCustomDir) : path.resolve(ctx.dataDir);
-  const nextMediaBase = effectiveNextDir
-    ? path.resolve(effectiveNextDir)
-    : path.resolve(ctx.dataDir);
-
-  if (oldMediaBase !== nextMediaBase && refUrls.length > 0) {
-    for (const rawUrl of refUrls) {
-      let decoded = rawUrl;
+  if (oldMediaBase !== nextMediaBase && uniqueRefUrls.length > 0) {
+    for (const rawUrl of uniqueRefUrls) {
+      const pair = resolveWeChatMediaMovePair(rawUrl, oldMediaBase, nextMediaBase);
+      if (!pair || !fs.existsSync(pair.src)) continue;
       try {
-        decoded = decodeURIComponent(rawUrl);
-      } catch {
-        // keep original
-      }
-      if (!decoded.startsWith("/WeChatFiles/")) continue;
-      const rel = decoded.slice(1);
-      const src = path.resolve(oldMediaBase, rel);
-      const dst = path.resolve(nextMediaBase, rel);
-      if (!src.startsWith(oldMediaBase + path.sep)) continue;
-      if (!dst.startsWith(nextMediaBase + path.sep)) continue;
-      if (!fs.existsSync(src)) continue;
-      try {
-        if (!fs.existsSync(dst)) {
-          fs.mkdirSync(path.dirname(dst), { recursive: true });
-          moveFileCrossDevice(src, dst);
+        if (!fs.existsSync(pair.dst)) {
+          fs.mkdirSync(path.dirname(pair.dst), { recursive: true });
+          moveFileCrossDevice(pair.src, pair.dst);
         } else {
-          const srcStat = fs.statSync(src);
-          const dstStat = fs.statSync(dst);
+          const srcStat = fs.statSync(pair.src);
+          const dstStat = fs.statSync(pair.dst);
           if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
-            fs.unlinkSync(src);
+            fs.unlinkSync(pair.src);
           }
         }
       } catch {
@@ -210,10 +277,228 @@ export function migrateAccountStorageImpl(
     }
   }
 
-  const currentMediaRoot = ctx.getKV(`media_root:${wxid}`).trim();
-  if (!currentMediaRoot || path.resolve(currentMediaRoot) === oldMediaBase) {
-    ctx.setKV(`media_root:${wxid}`, nextMediaBase);
+  updateMediaRootAfterMigration(ctx, wxid, oldMediaBase, nextMediaBase);
+
+  return {
+    path: resolvedDir,
+    dbPath: nextDbPath,
+    mediaCacheDir: nextMediaCacheDir,
+    migrated: movedDb,
+  };
+}
+
+async function moveFileCrossDeviceAsync(src: string, dst: string): Promise<void> {
+  try {
+    await fs.promises.rename(src, dst);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EXDEV") {
+      await fs.promises.copyFile(src, dst);
+      await fs.promises.unlink(src);
+      return;
+    }
+    throw err;
   }
+}
+
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pruneEmptyDirsAsync(dirPath: string, stopAt: string): Promise<void> {
+  if (path.resolve(dirPath) === stopAt) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      await pruneEmptyDirsAsync(path.join(dirPath, entry.name), stopAt);
+    }
+  }
+  try {
+    const remaining = await fs.promises.readdir(dirPath);
+    if (remaining.length === 0) {
+      await fs.promises.rmdir(dirPath);
+    }
+  } catch {
+    // ignore prune failure
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = items[idx];
+      if (item !== undefined) {
+        await worker(item);
+      }
+    }
+  });
+  await Promise.all(runners);
+}
+
+/**
+ * 异步版账号存储目录迁移，避免跨卷搬迁 GB 级媒体与数据库文件阻塞 Node.js 主事件循环。
+ */
+export async function migrateAccountStorageAsyncImpl(
+  ctx: MetaStorageContext,
+  wxid: string,
+  rawNextDir: string,
+  defaultMediaCacheDir?: string
+): Promise<{ path: string; dbPath: string; mediaCacheDir: string; migrated: boolean }> {
+  const resolvedDir = validateTargetDirPath(ctx, rawNextDir);
+  if (resolvedDir) {
+    if (await pathExistsAsync(resolvedDir)) {
+      const st = await fs.promises.stat(resolvedDir);
+      if (!st.isDirectory()) {
+        throw new Error("目标路径已存在且不是目录");
+      }
+    } else {
+      await fs.promises.mkdir(resolvedDir, { recursive: true });
+    }
+    await fs.promises.access(resolvedDir, fs.constants.W_OK);
+  }
+
+  const {
+    oldCustomDir,
+    oldDbPath,
+    oldMediaCacheDir,
+    oldDb,
+    uniqueRefUrls,
+    nextDbPath,
+    storedDbFile,
+    oldMediaBase,
+    nextMediaBase,
+  } = prepareStorageMigrationPlan(ctx, wxid, resolvedDir, defaultMediaCacheDir);
+
+  let movedDb = false;
+  ctx.beginDbMove?.(wxid);
+  try {
+    if (path.resolve(oldDbPath) !== path.resolve(nextDbPath)) {
+      if (oldDb) {
+        oldDb.checkpointWal("TRUNCATE");
+      }
+      ctx.closeAccountDbHandle(wxid);
+
+      if (await pathExistsAsync(oldDbPath)) {
+        await fs.promises.mkdir(path.dirname(nextDbPath), { recursive: true });
+        if (!(await pathExistsAsync(nextDbPath))) {
+          await moveFileCrossDeviceAsync(oldDbPath, nextDbPath);
+          movedDb = true;
+        }
+        for (const suffix of ["-wal", "-shm"]) {
+          const oldSide = `${oldDbPath}${suffix}`;
+          if (await pathExistsAsync(oldSide)) {
+            await fs.promises.unlink(oldSide).catch(() => undefined);
+          }
+        }
+      }
+    }
+
+    ctx.metaStmt("UPDATE accounts SET db_file = ? WHERE wxid = ?").run(storedDbFile, wxid);
+    ctx.setKV(`user_path:${wxid}`, resolvedDir);
+    ctx.setKV(`backup_path:${wxid}`, resolvedDir);
+  } finally {
+    ctx.endDbMove?.(wxid);
+  }
+
+  const nextMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
+  const moveOldMediaCache =
+    Boolean(oldCustomDir) &&
+    (!defaultMediaCacheDir || path.resolve(oldMediaCacheDir) !== path.resolve(defaultMediaCacheDir));
+  if (
+    oldMediaCacheDir &&
+    nextMediaCacheDir &&
+    path.resolve(oldMediaCacheDir) !== path.resolve(nextMediaCacheDir) &&
+    uniqueRefUrls.length > 0 &&
+    (await pathExistsAsync(oldMediaCacheDir))
+  ) {
+    await fs.promises.mkdir(nextMediaCacheDir, { recursive: true });
+    const uniqueHashes = collectUniqueMediaHashes(uniqueRefUrls);
+    await runWithConcurrency(uniqueHashes, 8, async (hash) => {
+      for (const ext of [".bin", ".json"]) {
+        const src = path.join(oldMediaCacheDir, `${hash}${ext}`);
+        const dst = path.join(nextMediaCacheDir, `${hash}${ext}`);
+        if (!(await pathExistsAsync(src))) continue;
+        try {
+          if (!(await pathExistsAsync(dst))) {
+            if (moveOldMediaCache) {
+              await moveFileCrossDeviceAsync(src, dst);
+            } else {
+              await fs.promises.copyFile(src, dst);
+            }
+          } else if (moveOldMediaCache) {
+            const [srcStat, dstStat] = await Promise.all([
+              fs.promises.stat(src),
+              fs.promises.stat(dst),
+            ]);
+            if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
+              await fs.promises.unlink(src);
+            }
+          }
+        } catch {
+          // ignore individual media cache migrate failure
+        }
+      }
+    });
+  }
+
+  if (oldMediaBase !== nextMediaBase && uniqueRefUrls.length > 0) {
+    const mkdirPromises = new Map<string, Promise<void>>();
+    const ensureDirOnceAsync = (dirPath: string): Promise<void> => {
+      const resolved = path.resolve(dirPath);
+      let pending = mkdirPromises.get(resolved);
+      if (!pending) {
+        pending = fs.promises.mkdir(resolved, { recursive: true }).then(() => undefined);
+        mkdirPromises.set(resolved, pending);
+      }
+      return pending;
+    };
+
+    await runWithConcurrency(uniqueRefUrls, 8, async (rawUrl) => {
+      const pair = resolveWeChatMediaMovePair(rawUrl, oldMediaBase, nextMediaBase);
+      if (!pair || !(await pathExistsAsync(pair.src))) return;
+      try {
+        if (!(await pathExistsAsync(pair.dst))) {
+          await ensureDirOnceAsync(path.dirname(pair.dst));
+          await moveFileCrossDeviceAsync(pair.src, pair.dst);
+        } else {
+          const [srcStat, dstStat] = await Promise.all([
+            fs.promises.stat(pair.src),
+            fs.promises.stat(pair.dst),
+          ]);
+          if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
+            await fs.promises.unlink(pair.src);
+          }
+        }
+      } catch {
+        // ignore attachment move failure
+      }
+    });
+
+    const oldWeChatFilesRoot = path.join(oldMediaBase, "WeChatFiles");
+    if (await pathExistsAsync(oldWeChatFilesRoot)) {
+      await pruneEmptyDirsAsync(oldWeChatFilesRoot, oldMediaBase);
+    }
+  }
+
+  updateMediaRootAfterMigration(ctx, wxid, oldMediaBase, nextMediaBase);
 
   return {
     path: resolvedDir,

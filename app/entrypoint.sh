@@ -9,7 +9,39 @@ MIGRATE_MARKER="$DATA_DIR/.legacy_fpk_migrated"
 if [ ! -e "$MIGRATE_MARKER" ] && [ -f "$LEGACY_SHARE_DATA/meta.db" ]; then
   HAS_EXISTING_ACCOUNTS="$(find "$DATA_DIR/accounts" -maxdepth 1 -type f -name '*.db' 2>/dev/null | head -n 1 || true)"
   HAS_LEGACY_ACCOUNTS="$(find "$LEGACY_SHARE_DATA/accounts" -maxdepth 1 -type f -name '*.db' 2>/dev/null | head -n 1 || true)"
-  if [ -z "$HAS_EXISTING_ACCOUNTS" ] && [ -n "$HAS_LEGACY_ACCOUNTS" ]; then
+  SHOULD_MIGRATE="0"
+  if [ -z "$HAS_EXISTING_ACCOUNTS" ]; then
+    if [ -n "$HAS_LEGACY_ACCOUNTS" ]; then
+      SHOULD_MIGRATE="1"
+    else
+      SHOULD_MIGRATE="$(node --no-warnings=ExperimentalWarning -e '
+        const fs = require("node:fs");
+        const { DatabaseSync } = require("node:sqlite");
+        const dataMeta = process.argv[1];
+        const legacyMeta = process.argv[2];
+        function countAccounts(dbPath, missingOrEmptyValue, errorValue) {
+          if (!fs.existsSync(dbPath)) return missingOrEmptyValue;
+          let db = null;
+          try {
+            if (fs.statSync(dbPath).size === 0) return missingOrEmptyValue;
+            db = new DatabaseSync(dbPath, { readOnly: true });
+            const tbl = db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "accounts");
+            if (!tbl) return missingOrEmptyValue;
+            const row = db.prepare("SELECT COUNT(*) AS cnt FROM accounts").get();
+            return Number((row && row.cnt) || 0);
+          } catch {
+            return errorValue;
+          } finally {
+            try { if (db) db.close(); } catch {}
+          }
+        }
+        const dataCount = countAccounts(dataMeta, 0, -1);
+        const legacyCount = countAccounts(legacyMeta, 0, 0);
+        process.stdout.write(dataCount === 0 && legacyCount > 0 ? "1" : "0");
+      ' "$DATA_DIR/meta.db" "$LEGACY_SHARE_DATA/meta.db" 2>/dev/null || echo "0")"
+    fi
+  fi
+  if [ "$SHOULD_MIGRATE" = "1" ]; then
     echo "[entrypoint] migrating legacy FPK data from $LEGACY_SHARE_DATA to $DATA_DIR..."
     if node -e '
       const fs = require("node:fs");

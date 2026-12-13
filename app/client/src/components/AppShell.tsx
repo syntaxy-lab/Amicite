@@ -57,9 +57,9 @@ import {
   TASK_STATUS,
   type ThemeMode,
 } from "@/lib/constants";
-import type { WxAccount } from "@/types/amicite";
+import type { NavTab, WxAccount } from "@/types/amicite";
 
-export type NavTab = "backup" | "logs" | "setting" | "help";
+export type { NavTab };
 
 interface AppShellProps {
   activeTab: NavTab;

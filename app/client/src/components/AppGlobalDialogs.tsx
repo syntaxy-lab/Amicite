@@ -1,11 +1,10 @@
 import { DeleteAccountDialog } from "@/components/DeleteAccountDialog";
 import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
-import { LoginDialog, type LoginModalTarget } from "@/components/LoginDialog";
+import { LoginDialog } from "@/components/LoginDialog";
 import { PasswordDialog } from "@/components/PasswordDialog";
 import { RestoreDialog } from "@/components/RestoreDialog";
 import { SelectiveBackupDialog } from "@/components/SelectiveBackupDialog";
-import type { PasswordDialogState } from "@/hooks/useAppController";
-import type { WxAccount } from "@/types/amicite";
+import type { LoginModalTarget, PasswordDialogState, WxAccount } from "@/types/amicite";
 
 interface AppGlobalDialogsProps {
   accounts: WxAccount[];

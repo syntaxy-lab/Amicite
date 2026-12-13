@@ -24,6 +24,7 @@ import {
 import {
   getHealthStatsImpl,
   type MetaStorageContext,
+  migrateAccountStorageAsyncImpl,
   migrateAccountStorageImpl,
   syncOrphanAccountDbsImpl,
 } from "./metaStorageOps.js";
@@ -44,6 +45,8 @@ export class SqliteStore {
   private readonly metaStmts = new Map<string, StatementSync>();
   private readonly accountPool = new Map<string, AccountDb>();
   private readonly ignoredOrphanFiles = new Map<string, number>();
+  private readonly migratingAccounts = new Set<string>();
+  private readonly migratingDbAccounts = new Set<string>();
   private readonly maxOpenAccounts: number;
 
   private constructor(dataDir: string, maxOpenAccounts = DEFAULT_MAX_OPEN_ACCOUNTS) {
@@ -136,6 +139,12 @@ export class SqliteStore {
       resolveDbLocationForDir: (wxid, dir) => this.resolveDbLocationForDir(wxid, dir),
       findAccountDb: (wxid) => this.findAccountDb(wxid),
       closeAccountDbHandle: (wxid) => this.closeAccountDbHandle(wxid),
+      beginDbMove: (wxid) => {
+        this.migratingDbAccounts.add(wxid);
+      },
+      endDbMove: (wxid) => {
+        this.migratingDbAccounts.delete(wxid);
+      },
       listUsers: () => this.listUsers(),
     };
   }
@@ -229,10 +238,47 @@ export class SqliteStore {
     rawNextDir: string,
     defaultMediaCacheDir?: string
   ): { path: string; dbPath: string; mediaCacheDir: string; migrated: boolean } {
-    return migrateAccountStorageImpl(this.getStorageCtx(), wxid, rawNextDir, defaultMediaCacheDir);
+    if (this.migratingAccounts.has(wxid)) {
+      throw new Error("账号存储目录正在迁移中，请稍后再试");
+    }
+    this.migratingAccounts.add(wxid);
+    try {
+      return migrateAccountStorageImpl(
+        this.getStorageCtx(),
+        wxid,
+        rawNextDir,
+        defaultMediaCacheDir
+      );
+    } finally {
+      this.migratingAccounts.delete(wxid);
+    }
+  }
+
+  async migrateAccountStorageAsync(
+    wxid: string,
+    rawNextDir: string,
+    defaultMediaCacheDir?: string
+  ): Promise<{ path: string; dbPath: string; mediaCacheDir: string; migrated: boolean }> {
+    if (this.migratingAccounts.has(wxid)) {
+      throw new Error("账号存储目录正在迁移中，请稍后再试");
+    }
+    this.migratingAccounts.add(wxid);
+    try {
+      return await migrateAccountStorageAsyncImpl(
+        this.getStorageCtx(),
+        wxid,
+        rawNextDir,
+        defaultMediaCacheDir
+      );
+    } finally {
+      this.migratingAccounts.delete(wxid);
+    }
   }
 
   findAccountDb(wxid: string): AccountDb | undefined {
+    if (this.migratingDbAccounts.has(wxid)) {
+      return undefined;
+    }
     const existing = this.accountPool.get(wxid);
     if (existing) {
       this.touchAccountHandle(wxid, existing);
@@ -246,6 +292,9 @@ export class SqliteStore {
   }
 
   openAccountDb(wxid: string): AccountDb {
+    if (this.migratingDbAccounts.has(wxid)) {
+      throw new Error("账号存储目录正在迁移中，请稍后再试");
+    }
     const existing = this.accountPool.get(wxid);
     if (existing) {
       this.touchAccountHandle(wxid, existing);

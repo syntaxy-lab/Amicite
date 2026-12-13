@@ -6,9 +6,9 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { decode as decodeSilkPcm } from "silk-wasm";
-import { normalizeWxBackupMediaUrl } from "../backup/wxBackupTypes.js";
 import type { FileMessageMeta } from "../db/types.js";
 import { buildContentDisposition } from "./filePreview.js";
+import { normalizeWxBackupMediaUrl } from "./mediaPath.js";
 import { isCacheableMediaPath, sendFileWithRange } from "./mediaServer.js";
 import { detectWxenPayloadOffsetAsync, isWxenFileAsync } from "./wxenFormat.js";
 
