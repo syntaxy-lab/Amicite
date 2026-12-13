@@ -84,8 +84,15 @@ export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore)
 }
 
 async function yieldToEventLoop(): Promise<void> {
+  if (typeof setImmediate === "function") {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return;
+  }
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
+
+const STAT_BATCH_SIZE = 64;
+const UNLINK_BATCH_SIZE = 32;
 
 export interface DeepTempCacheCleanupResult extends StorageTempCacheReport {
   deleted_files: number;
@@ -235,8 +242,8 @@ async function findAccountDirsInRoot(root: string): Promise<string[]> {
 }
 
 interface ScannedCleanupTargets {
-  encryptedFiles: Array<{ path: string; size: number }>;
-  abortedUnreferencedFiles: Array<{ path: string; size: number; safeToClean: boolean }>;
+  encryptedFiles: Array<{ root: string; path: string; size: number }>;
+  abortedUnreferencedFiles: Array<{ root: string; path: string; size: number; safeToClean: boolean }>;
   stagingPaths: Array<{ path: string; size: number; isDir: boolean }>;
   scannedRoots: string[];
   detectedDirs: StorageDetectedDir[];
@@ -302,24 +309,20 @@ async function scanSubtreeTargets(params: {
     return;
   }
 
+  const dirEntries: Array<{ full: string; nextRel: string }> = [];
+  const fileEntries: Array<{ name: string; full: string; nextRel: string }> = [];
+
   for (const entry of entries) {
-    counter.walked += 1;
-    if (counter.walked % 100 === 0) {
-      await yieldToEventLoop();
-    }
     const full = path.join(params.dirPath, entry.name);
     const nextRel = params.relFromBucket
       ? `${params.relFromBucket}/${entry.name}`
       : entry.name;
 
     if (entry.isDirectory()) {
-      await scanSubtreeTargets({
-        ...params,
-        dirPath: full,
-        relFromBucket: nextRel,
-        depth: depth + 1,
-        counter,
-      });
+      if (!params.collectUnreferencedMigrationFiles && entry.name === "media") {
+        continue;
+      }
+      dirEntries.push({ full, nextRel });
       continue;
     }
 
@@ -332,29 +335,59 @@ async function scanSubtreeTargets(params: {
     ) {
       continue;
     }
-
-    let size = 0;
-    try {
-      size = (await fs.promises.stat(full)).size;
-    } catch {
+    if (!params.collectUnreferencedMigrationFiles && !ENCRYPTED_OR_TEMP_FILE_RE.test(entry.name)) {
       continue;
     }
+    fileEntries.push({ name: entry.name, full, nextRel });
+  }
 
-    if (ENCRYPTED_OR_TEMP_FILE_RE.test(entry.name)) {
-      params.encryptedOut.push({ path: full, size });
-      continue;
+  for (let i = 0; i < fileEntries.length; i += STAT_BATCH_SIZE) {
+    const batch = fileEntries.slice(i, i + STAT_BATCH_SIZE);
+    const stats = await Promise.all(
+      batch.map(async (f) => {
+        try {
+          return (await fs.promises.stat(f.full)).size;
+        } catch {
+          return -1;
+        }
+      })
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      const size = stats[j] ?? -1;
+      if (size < 0) continue;
+      const item = batch[j]!;
+      if (ENCRYPTED_OR_TEMP_FILE_RE.test(item.name)) {
+        params.encryptedOut.push({ path: item.full, size });
+      } else if (params.collectUnreferencedMigrationFiles && params.bucketName === "MigrationFiles") {
+        const bucketRel = `${params.bucketName}/${item.nextRel}`;
+        const accountRel = `${params.accountDirName}/${bucketRel}`;
+        const fullWeChatRel = `WeChatFiles/${accountRel}`;
+        params.migrationCandidatesOut.push({
+          path: item.full,
+          size,
+          keys: [bucketRel, accountRel, fullWeChatRel],
+        });
+      }
     }
+    counter.walked += batch.length;
+    if (counter.walked % 2000 < STAT_BATCH_SIZE) {
+      await yieldToEventLoop();
+    }
+  }
 
-    if (params.collectUnreferencedMigrationFiles && params.bucketName === "MigrationFiles") {
-      const bucketRel = `${params.bucketName}/${nextRel}`;
-      const accountRel = `${params.accountDirName}/${bucketRel}`;
-      const fullWeChatRel = `WeChatFiles/${accountRel}`;
-      params.migrationCandidatesOut.push({
-        path: full,
-        size,
-        keys: [bucketRel, accountRel, fullWeChatRel],
-      });
-    }
+  for (let i = 0; i < dirEntries.length; i += 8) {
+    const subBatch = dirEntries.slice(i, i + 8);
+    await Promise.all(
+      subBatch.map((d) =>
+        scanSubtreeTargets({
+          ...params,
+          dirPath: d.full,
+          relFromBucket: d.nextRel,
+          depth: depth + 1,
+          counter,
+        })
+      )
+    );
   }
 }
 
@@ -380,11 +413,18 @@ function isAccountDirActiveUpload(
 async function scanAllCleanupTargets(
   cfg: AppConfig,
   store: SqliteStore,
-  activeUploadSet: Set<string>
+  activeUploadSet: Set<string>,
+  opts?: { includeUnreferencedCandidates?: boolean }
 ): Promise<ScannedCleanupTargets> {
+  const includeUnreferencedCandidates = opts?.includeUnreferencedCandidates !== false;
   const scannedRoots = await resolveUniqueRoots(cfg, store);
-  const encryptedFiles: Array<{ path: string; size: number }> = [];
-  const abortedUnreferencedFiles: Array<{ path: string; size: number; safeToClean: boolean }> = [];
+  const encryptedFiles: Array<{ root: string; path: string; size: number }> = [];
+  const abortedUnreferencedFiles: Array<{
+    root: string;
+    path: string;
+    size: number;
+    safeToClean: boolean;
+  }> = [];
   const stagingPaths: Array<{ path: string; size: number; isDir: boolean }> = [];
   const seenFilePaths = new Set<string>();
   const pendingMigrationCandidates: Array<{
@@ -455,7 +495,7 @@ async function scanAllCleanupTargets(
               const st = await fs.promises.stat(fullSub);
               if (!seenFilePaths.has(fullSub)) {
                 seenFilePaths.add(fullSub);
-                encryptedFiles.push({ path: fullSub, size: st.size });
+                encryptedFiles.push({ root, path: fullSub, size: st.size });
                 rootAcc.encrypted_temp_bytes += st.size;
                 rootAcc.encrypted_temp_files += 1;
               }
@@ -465,9 +505,9 @@ async function scanAllCleanupTargets(
             continue;
           }
           if (!sub.isDirectory() || sub.name === "media") continue;
-          // Unreferenced media is listed for review only. An absent DB path or an empty `.xb`
-          // cannot prove that migration media has been imported, so these files are never deleted.
-          const collectUnreferencedMigrationFiles = bucketName === "MigrationFiles";
+          // Unreferenced media is listed for review or opt-in cleanup only.
+          const collectUnreferencedMigrationFiles =
+            includeUnreferencedCandidates && bucketName === "MigrationFiles";
 
           const encLocal: Array<{ path: string; size: number }> = [];
           const migrationCandidatesLocal: MigrationCandidate[] = [];
@@ -484,7 +524,7 @@ async function scanAllCleanupTargets(
           for (const item of encLocal) {
             if (!seenFilePaths.has(item.path)) {
               seenFilePaths.add(item.path);
-              encryptedFiles.push(item);
+              encryptedFiles.push({ root, ...item });
               rootAcc.encrypted_temp_bytes += item.size;
               rootAcc.encrypted_temp_files += 1;
             }
@@ -505,13 +545,13 @@ async function scanAllCleanupTargets(
     const referencedKeys = await collectAllReferencedMediaKeysAsync(store);
     for (let i = 0; i < pendingMigrationCandidates.length; i += 1) {
       const { root, item, safeToClean } = pendingMigrationCandidates[i]!;
-      if (i > 0 && i % 200 === 0) {
+      if (i > 0 && i % 5000 === 0) {
         await yieldToEventLoop();
       }
       if (seenFilePaths.has(item.path)) continue;
       if (item.keys.some((k) => referencedKeys.has(k))) continue;
       seenFilePaths.add(item.path);
-      abortedUnreferencedFiles.push({ path: item.path, size: item.size, safeToClean });
+      abortedUnreferencedFiles.push({ root, path: item.path, size: item.size, safeToClean });
       const rootAcc = getRootAcc(root);
       rootAcc.aborted_unreferenced_bytes += item.size;
       rootAcc.aborted_unreferenced_files += 1;
@@ -706,7 +746,13 @@ export async function executeDeepTempCacheCleanup(params: {
     }
   }
 
-  const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet);
+  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
+  const cachedEntry = tempCacheReportCache.get(cacheKey);
+  const prevReport = cachedEntry && Date.now() < cachedEntry.expiresAt ? cachedEntry.report : null;
+
+  const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet, {
+    includeUnreferencedCandidates: Boolean(params.includeUnreferencedMigration),
+  });
   const diskCandidates = [
     ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
     ...targets.scannedRoots,
@@ -718,6 +764,8 @@ export async function executeDeepTempCacheCleanup(params: {
   let unlinkedBytes = 0;
   let readonlyBlocked = false;
   const touchedDirs = new Set<string>();
+  const deletedEncByRoot = new Map<string, { bytes: number; count: number }>();
+  const deletedUnrefByRoot = new Map<string, { bytes: number; count: number }>();
 
   for (const item of targets.stagingPaths) {
     try {
@@ -738,35 +786,38 @@ export async function executeDeepTempCacheCleanup(params: {
     }
   }
 
-  if (params.includeEncryptedTemp !== false) {
-    for (let i = 0; i < targets.encryptedFiles.length; i += 1) {
-      if (i > 0 && i % 100 === 0) await yieldToEventLoop();
-      const item = targets.encryptedFiles[i]!;
-      try {
-        await fs.promises.unlink(item.path);
-        deletedFiles += 1;
-        unlinkedBytes += item.size;
-        touchedDirs.add(path.dirname(item.path));
-      } catch (err) {
-        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
-      }
+  const unlinkBatch = async (
+    items: Array<{ root: string; path: string; size: number }>,
+    byRoot: Map<string, { bytes: number; count: number }>
+  ) => {
+    for (let i = 0; i < items.length; i += UNLINK_BATCH_SIZE) {
+      const batch = items.slice(i, i + UNLINK_BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (item) => {
+          try {
+            await fs.promises.unlink(item.path);
+            deletedFiles += 1;
+            unlinkedBytes += item.size;
+            touchedDirs.add(path.dirname(item.path));
+            const acc = byRoot.get(item.root) ?? { bytes: 0, count: 0 };
+            acc.bytes += item.size;
+            acc.count += 1;
+            byRoot.set(item.root, acc);
+          } catch (err) {
+            if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
+          }
+        })
+      );
     }
+  };
+
+  if (params.includeEncryptedTemp !== false) {
+    await unlinkBatch(targets.encryptedFiles, deletedEncByRoot);
   }
 
   if (params.includeUnreferencedMigration) {
-    for (let i = 0; i < targets.abortedUnreferencedFiles.length; i += 1) {
-      if (i > 0 && i % 200 === 0) await yieldToEventLoop();
-      const item = targets.abortedUnreferencedFiles[i]!;
-      if (!item.safeToClean) continue;
-      try {
-        await fs.promises.unlink(item.path);
-        deletedFiles += 1;
-        unlinkedBytes += item.size;
-        touchedDirs.add(path.dirname(item.path));
-      } catch (err) {
-        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
-      }
-    }
+    const safeTargets = targets.abortedUnreferencedFiles.filter((f) => f.safeToClean);
+    await unlinkBatch(safeTargets, deletedUnrefByRoot);
   }
 
   if (touchedDirs.size > 0) {
@@ -782,13 +833,86 @@ export async function executeDeepTempCacheCleanup(params: {
   }
 
   invalidateStorageTempCache(cfg, store);
-  const afterReport = await inspectStorageTempCache({
-    cfg,
-    store,
-    mediaServer,
-    forceRefresh: true,
-    activeUploadWxids: activeUploadSet,
-  });
+
+  let afterReport: StorageTempCacheReport;
+  if (prevReport) {
+    const diskAfter = await readDiskSpace(diskCandidates);
+    const totalEncDeletedBytes = [...deletedEncByRoot.values()].reduce((a, b) => a + b.bytes, 0);
+    const totalEncDeletedFiles = [...deletedEncByRoot.values()].reduce((a, b) => a + b.count, 0);
+    const totalUnrefDeletedBytes = [...deletedUnrefByRoot.values()].reduce((a, b) => a + b.bytes, 0);
+    const totalUnrefDeletedFiles = [...deletedUnrefByRoot.values()].reduce((a, b) => a + b.count, 0);
+
+    const encryptedTempBytes = Math.max(0, prevReport.encrypted_temp_bytes - totalEncDeletedBytes);
+    const encryptedTempFiles = Math.max(0, prevReport.encrypted_temp_files - totalEncDeletedFiles);
+    const abortedUnreferencedBytes = Math.max(
+      0,
+      prevReport.aborted_unreferenced_bytes - totalUnrefDeletedBytes
+    );
+    const abortedUnreferencedFiles = Math.max(
+      0,
+      prevReport.aborted_unreferenced_files - totalUnrefDeletedFiles
+    );
+    const updateStagingBytes = 0;
+    const mediaCacheBytes = mediaServer?.getCacheBytes() ?? 0;
+    const reclaimableBytes = updateStagingBytes + encryptedTempBytes;
+    const uselessCacheBytes =
+      updateStagingBytes + mediaCacheBytes + encryptedTempBytes + abortedUnreferencedBytes;
+    const rawDiskLowSpace =
+      diskAfter.totalBytes > 0 &&
+      (diskAfter.freeBytes < LOW_DISK_FREE_BYTES ||
+        diskAfter.freeBytes / diskAfter.totalBytes < LOW_DISK_FREE_RATIO);
+
+    const nextDetectedDirs: StorageDetectedDir[] = [];
+    for (const dir of prevReport.detected_dirs) {
+      const encDec = deletedEncByRoot.get(dir.path) ?? { bytes: 0, count: 0 };
+      const unrefDec = deletedUnrefByRoot.get(dir.path) ?? { bytes: 0, count: 0 };
+      const encBytes = Math.max(0, dir.encrypted_temp_bytes - encDec.bytes);
+      const encCount = Math.max(0, dir.encrypted_temp_files - encDec.count);
+      const unrefBytes = Math.max(0, dir.aborted_unreferenced_bytes - unrefDec.bytes);
+      const unrefCount = Math.max(0, dir.aborted_unreferenced_files - unrefDec.count);
+      const totalBytes = encBytes + unrefBytes;
+      if (totalBytes > 0) {
+        nextDetectedDirs.push({
+          path: dir.path,
+          encrypted_temp_bytes: encBytes,
+          encrypted_temp_files: encCount,
+          aborted_unreferenced_bytes: unrefBytes,
+          aborted_unreferenced_files: unrefCount,
+          total_bytes: totalBytes,
+        });
+      }
+    }
+    nextDetectedDirs.sort((a, b) => b.total_bytes - a.total_bytes);
+
+    afterReport = {
+      disk_free_bytes: diskAfter.freeBytes,
+      disk_total_bytes: diskAfter.totalBytes,
+      disk_low_space: rawDiskLowSpace && uselessCacheBytes >= LOW_DISK_CACHE_WARN_BYTES,
+      active_upload: prevReport.active_upload,
+      encrypted_temp_bytes: encryptedTempBytes,
+      encrypted_temp_files: encryptedTempFiles,
+      aborted_unreferenced_bytes: abortedUnreferencedBytes,
+      aborted_unreferenced_files: abortedUnreferencedFiles,
+      update_staging_bytes: updateStagingBytes,
+      media_cache_bytes: mediaCacheBytes,
+      reclaimable_bytes: reclaimableBytes,
+      scanned_roots: prevReport.scanned_roots,
+      detected_dirs: nextDetectedDirs,
+    };
+    tempCacheReportCache.set(cacheKey, {
+      report: afterReport,
+      expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
+    });
+  } else {
+    afterReport = await inspectStorageTempCache({
+      cfg,
+      store,
+      mediaServer,
+      forceRefresh: true,
+      activeUploadWxids: activeUploadSet,
+    });
+  }
+
   const actualDiskFreedBytes = Math.max(
     0,
     afterReport.disk_free_bytes - diskBefore.freeBytes

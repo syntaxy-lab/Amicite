@@ -131,6 +131,26 @@ export function createAppRoutes(
     }
   );
 
+  const collectActiveUploadState = () => {
+    const activeUploadWxids = new Set<string>();
+    const protection = backupCoordinator.getActiveBackupProtectionState();
+    for (const wxid of protection.activeWxids) {
+      activeUploadWxids.add(wxid);
+      for (const alias of store.getRemoteAliasesForCanonical(wxid)) {
+        activeUploadWxids.add(alias);
+      }
+    }
+    for (const u of store.listUsers()) {
+      if (backupCoordinator.getStatus(u.wxid).status === 1) {
+        activeUploadWxids.add(u.wxid);
+        for (const alias of store.getRemoteAliasesForCanonical(u.wxid)) {
+          activeUploadWxids.add(alias);
+        }
+      }
+    }
+    return { activeUploadWxids, protection };
+  };
+
   return {
     "/api/events/stream": async (req, reply) => {
       reply.hijack();
@@ -189,6 +209,13 @@ export function createAppRoutes(
       const users = store.listUsers().map((u) => toLocalAccountDto(u));
       const device = resolveDeviceNameInfo(cfg, () => store.getKV("device_name"));
       const notice = backupCoordinator.consumeLatestNotice();
+      const { activeUploadWxids } = collectActiveUploadState();
+      void inspectStorageTempCache({
+        cfg,
+        store,
+        mediaServer,
+        activeUploadWxids,
+      }).catch(() => null);
       return reply.send({
         code: API_CODE.OK,
         msg: "ok",
@@ -571,22 +598,7 @@ export function createAppRoutes(
     },
 
     "/api/app/storage/temp_cache": async (req, reply) => {
-      const activeUploadWxids = new Set<string>();
-      const protection = backupCoordinator.getActiveBackupProtectionState();
-      for (const wxid of protection.activeWxids) {
-        activeUploadWxids.add(wxid);
-        for (const alias of store.getRemoteAliasesForCanonical(wxid)) {
-          activeUploadWxids.add(alias);
-        }
-      }
-      for (const u of store.listUsers()) {
-        if (backupCoordinator.getStatus(u.wxid).status === 1) {
-          activeUploadWxids.add(u.wxid);
-          for (const alias of store.getRemoteAliasesForCanonical(u.wxid)) {
-            activeUploadWxids.add(alias);
-          }
-        }
-      }
+      const { activeUploadWxids, protection } = collectActiveUploadState();
 
       if (req.method === "POST") {
         if (!auth.ensureAdminAccess(req, reply)) return;

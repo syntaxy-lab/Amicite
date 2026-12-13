@@ -100,7 +100,23 @@ export function StorageCacheBanner({
   };
 
   if (!report) {
-    return null;
+    if (variant !== "card" || !loading) {
+      return null;
+    }
+    return (
+      <Card className="gap-4 py-5">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sparkles className="size-4 text-primary" />
+            存储空间与传输缓存清理
+          </CardTitle>
+          <CardDescription className="flex items-center gap-2">
+            <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+            正在扫描存储目录与缓存残留，请稍候...
+          </CardDescription>
+        </CardHeader>
+      </Card>
+    );
   }
 
   const diskTotal = report.disk_total_bytes;
