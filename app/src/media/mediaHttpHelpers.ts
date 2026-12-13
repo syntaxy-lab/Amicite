@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { FastifyReply, FastifyRequest } from "fastify";
+import type { HttpByteStreamRequest, HttpByteStreamResponder } from "../domain/httpStream.js";
 import { MEDIA_CACHE_CONTROL } from "../constants.js";
 
 export const ACCOUNT_BUCKET_REL_RE = /^\/[^/]+\/(?:BackupFiles|MigrationFiles)\//;
@@ -152,8 +152,8 @@ function parseByteRange(
 }
 
 export async function sendFileWithRange(
-  req: FastifyRequest,
-  reply: FastifyReply,
+  req: HttpByteStreamRequest,
+  reply: HttpByteStreamResponder,
   filePath: string,
   contentType: string,
   cacheHeader = MEDIA_CACHE_CONTROL,
@@ -182,10 +182,9 @@ export async function sendFileWithRange(
   const range = parseByteRange(req.headers.range, size);
   if (range) {
     const chunkLen = range.end - range.start + 1;
-    reply
-      .code(206)
-      .header("Content-Range", `bytes ${range.start}-${range.end}/${size}`)
-      .header("Content-Length", String(chunkLen));
+    reply.code(206);
+    reply.header("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+    reply.header("Content-Length", String(chunkLen));
     reply.send(
       fs.createReadStream(filePath, {
         start: dataOffset + range.start,

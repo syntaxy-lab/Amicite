@@ -21,6 +21,7 @@ export interface StorageDetectedDir {
   aborted_unreferenced_bytes: number;
   aborted_unreferenced_files: number;
   total_bytes: number;
+  has_unsynced_xb?: boolean;
 }
 
 export interface StorageTempCacheReport {
@@ -28,6 +29,8 @@ export interface StorageTempCacheReport {
   disk_total_bytes: number;
   disk_low_space: boolean;
   active_upload?: boolean;
+  has_unsynced_xb?: boolean;
+  cleanable_unreferenced_bytes?: number;
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;
@@ -439,6 +442,7 @@ async function scanAllCleanupTargets(
       encrypted_temp_files: number;
       aborted_unreferenced_bytes: number;
       aborted_unreferenced_files: number;
+      has_unsynced_xb: boolean;
     }
   >();
   const getRootAcc = (root: string) => {
@@ -449,6 +453,7 @@ async function scanAllCleanupTargets(
         encrypted_temp_files: 0,
         aborted_unreferenced_bytes: 0,
         aborted_unreferenced_files: 0,
+        has_unsynced_xb: false,
       };
       detectedByRoot.set(root, acc);
     }
@@ -467,6 +472,7 @@ async function scanAllCleanupTargets(
       const canonicalWxid = resolveAccountCanonicalWxid(store, accountDirName);
       const accountDb = store.findAccountDb(canonicalWxid);
       if (accountDb?.getMetaString("xb_fast_in_progress") === "1") {
+        rootAcc.has_unsynced_xb = true;
         continue;
       }
       const xbState = inspectSharedXbSyncState({
@@ -476,6 +482,7 @@ async function scanAllCleanupTargets(
         useCache: false,
       });
       if (xbState.hasUnsyncedChanges) {
+        rootAcc.has_unsynced_xb = true;
         continue;
       }
       const unreferencedSafeToClean =
@@ -591,7 +598,7 @@ async function scanAllCleanupTargets(
   const detectedDirs: StorageDetectedDir[] = [];
   for (const [rootPath, acc] of detectedByRoot.entries()) {
     const totalBytes = acc.encrypted_temp_bytes + acc.aborted_unreferenced_bytes;
-    if (totalBytes > 0) {
+    if (totalBytes > 0 || acc.has_unsynced_xb) {
       detectedDirs.push({
         path: rootPath,
         encrypted_temp_bytes: acc.encrypted_temp_bytes,
@@ -599,6 +606,7 @@ async function scanAllCleanupTargets(
         aborted_unreferenced_bytes: acc.aborted_unreferenced_bytes,
         aborted_unreferenced_files: acc.aborted_unreferenced_files,
         total_bytes: totalBytes,
+        has_unsynced_xb: acc.has_unsynced_xb,
       });
     }
   }
@@ -656,6 +664,11 @@ export async function inspectStorageTempCache(params: {
       (acc, f) => acc + f.size,
       0
     );
+    const cleanableUnreferencedBytes = targets.abortedUnreferencedFiles.reduce(
+      (acc, f) => acc + (f.safeToClean ? f.size : 0),
+      0
+    );
+    const hasUnsyncedXb = targets.detectedDirs.some((d) => Boolean(d.has_unsynced_xb));
     const updateStagingBytes = targets.stagingPaths.reduce((acc, f) => acc + f.size, 0);
     const mediaCacheBytes = mediaServer?.getCacheBytes() ?? 0;
     // 应用更新暂存与非活跃/已入库账号的协议加密传输分片 (BAK_* / Backup.db*) 均可安全一键清理。
@@ -675,6 +688,8 @@ export async function inspectStorageTempCache(params: {
       disk_total_bytes: disk.totalBytes,
       disk_low_space: diskLowSpace,
       active_upload: activeUploadSet.size > 0,
+      has_unsynced_xb: hasUnsyncedXb,
+      cleanable_unreferenced_bytes: cleanableUnreferencedBytes,
       encrypted_temp_bytes: encryptedTempBytes,
       encrypted_temp_files: targets.encryptedFiles.length,
       aborted_unreferenced_bytes: abortedUnreferencedBytes,
@@ -871,7 +886,7 @@ export async function executeDeepTempCacheCleanup(params: {
       const unrefBytes = Math.max(0, dir.aborted_unreferenced_bytes - unrefDec.bytes);
       const unrefCount = Math.max(0, dir.aborted_unreferenced_files - unrefDec.count);
       const totalBytes = encBytes + unrefBytes;
-      if (totalBytes > 0) {
+      if (totalBytes > 0 || dir.has_unsynced_xb) {
         nextDetectedDirs.push({
           path: dir.path,
           encrypted_temp_bytes: encBytes,
@@ -879,16 +894,24 @@ export async function executeDeepTempCacheCleanup(params: {
           aborted_unreferenced_bytes: unrefBytes,
           aborted_unreferenced_files: unrefCount,
           total_bytes: totalBytes,
+          has_unsynced_xb: dir.has_unsynced_xb,
         });
       }
     }
     nextDetectedDirs.sort((a, b) => b.total_bytes - a.total_bytes);
+
+    const nextCleanableUnrefBytes = Math.max(
+      0,
+      (prevReport.cleanable_unreferenced_bytes ?? 0) - totalUnrefDeletedBytes
+    );
 
     afterReport = {
       disk_free_bytes: diskAfter.freeBytes,
       disk_total_bytes: diskAfter.totalBytes,
       disk_low_space: rawDiskLowSpace && uselessCacheBytes >= LOW_DISK_CACHE_WARN_BYTES,
       active_upload: prevReport.active_upload,
+      has_unsynced_xb: prevReport.has_unsynced_xb,
+      cleanable_unreferenced_bytes: nextCleanableUnrefBytes,
       encrypted_temp_bytes: encryptedTempBytes,
       encrypted_temp_files: encryptedTempFiles,
       aborted_unreferenced_bytes: abortedUnreferencedBytes,

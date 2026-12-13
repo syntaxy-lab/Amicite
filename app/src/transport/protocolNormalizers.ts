@@ -1,7 +1,8 @@
-import { normalizeWxBackupMediaUrl } from "../backup/wxBackupTypes.js";
-import type { LoginQrState } from "../constants.js";
-import { computeDeterministicFallbackMsgId, normalizeSessionClassification } from "../db/helpers.js";
-import type { StoredMessage } from "../db/types.js";
+import type { StoredMessage } from "../domain/entities.js";
+import { computeDeterministicFallbackMsgId } from "../domain/messagePrimitives.js";
+import type { LoginQrState } from "../shared/constants.js";
+import { normalizeWxBackupMediaUrl } from "../shared/mediaPath.js";
+import { normalizeSessionClassification } from "../shared/wxidClassifier.js";
 import type { RemoteBackupPhase, RemoteSessionDescriptor } from "./types.js";
 
 export const PROTOCOL_PAGE_SIZE = 200;

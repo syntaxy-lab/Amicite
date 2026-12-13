@@ -1,4 +1,4 @@
-import type { AppConfig } from "../config.js";
+import type { AppConfig } from "../core/config.js";
 import { DirectProtocolDriver } from "./directProtocolDriver.js";
 import type { WeChatTransportDriver } from "./types.js";
 

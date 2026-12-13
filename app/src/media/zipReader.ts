@@ -1,5 +1,8 @@
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+const inflateRawAsync = promisify(zlib.inflateRaw);
 
 export const MAX_OFFICE_ENTRY_BYTES = 16 * 1024 * 1024;
 
@@ -135,12 +138,11 @@ export function parseZipDirectory(buf: Buffer): ParsedZipArchive | null {
   };
 }
 
-export function extractZipEntryBuffer(
+function locateCompressedSlice(
   archiveBuf: Buffer,
   entry: InternalZipEntry,
-  maxOutputBytes = MAX_OFFICE_ENTRY_BYTES
+  maxOutputBytes: number
 ): Buffer | null {
-  if (entry.isDir) return Buffer.alloc(0);
   if (entry.uncompressedSize > maxOutputBytes) {
     throw new Error(`ZIP 条目 ${entry.name} 解压体积超出预览限制`);
   }
@@ -154,12 +156,42 @@ export function extractZipEntryBuffer(
   const dataEnd = dataStart + entry.compressedSize;
   if (dataStart < 0 || dataEnd > archiveBuf.length) return null;
 
-  const slice = archiveBuf.subarray(dataStart, dataEnd);
+  return archiveBuf.subarray(dataStart, dataEnd);
+}
+
+export function extractZipEntryBuffer(
+  archiveBuf: Buffer,
+  entry: InternalZipEntry,
+  maxOutputBytes = MAX_OFFICE_ENTRY_BYTES
+): Buffer | null {
+  if (entry.isDir) return Buffer.alloc(0);
+  const slice = locateCompressedSlice(archiveBuf, entry, maxOutputBytes);
+  if (!slice) return null;
   if (entry.method === 0) {
     return slice.length > maxOutputBytes ? null : Buffer.from(slice);
   }
   if (entry.method === 8) {
     return zlib.inflateRawSync(slice, { maxOutputLength: maxOutputBytes });
+  }
+  return null;
+}
+
+/**
+ * 异步解压单个 ZIP 条目（通过 libuv 线程池执行 zlib.inflateRaw，不阻塞 Node 主线程事件循环）。
+ */
+export async function extractZipEntryBufferAsync(
+  archiveBuf: Buffer,
+  entry: InternalZipEntry,
+  maxOutputBytes = MAX_OFFICE_ENTRY_BYTES
+): Promise<Buffer | null> {
+  if (entry.isDir) return Buffer.alloc(0);
+  const slice = locateCompressedSlice(archiveBuf, entry, maxOutputBytes);
+  if (!slice) return null;
+  if (entry.method === 0) {
+    return slice.length > maxOutputBytes ? null : Buffer.from(slice);
+  }
+  if (entry.method === 8) {
+    return inflateRawAsync(slice, { maxOutputLength: maxOutputBytes });
   }
   return null;
 }

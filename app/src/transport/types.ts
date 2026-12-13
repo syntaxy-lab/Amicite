@@ -1,5 +1,5 @@
-import type { AccountConnState, LoginQrState } from "../constants.js";
-import type { StoredMessage, StoredSession } from "../db/types.js";
+import type { StoredMessage, StoredSession } from "../domain/entities.js";
+import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 
 export interface QrLoginStartResult {
   sessionId: string;

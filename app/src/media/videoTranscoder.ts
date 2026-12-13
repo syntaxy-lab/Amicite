@@ -1,10 +1,13 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FastifyReply, FastifyRequest } from "fastify";
-import type { FileMessageMeta } from "../db/types.js";
+import type { FileMessageMeta } from "../domain/entities.js";
+import type {
+  HttpByteStreamRequest,
+  HttpByteStreamResponder,
+} from "../domain/httpStream.js";
+import { runFfmpegToAtomicTarget } from "./ffmpegRunner.js";
 import {
   buildContentDisposition,
   type FileResolutionContext,
@@ -61,11 +64,14 @@ function getOutputMimeType(format: VideoOutputFormat, ext?: string): string {
   return "video/mp4";
 }
 
-function getSafeVideoFileName(meta: FileMessageMeta | null, id: string, format: VideoOutputFormat): string {
+function getSafeVideoFileName(
+  meta: FileMessageMeta | null,
+  id: string,
+  format: VideoOutputFormat
+): string {
   const raw = (meta?.file_name ?? "").trim();
-  const base = raw && raw !== "[视频]" && !raw.startsWith("[")
-    ? raw
-    : `video_${id}.${format}`;
+  const base =
+    raw && raw !== "[视频]" && !raw.startsWith("[") ? raw : `video_${id}.${format}`;
   return path.extname(base) ? base : `${base}.${format}`;
 }
 
@@ -136,7 +142,6 @@ export function inspectMp4VideoCodec(filePath: string): DetectedVideoCodec {
     const headBuf = Buffer.allocUnsafe(headLen);
     fs.readSync(fd, headBuf, 0, headLen, 0);
 
-    // WebM / EBML 容器
     if (
       headBuf.length >= 4 &&
       headBuf[0] === 0x1a &&
@@ -204,115 +209,64 @@ function runFfmpegTranscode(
   outputPath: string,
   format: VideoOutputFormat
 ): Promise<void> {
-  const ffmpegBin = process.env.WX_FFMPEG_PATH?.trim() || "ffmpeg";
-  const dir = path.dirname(outputPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `${path.basename(outputPath, `.${format}`)}.tmp.${process.pid}.${Date.now()}.${format}`
-  );
-
-  const args =
-    format === "webm"
-      ? [
-          "-y",
-          "-i",
-          inputPath,
-          "-c:v",
-          "libvpx",
-          "-deadline",
-          "realtime",
-          "-cpu-used",
-          "4",
-          "-crf",
-          "28",
-          "-b:v",
-          "1M",
-          "-pix_fmt",
-          "yuv420p",
-          "-vf",
-          "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-          "-c:a",
-          "libopus",
-          "-b:a",
-          "96k",
-          "-f",
-          "webm",
-          tmpPath,
-        ]
-      : [
-          "-y",
-          "-i",
-          inputPath,
-          "-c:v",
-          "libx264",
-          "-preset",
-          "ultrafast",
-          "-crf",
-          "23",
-          "-pix_fmt",
-          "yuv420p",
-          "-vf",
-          "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-          "-c:a",
-          "aac",
-          "-b:a",
-          "128k",
-          "-movflags",
-          "+faststart",
-          "-f",
-          "mp4",
-          tmpPath,
-        ];
-
-  return new Promise<void>((resolve, reject) => {
-    const child = spawn(ffmpegBin, args, {
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-
-    let stderrTail = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrTail += chunk.toString("utf8");
-      if (stderrTail.length > 4096) {
-        stderrTail = stderrTail.slice(-4096);
-      }
-    });
-
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      fs.rmSync(tmpPath, { force: true });
-      reject(new Error(`ffmpeg 视频转码超时（>${Math.round(TRANSCODE_TIMEOUT_MS / 1000)}s）`));
-    }, TRANSCODE_TIMEOUT_MS);
-
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      fs.rmSync(tmpPath, { force: true });
-      reject(new Error(`启动 ffmpeg 失败: ${err.message}`));
-    });
-
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        fs.rmSync(tmpPath, { force: true });
-        const detail = stderrTail.trim().split("\n").slice(-3).join(" | ");
-        reject(new Error(`ffmpeg 转码失败 (exit=${code ?? -1})${detail ? `: ${detail}` : ""}`));
-        return;
-      }
-
-      try {
-        const st = fs.statSync(tmpPath);
-        if (!st.isFile() || st.size <= 0) {
-          fs.rmSync(tmpPath, { force: true });
-          reject(new Error("ffmpeg 未生成有效的输出视频文件"));
-          return;
-        }
-        fs.renameSync(tmpPath, outputPath);
-        resolve();
-      } catch (err) {
-        fs.rmSync(tmpPath, { force: true });
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+  return runFfmpegToAtomicTarget({
+    outputPath,
+    outputExt: format,
+    timeoutMs: TRANSCODE_TIMEOUT_MS,
+    label: "视频",
+    minValidBytes: 1,
+    buildArgs: (tmpPath) =>
+      format === "webm"
+        ? [
+            "-y",
+            "-i",
+            inputPath,
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "4",
+            "-crf",
+            "28",
+            "-b:v",
+            "1M",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-f",
+            "webm",
+            tmpPath,
+          ]
+        : [
+            "-y",
+            "-i",
+            inputPath,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            tmpPath,
+          ],
   });
 }
 
@@ -352,7 +306,7 @@ async function resolvePlayableVideo(ctx: VideoResolutionContext): Promise<Resolv
   }
 
   const sourcePath = srcResult.filePath;
-  const srcStat = fs.statSync(sourcePath);
+  const srcStat = await fs.promises.stat(sourcePath);
   const sourceExt = path.extname(meta.file_name || sourcePath).toLowerCase();
   const codec = inspectMp4VideoCodec(sourcePath);
 
@@ -379,14 +333,14 @@ async function resolvePlayableVideo(ctx: VideoResolutionContext): Promise<Resolv
   const cacheRoot = ctx.mediaCacheDir
     ? path.resolve(ctx.mediaCacheDir, "video_decoded")
     : path.join(os.tmpdir(), "amicite-video-decoded");
-  fs.mkdirSync(cacheRoot, { recursive: true });
+  await fs.promises.mkdir(cacheRoot, { recursive: true });
 
   const keyInput = `${meta.media_url || sourcePath}:${srcStat.size}`;
   const cacheKey = crypto.createHash("sha256").update(keyInput).digest("hex");
   const outPath = path.join(cacheRoot, `${cacheKey}_${format}.${format}`);
 
   try {
-    const existing = fs.statSync(outPath);
+    const existing = await fs.promises.stat(outPath);
     if (existing.isFile() && existing.size > 0) {
       return {
         available: true,
@@ -417,7 +371,7 @@ async function resolvePlayableVideo(ctx: VideoResolutionContext): Promise<Resolv
   }
 
   const transcodedPath = await pending;
-  const outStat = fs.statSync(transcodedPath);
+  const outStat = await fs.promises.stat(transcodedPath);
   return {
     available: true,
     filePath: transcodedPath,
@@ -432,9 +386,6 @@ async function resolvePlayableVideo(ctx: VideoResolutionContext): Promise<Resolv
   };
 }
 
-/**
- * 探测并在必要时将视频转码为浏览器兼容格式，返回可播放地址与元数据。
- */
 export async function preparePlayableVideo(
   ctx: VideoResolutionContext
 ): Promise<VideoConvertPayload> {
@@ -460,12 +411,9 @@ export async function preparePlayableVideo(
   };
 }
 
-/**
- * 按 HTTP Range 流式输出转码后的可播放视频（或 download=1 时输出原视频）。
- */
 export async function serveResolvedVideoRaw(
-  req: FastifyRequest,
-  reply: FastifyReply,
+  req: HttpByteStreamRequest,
+  reply: HttpByteStreamResponder,
   ctx: VideoResolutionContext & { forceDownload?: boolean }
 ): Promise<boolean> {
   if (ctx.forceDownload && ctx.meta) {
@@ -490,7 +438,14 @@ export async function serveResolvedVideoRaw(
 
   const resolved = await resolvePlayableVideo(ctx);
   if (!resolved.available || !resolved.filePath) {
-    reply.code(404).send({
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:video-not-found",
+      title: "视频文件不可用",
+      status: 404,
+      detail: resolved.unavailableReason || "视频文件暂不可用",
+      error_code: "VIDEO_NOT_FOUND",
       code: 404,
       msg: resolved.unavailableReason || "视频文件暂不可用",
     });
@@ -510,7 +465,17 @@ export async function serveResolvedVideoRaw(
     }
   );
   if (!ok) {
-    reply.code(404).send({ code: 404, msg: "视频实体文件读取失败" });
+    reply.code(404);
+    reply.header("Content-Type", "application/problem+json; charset=utf-8");
+    reply.send({
+      type: "urn:amicite:problem:video-read-failed",
+      title: "视频实体读取失败",
+      status: 404,
+      detail: "视频实体文件读取失败",
+      error_code: "VIDEO_READ_FAILED",
+      code: 404,
+      msg: "视频实体文件读取失败",
+    });
     return false;
   }
   return true;

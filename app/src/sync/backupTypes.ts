@@ -16,6 +16,8 @@ export interface IncrementalBackupAnchor {
   archived_sessions: number;
   archived_messages: number;
   transfer_mode?: string;
+  protocol_last_time?: number;
+  protocol_has_checkpoint?: boolean;
 }
 
 export interface SelectableSessionDto {

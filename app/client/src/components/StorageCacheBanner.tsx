@@ -62,7 +62,10 @@ export function StorageCacheBanner({
     void loadStats();
   }, [loadStats, refreshSignal]);
 
-  const handleCleanup = async (forceIncludeMediaCache?: boolean) => {
+  const handleCleanup = async (
+    forceIncludeMediaCache?: boolean,
+    forceIncludeUnreferenced?: boolean
+  ) => {
     setCleaning(true);
     try {
       const res = await api.cleanupTempCache({
@@ -70,7 +73,7 @@ export function StorageCacheBanner({
           forceIncludeMediaCache ?? (variant === "card" ? includeMediaCache : false),
         includeEncryptedTemp: true,
         includeUnreferencedMigration:
-          variant === "card" ? includeUnreferencedMigration : false,
+          forceIncludeUnreferenced ?? (variant === "card" ? includeUnreferencedMigration : false),
       });
       if (res.code !== API_CODE.OK) {
         toast.error(res.msg || "清理传输缓存失败");
@@ -131,13 +134,18 @@ export function StorageCacheBanner({
   const appCacheBytes = report.reclaimable_bytes + report.media_cache_bytes;
   const totalCacheBytes = appCacheBytes + migrationReviewBytes;
   const detectedDirs = report.detected_dirs ?? [];
-  const primaryDetectedDir = detectedDirs[0]?.path;
+  const primaryDetectedDir =
+    detectedDirs.find((d) => d.has_unsynced_xb)?.path ?? detectedDirs[0]?.path;
+  const cleanableUnrefBytes = report.cleanable_unreferenced_bytes ?? 0;
+  const hasExplicitXbState = report.has_unsynced_xb !== undefined;
+  const hasUnsyncedXb = Boolean(report.has_unsynced_xb);
 
   if (variant === "banner") {
     const hasHighCache =
       migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
       report.reclaimable_bytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
-      report.media_cache_bytes >= BANNER_MEDIA_CACHE_THRESHOLD_BYTES;
+      report.media_cache_bytes >= BANNER_MEDIA_CACHE_THRESHOLD_BYTES ||
+      hasUnsyncedXb;
     // 存储空间告急仅在无用缓存确实占用较多时触发；正在上传数据或仅正常数据占满时不误报
     const lowDiskWithCache = report.disk_low_space && totalCacheBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES;
     const shouldShow = lowDiskWithCache || hasHighCache || readonlyBlocked;
@@ -147,6 +155,10 @@ export function StorageCacheBanner({
 
     const showMigrationReviewAction = migrationReviewBytes > 0 || detectedDirs.length > 0;
     const isCritical = lowDiskWithCache;
+    const canOneClickCleanInBanner =
+      report.reclaimable_bytes > 0 || (hasExplicitXbState && !hasUnsyncedXb && cleanableUnrefBytes > 0);
+    const shouldIncludeUnrefOnBannerClean =
+      hasExplicitXbState && !hasUnsyncedXb && cleanableUnrefBytes > 0;
 
     return (
       <Alert variant={isCritical ? "destructive" : "warning"}>
@@ -155,38 +167,109 @@ export function StorageCacheBanner({
           <span>
             {isCritical
               ? `存储空间告急（仅剩 ${formatBytes(diskFree)} 可用，缓存占用 ${formatBytes(totalCacheBytes)}）`
-              : migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
-                ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移残留`
-                : `检测到 ${formatBytes(appCacheBytes)} 可清理缓存`}
+              : hasExplicitXbState && hasUnsyncedXb
+                ? `检测到未导入微备份数据（目录总计 ${formatBytes(migrationReviewBytes || report.reclaimable_bytes)}）`
+                : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                  ? `检测到 ${formatBytes(migrationReviewBytes)} 已归档迁移残留（数据已入库）`
+                  : migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                    ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移残留`
+                    : `检测到 ${formatBytes(appCacheBytes)} 可清理缓存`}
           </span>
           {showMigrationReviewAction ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {report.reclaimable_bytes > 0 && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={isCritical ? "destructive" : "default"}
-                  disabled={cleaning || Boolean(report.active_upload)}
-                  onClick={() => void handleCleanup(report.media_cache_bytes > 0)}
-                >
-                  {cleaning ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="size-3.5" />
+              {hasExplicitXbState && hasUnsyncedXb ? (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={isCritical ? "destructive" : "default"}
+                    disabled={!onReviewMigration}
+                    onClick={() => onReviewMigration?.(primaryDetectedDir)}
+                  >
+                    <FolderSearch className="size-3.5" />
+                    一键导入历史备份
+                  </Button>
+                  {canOneClickCleanInBanner && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={cleaning || Boolean(report.active_upload)}
+                      onClick={() => void handleCleanup(report.media_cache_bytes > 0, false)}
+                    >
+                      {cleaning ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="size-3.5" />
+                      )}
+                      {cleaning ? "清理中..." : "一键清理"}
+                    </Button>
                   )}
-                  {cleaning ? "清理中..." : "一键清理"}
-                </Button>
+                </>
+              ) : hasExplicitXbState && !hasUnsyncedXb ? (
+                <>
+                  {canOneClickCleanInBanner && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={isCritical ? "destructive" : "default"}
+                      disabled={cleaning || Boolean(report.active_upload)}
+                      onClick={() =>
+                        void handleCleanup(
+                          report.media_cache_bytes > 0,
+                          shouldIncludeUnrefOnBannerClean
+                        )
+                      }
+                    >
+                      {cleaning ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="size-3.5" />
+                      )}
+                      {cleaning ? "清理中..." : "一键清理残留"}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={canOneClickCleanInBanner ? "outline" : isCritical ? "destructive" : "default"}
+                    disabled={!onReviewMigration}
+                    onClick={() => onReviewMigration?.(primaryDetectedDir)}
+                  >
+                    <FolderSearch className="size-3.5" />
+                    导入历史备份
+                  </Button>
+                </>
+              ) : (
+                <>
+                  {report.reclaimable_bytes > 0 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={isCritical ? "destructive" : "default"}
+                      disabled={cleaning || Boolean(report.active_upload)}
+                      onClick={() => void handleCleanup(report.media_cache_bytes > 0)}
+                    >
+                      {cleaning ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="size-3.5" />
+                      )}
+                      {cleaning ? "清理中..." : "一键清理"}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={report.reclaimable_bytes > 0 ? "outline" : isCritical ? "destructive" : "default"}
+                    disabled={!onReviewMigration}
+                    onClick={() => onReviewMigration?.(primaryDetectedDir)}
+                  >
+                    <FolderSearch className="size-3.5" />
+                    扫描微备份目录
+                  </Button>
+                </>
               )}
-              <Button
-                type="button"
-                size="xs"
-                variant={report.reclaimable_bytes > 0 ? "outline" : isCritical ? "destructive" : "default"}
-                disabled={!onReviewMigration}
-                onClick={() => onReviewMigration?.(primaryDetectedDir)}
-              >
-                <FolderSearch className="size-3.5" />
-                扫描微备份目录
-              </Button>
             </div>
           ) : (
             <Button
@@ -207,19 +290,31 @@ export function StorageCacheBanner({
         </AlertTitle>
         <AlertDescription className="mt-1 space-y-1.5 text-xs leading-relaxed">
           <p>
-            {migrationReviewBytes > 0
-              ? `共发现 ${totalTempFiles} 个待核验迁移文件（加密分片 ${formatBytes(
+            {hasExplicitXbState && hasUnsyncedXb
+              ? `发现尚未合并入库的微备份目录（共 ${totalTempFiles} 项相关缓存，加密分片 ${formatBytes(
                   report.encrypted_temp_bytes
-                )}，未入库残留 ${formatBytes(
+                )}，冗余附件 ${formatBytes(
                   report.aborted_unreferenced_bytes
-                )}）。这些文件可能仍是待导入内容，清理前请先扫描并确认归档结果。${
-                  appCacheBytes > 0
-                    ? `另有 ${formatBytes(appCacheBytes)} 应用暂存与媒体缓存可在系统设置中清理。`
-                    : ""
-                }`
-              : isCritical
-                ? `当前可用空间不足，且检测到 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}）。`
-                : `发现 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}），可在系统设置中清理。`}
+                )}）。点击「一键导入历史备份」即可打开导入弹窗并自动扫描合并。`
+              : hasExplicitXbState && !hasUnsyncedXb && migrationReviewBytes > 0
+                ? `该目录下共有 ${totalTempFiles} 个已无数据库引用的残留文件（加密分片 ${formatBytes(
+                    report.encrypted_temp_bytes
+                  )}，冗余附件 ${formatBytes(
+                    report.aborted_unreferenced_bytes
+                  )}）。对应 .xb 数据已全部归档，可直接点击「一键清理残留」释放空间，不影响已入库消息与媒体。`
+                : migrationReviewBytes > 0
+                  ? `共发现 ${totalTempFiles} 个待核验迁移文件（加密分片 ${formatBytes(
+                      report.encrypted_temp_bytes
+                    )}，未入库残留 ${formatBytes(
+                      report.aborted_unreferenced_bytes
+                    )}）。这些文件可能仍是待导入内容，清理前请先扫描并确认归档结果。${
+                      appCacheBytes > 0
+                        ? `另有 ${formatBytes(appCacheBytes)} 应用暂存与媒体缓存可在系统设置中清理。`
+                        : ""
+                    }`
+                  : isCritical
+                    ? `当前可用空间不足，且检测到 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}）。`
+                    : `发现 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}），可在系统设置中清理。`}
           </p>
           {detectedDirs.length > 0 && (
             <div className="space-y-0.5">

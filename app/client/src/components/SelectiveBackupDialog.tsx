@@ -317,6 +317,11 @@ export function SelectiveBackupDialog({
   const recommendedSinceTime =
     anchor?.recommended_since_time || anchor?.latest_msg_time || account.last_time || 0;
   const recommendedStartDate = anchor?.recommended_start_date;
+  const isPushOnlyProtocol =
+    anchor?.transfer_mode === "v3.5" || anchor?.transfer_mode === "migration";
+  const missingProtocolCheckpoint =
+    hasExistingArchive &&
+    (isPushOnlyProtocol || anchor?.protocol_has_checkpoint === false);
   const phoneSteps = hasExistingArchive
     ? buildIncrementalPhoneSteps(recommendedStartDate)
     : INITIAL_PHONE_STEPS;
@@ -517,8 +522,15 @@ export function SelectiveBackupDialog({
                         条消息
                       </span>
                     </div>
-                    <Badge variant="secondary" className="text-[11px]">
-                      {hasExistingArchive ? "增量断点已就绪" : "自动增量去重"}
+                    <Badge
+                      variant={missingProtocolCheckpoint ? "outline" : "secondary"}
+                      className="text-[11px]"
+                    >
+                      {!hasExistingArchive
+                        ? "自动增量去重"
+                        : missingProtocolCheckpoint
+                          ? "移动端需手选时间"
+                          : "增量断点已就绪"}
                     </Badge>
                   </div>
 
@@ -560,6 +572,36 @@ export function SelectiveBackupDialog({
                     </div>
                   )}
                 </div>
+
+                {isOnline && missingProtocolCheckpoint && (
+                  <Alert variant="warning">
+                    <AlertTriangle className="size-4" />
+                    <AlertTitle>
+                      移动端当前读不到本地归档断点（直接点「全部备份」会从头全量重传）
+                    </AlertTitle>
+                    <AlertDescription className="mt-1 space-y-1 text-xs leading-relaxed">
+                      <p>
+                        当前微信协议模式为{" "}
+                        <code className="font-mono">{anchor?.transfer_mode || "v3.5"}</code>
+                        （且协议容器内暂无可由手机读取的增量基线）：微信手机端无法自动识别兰言已归档的{" "}
+                        <strong className="tabular-nums">
+                          {archivedMessages.toLocaleString()}
+                        </strong>{" "}
+                        条历史记录。若直接在手机点击「全部备份」，会重新传输全部{" "}
+                        <strong className="tabular-nums">
+                          {archivedSessions.toLocaleString()}
+                        </strong>{" "}
+                        个会话。
+                      </p>
+                      <p>
+                        请务必在手机微信进入<strong>「选择聊天备份」→ 底部「选择时间」</strong>
+                        ，手动选择{" "}
+                        <strong>{recommendedStartDate || "上次备份日期"} 至今</strong>
+                        （或仅勾选有新消息的群/好友）后再点开始。
+                      </p>
+                    </AlertDescription>
+                  </Alert>
+                )}
 
                 {isOnline ? (
                   <Alert variant="info">

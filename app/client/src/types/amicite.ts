@@ -87,6 +87,8 @@ export interface IncrementalBackupAnchor {
   archived_sessions: number;
   archived_messages: number;
   transfer_mode?: string;
+  protocol_last_time?: number;
+  protocol_has_checkpoint?: boolean;
 }
 
 export interface BackupHistoryRecord {
@@ -252,6 +254,7 @@ export interface StorageDetectedDir {
   aborted_unreferenced_bytes: number;
   aborted_unreferenced_files: number;
   total_bytes: number;
+  has_unsynced_xb?: boolean;
 }
 
 export interface StorageTempCacheReport extends ApiBaseResponse {
@@ -259,6 +262,8 @@ export interface StorageTempCacheReport extends ApiBaseResponse {
   disk_total_bytes: number;
   disk_low_space: boolean;
   active_upload?: boolean;
+  has_unsynced_xb?: boolean;
+  cleanable_unreferenced_bytes?: number;
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;

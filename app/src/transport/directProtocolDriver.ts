@@ -1,7 +1,7 @@
-import type { AccountConnState, LoginQrState } from "../constants.js";
-import type { StoredMessage } from "../db/types.js";
-import { appLogStore } from "../logger.js";
-import { restartProtocolContainerIfPresent } from "../update/dockerContainerUpdater.js";
+import { appLogStore } from "../core/logger.js";
+import { restartProtocolContainerIfPresent } from "../docker/dockerEngineClient.js";
+import type { StoredMessage } from "../domain/entities.js";
+import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 import {
   mapProtocolBackupPhase,
   mapProtocolQrState,

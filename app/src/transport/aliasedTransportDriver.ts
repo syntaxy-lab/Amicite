@@ -1,4 +1,4 @@
-import type { SqliteStore } from "../db/sqliteStore.js";
+import type { AccountAliasDirectoryPort } from "../domain/ports.js";
 import type {
   RemoteAccountDescriptor,
   WeChatTransportDriver,
@@ -11,7 +11,7 @@ import type {
  */
 export function createAliasedTransportDriver(
   inner: WeChatTransportDriver,
-  store: SqliteStore
+  store: AccountAliasDirectoryPort
 ): WeChatTransportDriver {
   const remoteByCanonical = new Map<string, string>();
   const remoteOnlineByCanonical = new Map<string, boolean>();

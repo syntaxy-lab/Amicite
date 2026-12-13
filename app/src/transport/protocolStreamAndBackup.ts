@@ -1,5 +1,5 @@
-import { estimateMessageSize } from "../db/helpers.js";
-import type { StoredMessage } from "../db/types.js";
+import type { StoredMessage } from "../domain/entities.js";
+import { estimateMessageSize } from "../domain/messagePrimitives.js";
 import {
   extractRawMsgMeta,
   isAfterCursor,

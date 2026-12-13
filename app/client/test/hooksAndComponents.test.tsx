@@ -1501,6 +1501,119 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
     }
   });
 
+  it("StorageCacheBanner differentiates unsynced .xb (one-click import) from post-import cleanable unreferenced leftovers", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    const origCleanupTempCache = api.cleanupTempCache;
+    const reviewed: Array<string | undefined> = [];
+    const cleanPayloads: Array<Record<string, unknown>> = [];
+
+    let reportState: Awaited<ReturnType<typeof api.getTempCacheStats>> = {
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 50 * 1024 * 1024 * 1024,
+      disk_total_bytes: 100 * 1024 * 1024 * 1024,
+      disk_low_space: false,
+      active_upload: false,
+      has_unsynced_xb: true,
+      cleanable_unreferenced_bytes: 0,
+      encrypted_temp_bytes: 0,
+      encrypted_temp_files: 0,
+      aborted_unreferenced_bytes: 0,
+      aborted_unreferenced_files: 0,
+      update_staging_bytes: 0,
+      media_cache_bytes: 0,
+      reclaimable_bytes: 0,
+      scanned_roots: ["/protocol-shares"],
+      detected_dirs: [
+        {
+          path: "/protocol-shares",
+          encrypted_temp_bytes: 0,
+          encrypted_temp_files: 0,
+          aborted_unreferenced_bytes: 0,
+          aborted_unreferenced_files: 0,
+          total_bytes: 0,
+          has_unsynced_xb: true,
+        },
+      ],
+    };
+
+    api.getTempCacheStats = async () => reportState;
+    api.cleanupTempCache = async (opts) => {
+      cleanPayloads.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        ...reportState,
+        aborted_unreferenced_bytes: 0,
+        aborted_unreferenced_files: 0,
+        cleanable_unreferenced_bytes: 0,
+        reclaimable_bytes: 0,
+        detected_dirs: [],
+        deleted_files: 120,
+        unlinked_bytes: 200 * 1024 * 1024,
+        actual_disk_freed_bytes: 200 * 1024 * 1024,
+        protocol_restarted: false,
+        readonly_blocked: false,
+      };
+    };
+
+    try {
+      const unsyncedView = render(
+        <TooltipProvider>
+          <StorageCacheBanner
+            variant="banner"
+            onReviewMigration={(p) => reviewed.push(p)}
+          />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(unsyncedView.getByRole("button", { name: "一键导入历史备份" }));
+      });
+      fireEvent.click(unsyncedView.getByRole("button", { name: "一键导入历史备份" }));
+      assert.equal(reviewed[0], "/protocol-shares");
+      cleanup();
+
+      // After .xb import completes: has_unsynced_xb=false and cleanable_unreferenced_bytes > 0 -> offers one-click residual clean
+      reportState = {
+        ...reportState,
+        has_unsynced_xb: false,
+        aborted_unreferenced_bytes: 200 * 1024 * 1024,
+        aborted_unreferenced_files: 120,
+        cleanable_unreferenced_bytes: 200 * 1024 * 1024,
+        detected_dirs: [
+          {
+            path: "/protocol-shares",
+            encrypted_temp_bytes: 0,
+            encrypted_temp_files: 0,
+            aborted_unreferenced_bytes: 200 * 1024 * 1024,
+            aborted_unreferenced_files: 120,
+            total_bytes: 200 * 1024 * 1024,
+            has_unsynced_xb: false,
+          },
+        ],
+      };
+      const cleanableView = render(
+        <TooltipProvider>
+          <StorageCacheBanner
+            variant="banner"
+            onReviewMigration={(p) => reviewed.push(p)}
+          />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(cleanableView.getByText(/已归档迁移残留/));
+        assert.ok(cleanableView.getByRole("button", { name: "一键清理残留" }));
+      });
+      fireEvent.click(cleanableView.getByRole("button", { name: "一键清理残留" }));
+      await waitFor(() => {
+        assert.equal(cleanPayloads.length, 1);
+      });
+      assert.equal(cleanPayloads[0]!.includeEncryptedTemp, true);
+      assert.equal(cleanPayloads[0]!.includeUnreferencedMigration, true);
+    } finally {
+      api.getTempCacheStats = origGetTempCacheStats;
+      api.cleanupTempCache = origCleanupTempCache;
+    }
+  });
+
   it("ImportArchiveDialog pre-fills initialFolderPath and auto-scans when autoScanOnOpen is true", async () => {
     const origScan = api.scanWxBackupFolder;
     const scannedTargets: string[] = [];
@@ -1978,6 +2091,64 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
     } finally {
       api.getBackupStatus = origGetBackupStatus;
       api.startBackup = origStartBackup;
+    }
+  });
+
+  it("SelectiveBackupDialog warns when v3.5 push protocol lacks mobile-readable incremental checkpoint", async () => {
+    const origGetBackupStatus = api.getBackupStatus;
+    const account: WxAccount = {
+      wxid: "wxid_v35_warn",
+      nickname: "推送提示测试",
+      head: "",
+      status: 1,
+      conn_state: "online",
+      backup_sessions_count: 940,
+      backup_messages_count: 869303,
+      last_time: 1797171545,
+    };
+
+    api.getBackupStatus = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      wxid: account.wxid,
+      status: TASK_STATUS.IDLE,
+      stage: "completed",
+      proc: 1,
+      incremental_anchor: {
+        latest_msg_time: 1797171545,
+        last_backup_time: 1797190085,
+        recommended_since_time: 1797171545,
+        recommended_start_date: "2026-12-13",
+        archived_sessions: 943,
+        archived_messages: 869303,
+        transfer_mode: "v3.5",
+        protocol_last_time: 0,
+        protocol_has_checkpoint: false,
+      },
+      sessions: [],
+      history: [],
+    });
+
+    try {
+      const { getByText, getAllByText } = render(
+        <TooltipProvider>
+          <SelectiveBackupDialog
+            open={true}
+            account={account}
+            onOpenChange={() => undefined}
+            onBackupCompleted={() => undefined}
+            onOpenChat={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("移动端需手选时间"));
+        assert.ok(getByText(/移动端当前读不到本地归档断点/));
+        assert.ok(getAllByText(/2026-12-13 至今/).length >= 1);
+      });
+    } finally {
+      api.getBackupStatus = origGetBackupStatus;
     }
   });
 });

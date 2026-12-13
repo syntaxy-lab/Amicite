@@ -138,6 +138,7 @@ export function HomePage({
       <StorageCacheBanner
         variant="banner"
         refreshSignal={
+          accounts.reduce((sum, acc) => sum + (acc.last_time ?? 0), 0) +
           accounts.length * 2 +
           (accounts.some((acc) => acc.backup_status === 1 || acc.restore_status === 1) ? 1 : 0)
         }

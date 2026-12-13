@@ -73,6 +73,7 @@ export class BackupCoordinator {
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
   private readonly lastObservedRemotePhases = new Map<string, RemoteBackupPhase>();
   private readonly lastObservedTransferModes = new Map<string, string>();
+  private readonly lastObservedRemoteLastTime = new Map<string, number>();
   private readonly manualCancelCooldownUntil = new Map<string, number>();
   private readonly cancelledRemoteStickiness = new Set<string>();
   private readonly suppressedAutoIngestWxids = new Set<string>();
@@ -141,6 +142,9 @@ export class BackupCoordinator {
     const lastBackupTime = wm?.last_backup_time ?? 0;
     const recommendedSinceTime = latestMsgTime || lastBackupTime || 0;
     const transferMode = this.getTransferMode(wxid);
+    const protocolLastTime = this.lastObservedRemoteLastTime.get(wxid) ?? 0;
+    const isPushOnlyMode = transferMode === "v3.5" || transferMode === "migration";
+    const protocolHasCheckpoint = protocolLastTime > 0 && !isPushOnlyMode;
     return {
       latest_msg_time: latestMsgTime,
       last_backup_time: lastBackupTime,
@@ -151,6 +155,8 @@ export class BackupCoordinator {
       archived_sessions: wm?.archived_sessions ?? 0,
       archived_messages: wm?.archived_messages ?? 0,
       ...(transferMode ? { transfer_mode: transferMode } : {}),
+      protocol_last_time: protocolLastTime,
+      protocol_has_checkpoint: protocolHasCheckpoint,
     };
   }
 
@@ -883,6 +889,9 @@ export class BackupCoordinator {
       const phase = remote?.phase ?? "idle";
       this.recordObservedRemotePhase(wxid, phase);
       this.recordObservedTransferMode(wxid, ru.transfer_mode || remote?.transferMode);
+      if (typeof ru.last_time === "number" && Number.isFinite(ru.last_time)) {
+        this.lastObservedRemoteLastTime.set(wxid, ru.last_time);
+      }
       if (Number(ru.status) !== 1) continue;
       if (this.activeJobs.has(wxid)) continue;
       if (!this.store.getUser(wxid)) continue;

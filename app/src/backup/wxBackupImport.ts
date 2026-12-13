@@ -13,6 +13,7 @@ import type { SqliteStore } from "../db/sqliteStore.js";
 import type { StoredGroupMember, StoredMessage } from "../db/types.js";
 import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
+import { invalidateStorageTempCache } from "../sync/storageCacheRelief.js";
 import {
   copyWxBackupAccountMedia,
   throwIfImportAborted,
@@ -723,6 +724,7 @@ export async function importWxBackupFolder(
   }
 
   mediaServer.setExtraStorageDirs(store.getAllConfiguredStorageDirs());
+  invalidateStorageTempCache(cfg, store);
 
   return {
     folder_path: resolvedFolderPath,
