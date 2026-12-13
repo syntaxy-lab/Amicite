@@ -284,6 +284,14 @@ export interface RemoteRegistryInfo {
   buildDate: string;
   layers: Array<{ digest: string; size?: number }>;
   resolvedRegistry: string;
+  latencyMs?: number;
+}
+
+export interface RegistryProbeRanking {
+  orderedRegistries: string[];
+  fastestRegistry?: string;
+  fastestLatencyMs?: number;
+  latenciesMs: Record<string, number>;
 }
 
 async function fetchRemoteRegistryInfoSingle(
@@ -404,6 +412,122 @@ async function fetchRemoteRegistryInfoSingle(
   };
 }
 
+export async function probeAndRankRegistries(
+  parsed: ParsedImageRef,
+  candidates: string[],
+  auth: RegistryCredentials | null,
+  options?: {
+    timeoutMs?: number;
+    settleWindowMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<RegistryProbeRanking> {
+  const uniqueCandidates = Array.from(new Set(candidates.map((c) => c.trim()).filter(Boolean)));
+  if (uniqueCandidates.length === 0) {
+    return { orderedRegistries: [], latenciesMs: {} };
+  }
+  if (options?.signal?.aborted) {
+    throw new DOMException("已取消测速", "AbortError");
+  }
+
+  const accept = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+  ].join(", ");
+
+  const timeoutMs = options?.timeoutMs ?? 3_000;
+  const settleWindowMs = Math.max(0, options?.settleWindowMs ?? 250);
+  const probeController = new AbortController();
+  const effectiveSignal = options?.signal
+    ? AbortSignal.any([options.signal, probeController.signal])
+    : probeController.signal;
+
+  const latenciesMs: Record<string, number> = {};
+  const succeeded: Array<{ registry: string; elapsedMs: number }> = [];
+  let finishedCount = 0;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolved = false;
+
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+    };
+    const finish = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      probeController.abort();
+      resolve();
+    };
+    const onExternalAbort = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      probeController.abort();
+      reject(new DOMException("已取消测速", "AbortError"));
+    };
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    for (const registry of uniqueCandidates) {
+      const target = withRegistryHost(parsed, registry);
+      const manifestUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/manifests/${encodeURIComponent(target.tag)}`;
+      const startedAt = Date.now();
+      void fetchRegistryWithAuth(manifestUrl, accept, auth, timeoutMs, effectiveSignal)
+        .then(async (res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const ct = res.headers.get("content-type") || "";
+          const text = await res.text();
+          if (ct.includes("text/html") || text.trimStart().startsWith("<")) {
+            throw new Error("non-JSON mirror response");
+          }
+          JSON.parse(text);
+          const elapsedMs = Math.max(0, Date.now() - startedAt);
+          if (!resolved) {
+            latenciesMs[registry] = elapsedMs;
+            succeeded.push({ registry, elapsedMs });
+            if (succeeded.length === 1 && uniqueCandidates.length > 1) {
+              if (settleWindowMs === 0) {
+                finish();
+                return;
+              }
+              settleTimer = setTimeout(finish, settleWindowMs);
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          finishedCount += 1;
+          if (finishedCount >= uniqueCandidates.length) {
+            finish();
+          }
+        });
+    }
+  });
+
+  succeeded.sort((a, b) => a.elapsedMs - b.elapsedMs);
+  const orderedSucceeded = succeeded.map((s) => s.registry);
+  const succeededSet = new Set(orderedSucceeded);
+  const remaining = uniqueCandidates.filter((r) => !succeededSet.has(r));
+  return {
+    orderedRegistries: [...orderedSucceeded, ...remaining],
+    fastestRegistry: succeeded[0]?.registry,
+    fastestLatencyMs: succeeded[0]?.elapsedMs,
+    latenciesMs,
+  };
+}
+
 export async function probeFastestReachableMirror(
   parsed: ParsedImageRef,
   mirrors: string[],
@@ -412,40 +536,12 @@ export async function probeFastestReachableMirror(
   externalSignal?: AbortSignal
 ): Promise<string | undefined> {
   if (mirrors.length === 0) return undefined;
-  const accept = [
-    "application/vnd.oci.image.index.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.v2+json",
-  ].join(", ");
-
-  try {
-    return await Promise.any(
-      mirrors.map(async (registry) => {
-        const target = withRegistryHost(parsed, registry);
-        const manifestUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/manifests/${encodeURIComponent(target.tag)}`;
-        const res = await fetchRegistryWithAuth(
-          manifestUrl,
-          accept,
-          auth,
-          timeoutMs,
-          externalSignal
-        );
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const ct = res.headers.get("content-type") || "";
-        const text = await res.text();
-        if (ct.includes("text/html") || text.trimStart().startsWith("<")) {
-          throw new Error("non-JSON mirror response");
-        }
-        JSON.parse(text);
-        return registry;
-      })
-    );
-  } catch {
-    return undefined;
-  }
+  const ranked = await probeAndRankRegistries(parsed, mirrors, auth, {
+    timeoutMs,
+    settleWindowMs: 0,
+    signal: externalSignal,
+  });
+  return ranked.fastestRegistry;
 }
 
 export async function fetchRemoteRegistryInfo(
@@ -454,13 +550,27 @@ export async function fetchRemoteRegistryInfo(
   options?: {
     preferredRegistry?: string;
     timeoutMs?: number;
+    probeFastest?: boolean;
+    probeTimeoutMs?: number;
   }
 ): Promise<RemoteRegistryInfo> {
-  const candidates = resolveCandidateRegistries(
+  const baseCandidates = resolveCandidateRegistries(
     parsed,
     auth,
     options?.preferredRegistry
   );
+  let candidates = baseCandidates;
+  let probeLatencies: Record<string, number> = {};
+
+  if (options?.probeFastest && baseCandidates.length > 1) {
+    const ranked = await probeAndRankRegistries(parsed, baseCandidates, auth, {
+      timeoutMs: options.probeTimeoutMs ?? 3_000,
+      settleWindowMs: 250,
+    });
+    candidates = ranked.orderedRegistries;
+    probeLatencies = ranked.latenciesMs;
+  }
+
   let lastError: unknown = null;
   for (let i = 0; i < candidates.length; i += 1) {
     const registry = candidates[i]!;
@@ -468,8 +578,14 @@ export async function fetchRemoteRegistryInfo(
     const hasMoreCandidates = i < candidates.length - 1;
     const timeoutMs =
       options?.timeoutMs ?? (hasMoreCandidates && registry === "ghcr.io" ? 5_000 : 10_000);
+    const startedAt = Date.now();
     try {
-      return await fetchRemoteRegistryInfoSingle(candidateParsed, auth, timeoutMs);
+      const info = await fetchRemoteRegistryInfoSingle(candidateParsed, auth, timeoutMs);
+      const elapsedMs = probeLatencies[registry] ?? Math.max(0, Date.now() - startedAt);
+      return {
+        ...info,
+        latencyMs: elapsedMs,
+      };
     } catch (err) {
       if (err instanceof RegistryAuthError && candidates.length === 1) {
         throw err;

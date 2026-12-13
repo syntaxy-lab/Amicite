@@ -44,6 +44,8 @@ export interface UpdateCheckResult {
   has_update: boolean;
   checked_at: number;
   check_error?: string;
+  resolved_registry?: string;
+  registry_latency_ms?: number;
 }
 
 export type UpdateRunPhase =

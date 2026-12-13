@@ -165,6 +165,8 @@ export interface AppUpdateCheckResponse extends ApiBaseResponse {
   has_update: boolean;
   checked_at: number;
   check_error?: string;
+  resolved_registry?: string;
+  registry_latency_ms?: number;
 }
 
 export type AppUpdatePhase =

@@ -20,8 +20,9 @@ import {
   fetchRegistryWithAuth,
   fetchRemoteRegistryInfo,
   isRemoteBuildOlder,
+  normalizeMirrorHost,
   parseImageRef,
-  probeFastestReachableMirror,
+  probeAndRankRegistries,
   RegistryAuthError,
   resolveCandidateRegistries,
   withRegistryHost,
@@ -201,18 +202,28 @@ export class SelfUpdateManager {
     let hasUpdate = false;
     let checkError: string | undefined;
     let authRequired = false;
+    let resolvedRegistry: string | undefined;
+    let registryLatencyMs: number | undefined;
     const savedAuth = this.getRegistryAuth();
     const hasSavedAuth = Boolean(
       (savedAuth?.username && savedAuth?.password) ||
         (process.env.AMICITE_REGISTRY_USERNAME && process.env.AMICITE_REGISTRY_PASSWORD)
     );
+    const hasExplicitMirrorEnv = Boolean(
+      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
+    );
 
     try {
       const info = await fetchRemoteRegistryInfo(parsed, savedAuth, {
         preferredRegistry: this.getCachedPreferredRegistry(imageRef),
+        probeFastest: !hasExplicitMirrorEnv,
       });
-      if (info.resolvedRegistry && info.resolvedRegistry !== "ghcr.io") {
+      if (info.resolvedRegistry) {
         this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
+        resolvedRegistry = info.resolvedRegistry;
+      }
+      if (typeof info.latencyMs === "number") {
+        registryLatencyMs = info.latencyMs;
       }
       const baseVer = this.appVersion.split("+")[0] || "dev";
       const remoteVersion = info.version || baseVer;
@@ -253,6 +264,8 @@ export class SelfUpdateManager {
       has_update: hasUpdate,
       checked_at: Date.now(),
       check_error: checkError,
+      ...(resolvedRegistry ? { resolved_registry: resolvedRegistry } : {}),
+      ...(typeof registryLatencyMs === "number" ? { registry_latency_ms: registryLatencyMs } : {}),
     };
   }
 
@@ -372,15 +385,21 @@ export class SelfUpdateManager {
     const parsed = parseImageRef(imageRef);
     const auth = this.getRegistryAuth();
 
+    const hasExplicitMirrorEnv = Boolean(
+      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
+    );
+
     this.setRunState(runId, signal, {
       phase: "pulling",
-      progress: 15,
-      message: "正在获取最新镜像清单...",
+      progress: 12,
+      message: hasExplicitMirrorEnv ? "正在获取最新镜像清单..." : "正在测速评估国内外镜像源...",
     });
 
     const info = await fetchRemoteRegistryInfo(parsed, auth, {
       preferredRegistry: this.getCachedPreferredRegistry(imageRef),
+      probeFastest: !hasExplicitMirrorEnv,
     });
+    this.throwIfRunAborted(runId, signal);
     this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
     const candidateLayers = info.layers
       .slice(-6)
@@ -403,11 +422,24 @@ export class SelfUpdateManager {
 
     try {
       let activeRegistry = info.resolvedRegistry;
-      const registryCandidates = resolveCandidateRegistries(
+      const baseRegistryCandidates = resolveCandidateRegistries(
         parsed,
         auth,
         activeRegistry
       );
+      let registryCandidates = baseRegistryCandidates;
+      if (baseRegistryCandidates.length > 1 && !hasExplicitMirrorEnv) {
+        const ranked = await probeAndRankRegistries(parsed, baseRegistryCandidates, auth, {
+          timeoutMs: 3_000,
+          settleWindowMs: 250,
+          signal,
+        });
+        this.throwIfRunAborted(runId, signal);
+        registryCandidates = ranked.orderedRegistries;
+        if (ranked.fastestRegistry) {
+          activeRegistry = ranked.fastestRegistry;
+        }
+      }
       let doneLayers = 0;
       for (const layer of candidateLayers) {
         this.throwIfRunAborted(runId, signal);
@@ -582,54 +614,37 @@ export class SelfUpdateManager {
         ? parsed.repository
         : `${parsed.registry}/${parsed.repository}`;
 
-    let preferredRegistry = this.getCachedPreferredRegistry(imageRef);
-    const initialCandidates = resolveCandidateRegistries(parsed, auth, preferredRegistry);
-    const mirrors = initialCandidates.filter((r) => r !== "ghcr.io");
+    const hasExplicitMirrorEnv = Boolean(
+      normalizeMirrorHost(process.env.AMICITE_IMAGE_MIRROR || process.env.IMAGE_MIRROR || "")
+    );
+    const baseCandidates = resolveCandidateRegistries(parsed, auth);
+    let candidateRegistries = baseCandidates;
 
-    if (parsed.registry === "ghcr.io" && mirrors.length > 0 && (!preferredRegistry || preferredRegistry === "ghcr.io")) {
+    if (baseCandidates.length > 1 && !hasExplicitMirrorEnv) {
       this.setRunState(runId, signal, {
         phase: "pulling",
         progress: 12,
-        message: "正在探测最快镜像加速节点...",
+        message: "正在测速评估国内外镜像源...",
       });
-      const fastestMirror = await probeFastestReachableMirror(
-        parsed,
-        mirrors,
-        auth,
-        3_000,
-        signal
-      );
+      const ranked = await probeAndRankRegistries(parsed, baseCandidates, auth, {
+        timeoutMs: 3_000,
+        settleWindowMs: 250,
+        signal,
+      });
       this.throwIfRunAborted(runId, signal);
-      if (fastestMirror) {
-        preferredRegistry = fastestMirror;
-        this.setCachedPreferredRegistry(imageRef, fastestMirror);
-      }
-    } else if (!preferredRegistry && initialCandidates.length > 1) {
-      this.setRunState(runId, signal, {
-        phase: "pulling",
-        progress: 12,
-        message: "正在探测可用镜像加速节点...",
-      });
-      try {
-        const probeInfo = await fetchRemoteRegistryInfo(parsed, auth);
-        if (probeInfo.resolvedRegistry !== "ghcr.io" || mirrors.length === 0) {
-          preferredRegistry = probeInfo.resolvedRegistry;
-          this.setCachedPreferredRegistry(imageRef, preferredRegistry);
-        }
-      } catch {
-        // fallback to sequential docker pull candidates
+      candidateRegistries = ranked.orderedRegistries;
+      if (ranked.fastestRegistry) {
+        this.setCachedPreferredRegistry(imageRef, ranked.fastestRegistry);
+        const isMirror = ranked.fastestRegistry !== parsed.registry;
+        const latencySuffix =
+          typeof ranked.fastestLatencyMs === "number" ? ` (${ranked.fastestLatencyMs}ms)` : "";
+        this.setRunState(runId, signal, {
+          phase: "pulling",
+          progress: 14,
+          message: `已选择最快${isMirror ? "国内加速" : "国际直连"}源 ${ranked.fastestRegistry}${latencySuffix}`,
+        });
       }
     }
-
-    const baseCandidates = resolveCandidateRegistries(parsed, auth, preferredRegistry);
-    // For public ghcr.io images with mirrors, order mirrors ahead of slow ghcr.io fallback
-    const candidateRegistries =
-      parsed.registry === "ghcr.io" && baseCandidates.some((r) => r !== "ghcr.io")
-        ? [
-            ...baseCandidates.filter((r) => r !== "ghcr.io"),
-            ...(baseCandidates.includes("ghcr.io") ? ["ghcr.io"] : []),
-          ]
-        : baseCandidates;
 
     let pulledRegistry = "";
     let lastPullErr: unknown = null;

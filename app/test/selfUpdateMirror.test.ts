@@ -315,6 +315,13 @@ describe("GHCR mirror resolution and self-update fallback", () => {
             { status: 200, headers: { "content-type": "application/json" } }
           );
         }
+        if (url === "https://ghcr.nju.edu.cn/v2/syntaxy-lab/amicite-app/manifests/latest") {
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(
+            JSON.stringify({ config: { digest: "sha256:cfgnew" }, layers: [] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
         return new Response("not found", { status: 404 });
       }) as typeof fetch;
 
@@ -506,6 +513,13 @@ describe("GHCR mirror resolution and self-update fallback", () => {
             { status: 200, headers: { "content-type": "application/json" } }
           );
         }
+        if (url === "https://ghcr.nju.edu.cn/v2/syntaxy-lab/amicite-app/manifests/latest") {
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(
+            JSON.stringify({ config: { digest: "sha256:cfgnew" }, layers: [] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
         return new Response("not found", { status: 404 });
       }) as typeof fetch;
 
@@ -691,6 +705,13 @@ describe("GHCR mirror resolution and self-update fallback", () => {
       globalThis.fetch = (async (input: string | URL | Request) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.startsWith("https://ghcr.1ms.run/v2/")) {
+          return new Response(JSON.stringify({ config: { digest: "sha256:c" }, layers: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.startsWith("https://ghcr.nju.edu.cn/v2/")) {
+          await new Promise((r) => setTimeout(r, 40));
           return new Response(JSON.stringify({ config: { digest: "sha256:c" }, layers: [] }), {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -934,7 +955,8 @@ describe("GHCR mirror resolution and self-update fallback", () => {
       globalThis.fetch = (async (input: string | URL | Request) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.startsWith("https://ghcr.io/")) {
-          // Raw ghcr.io responds slowly for checkForUpdates manifest, MUST NOT lock pull to ghcr.io!
+          // Simulate slow domestic RTT to international ghcr.io -> ghcr.nju.edu.cn wins probe race!
+          await new Promise((r) => setTimeout(r, 120));
           return new Response(
             JSON.stringify({ config: { digest: "sha256:cfg_ghcr" }, layers: [] }),
             {
@@ -965,7 +987,9 @@ describe("GHCR mirror resolution and self-update fallback", () => {
         pullStallTimeoutMs: 5_000,
       });
 
-      await manager.checkForUpdates();
+      const checkRes = await manager.checkForUpdates();
+      assert.equal(checkRes.resolved_registry, "ghcr.nju.edu.cn");
+      assert.equal(typeof checkRes.registry_latency_ms, "number");
       const started = await manager.startUpdate();
       assert.equal(started.started, true);
 
@@ -978,6 +1002,166 @@ describe("GHCR mirror resolution and self-update fallback", () => {
 
       assert.equal(manager.getStatus().phase, "restarting");
       assert.deepEqual(pullAttempts, ["ghcr.nju.edu.cn/syntaxy-lab/amicite-app"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      restore();
+    }
+  });
+
+  it("picks international ghcr.io when fastest and dynamically re-evaluates across consecutive updates when speeds flip", async () => {
+    const restore = saveAndRestoreEnv(["AMICITE_REGISTRY_MIRRORS", "AMICITE_IMAGE_MIRROR"]);
+    const originalFetch = globalThis.fetch;
+    const tempDir = makeTempDir();
+    const sockPath = path.join(tempDir, "docker.sock");
+    const pullAttempts: string[] = [];
+    let fastMode: "intl" | "domestic" = "intl";
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = req.url || "/";
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method === "GET" && reqUrl.startsWith("/containers/") && reqUrl.endsWith("/json")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              Id: "container-123",
+              Name: "/amicite-app",
+              Image: "sha256:oldimage",
+              Config: { Image: "ghcr.io/syntaxy-lab/amicite-app:latest", Env: [] },
+              HostConfig: {},
+              NetworkSettings: { Networks: {} },
+            })
+          );
+          return;
+        }
+        if (req.method === "GET" && reqUrl.startsWith("/images/") && reqUrl.endsWith("/json")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ Id: "sha256:oldimage", RepoDigests: [] }));
+          return;
+        }
+        if (req.method === "POST" && reqUrl.startsWith("/images/create?")) {
+          const parsedUrl = new URL(`http://localhost${reqUrl}`);
+          pullAttempts.push(parsedUrl.searchParams.get("fromImage") || "");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(`${JSON.stringify({ id: "l1", status: "Pull complete" })}\n`);
+          return;
+        }
+        if (req.method === "POST" && reqUrl.includes("/tag?")) {
+          res.writeHead(201);
+          res.end();
+          return;
+        }
+        if (req.method === "DELETE" && reqUrl.startsWith("/images/")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+          return;
+        }
+        if (req.method === "POST" && reqUrl.startsWith("/containers/create?")) {
+          if (pullAttempts.length === 1 && fastMode === "intl") {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "simulated helper error on run 1" }));
+            return;
+          }
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ Id: "helper-dyn" }));
+          return;
+        }
+        if (req.method === "POST" && reqUrl === "/containers/helper-dyn/start") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    activeServers.push(server);
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    try {
+      delete process.env.AMICITE_IMAGE_MIRROR;
+      process.env.AMICITE_REGISTRY_MIRRORS = "ghcr.1ms.run,ghcr.nju.edu.cn";
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const isGhcr = url.startsWith("https://ghcr.io/");
+        const isMirror1 = url.startsWith("https://ghcr.1ms.run/");
+        const isMirror2 = url.startsWith("https://ghcr.nju.edu.cn/");
+        if (!isGhcr && !isMirror1 && !isMirror2) {
+          return new Response("not found", { status: 404 });
+        }
+        if (fastMode === "intl") {
+          if (isMirror1 || isMirror2) {
+            await new Promise((r) => setTimeout(r, 120));
+          }
+        } else {
+          if (isGhcr || isMirror2) {
+            await new Promise((r) => setTimeout(r, 120));
+          }
+        }
+        if (url.includes("/manifests/")) {
+          return new Response(
+            JSON.stringify({ config: { digest: "sha256:cfg_dyn" }, layers: [] }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/vnd.oci.image.manifest.v1+json",
+                "docker-content-digest": "sha256:new_dyn",
+              },
+            }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            created: "2026-12-13T00:00:00Z",
+            config: { Labels: { "org.opencontainers.image.version": "1.1.21" } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch;
+
+      const manager = new SelfUpdateManager("1.1.20", tempDir, () => null, {
+        dockerSockPath: sockPath,
+        pullStallTimeoutMs: 5_000,
+      });
+
+      // Run #1: overseas server where ghcr.io is faster -> checkForUpdates & startUpdate both select ghcr.io
+      fastMode = "intl";
+      const check1 = await manager.checkForUpdates();
+      assert.equal(check1.resolved_registry, "ghcr.io");
+      assert.equal(typeof check1.registry_latency_ms, "number");
+
+      const start1 = await manager.startUpdate();
+      assert.equal(start1.started, true);
+      const deadline1 = Date.now() + 5_000;
+      while (Date.now() < deadline1) {
+        const st = manager.getStatus();
+        if (st.phase === "error" || st.phase === "restarting") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(manager.getStatus().phase, "error");
+      assert.deepEqual(pullAttempts, ["ghcr.io/syntaxy-lab/amicite-app"]);
+
+      // Run #2 on the SAME manager instance: speeds flip so ghcr.1ms.run is fastest -> re-benchmarks and flips!
+      fastMode = "domestic";
+      const check2 = await manager.checkForUpdates();
+      assert.equal(check2.resolved_registry, "ghcr.1ms.run");
+      assert.equal(typeof check2.registry_latency_ms, "number");
+
+      const start2 = await manager.startUpdate();
+      assert.equal(start2.started, true);
+      const deadline2 = Date.now() + 5_000;
+      while (Date.now() < deadline2) {
+        const st = manager.getStatus();
+        if (st.phase === "restarting" || st.phase === "error") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(manager.getStatus().phase, "restarting", manager.getStatus().error || manager.getStatus().message);
+      assert.deepEqual(pullAttempts, [
+        "ghcr.io/syntaxy-lab/amicite-app",
+        "ghcr.1ms.run/syntaxy-lab/amicite-app",
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
       restore();

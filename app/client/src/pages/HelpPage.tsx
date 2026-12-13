@@ -368,11 +368,26 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
             <Sparkles className="size-4 text-primary" />
             本地更新内容
           </CardTitle>
-          {checkInfo?.checked_at ? (
-            <CardAction>
-              <span className="text-xs text-muted-foreground">
-                上次检查 {formatTime(checkInfo.checked_at)}
-              </span>
+          {checkInfo?.checked_at || (checkInfo?.resolved_registry && !checkInfo.check_error) ? (
+            <CardAction className="flex flex-wrap items-center justify-end gap-2">
+              {checkInfo?.resolved_registry && !checkInfo.check_error && (
+                <Badge
+                  variant="outline"
+                  className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums"
+                >
+                  {checkInfo.resolved_registry === "ghcr.io"
+                    ? `直连源 ${checkInfo.resolved_registry}`
+                    : `加速源 ${checkInfo.resolved_registry}`}
+                  {typeof checkInfo.registry_latency_ms === "number"
+                    ? ` · ${Math.round(checkInfo.registry_latency_ms)}ms`
+                    : ""}
+                </Badge>
+              )}
+              {checkInfo?.checked_at ? (
+                <span className="text-xs text-muted-foreground">
+                  上次检查 {formatTime(checkInfo.checked_at)}
+                </span>
+              ) : null}
             </CardAction>
           ) : null}
         </CardHeader>

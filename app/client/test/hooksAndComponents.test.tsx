@@ -1505,6 +1505,8 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       },
       has_update: true,
       checked_at: Date.now(),
+      resolved_registry: "ghcr.1ms.run",
+      registry_latency_ms: 42,
     });
 
     api.getUpdateStatus = async () => ({
@@ -1538,6 +1540,7 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       );
 
       await waitFor(() => {
+        assert.ok(getByText("加速源 ghcr.1ms.run · 42ms"));
         assert.ok(
           getByText("Downloading (0fb5a2d1efb5) · 18.2 MB / 48.0 MB · 1.4 MB/s")
         );
@@ -1555,6 +1558,29 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
           Boolean(queryByText("Downloading (0fb5a2d1efb5) · 18.2 MB / 48.0 MB · 1.4 MB/s")),
           false
         );
+      });
+
+      // Manual re-check returning direct ghcr.io without latency omits latency suffix cleanly
+      api.checkForUpdates = async () => ({
+        code: API_CODE.OK,
+        msg: "ok",
+        supported: true,
+        update_method: "docker_socket",
+        current: {
+          version: "1.1.19",
+          vcs_ref: "abc1234",
+          build_date: "2026-12-13T00:00:00Z",
+          image_ref: "ghcr.io/syntaxy-lab/amicite-app:latest",
+          digest: "sha256:1111",
+        },
+        remote: null,
+        has_update: false,
+        checked_at: Date.now(),
+        resolved_registry: "ghcr.io",
+      });
+      fireEvent.click(getByRole("button", { name: "检查更新" }));
+      await waitFor(() => {
+        assert.ok(getByText("直连源 ghcr.io"));
       });
     } finally {
       api.checkForUpdates = origCheckForUpdates;
