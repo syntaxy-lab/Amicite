@@ -50,6 +50,8 @@ export interface SyncMessageCursor {
   pageSize?: number;
   /** Optional count of messages already archived locally for O(Δ) ascending tail jump. */
   knownSyncedCount?: number;
+  /** Optional remote total count to avoid out-of-bounds tail probes on incremental phone exports. */
+  remoteTotal?: number;
 }
 
 export interface StreamMessagesChunk {

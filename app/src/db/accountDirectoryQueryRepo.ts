@@ -9,6 +9,13 @@ export function getContactsCountRepo(ctx: AccountRepoContext): number {
   return Number(row?.cnt ?? 0);
 }
 
+export interface IncrementalWatermarkSummary {
+  latest_msg_time: number;
+  last_backup_time: number;
+  archived_sessions: number;
+  archived_messages: number;
+}
+
 /** Compute high-level session/message/storage summary metrics for the account. */
 export function getSummaryRepo(ctx: AccountRepoContext): {
   sessions_count: number;
@@ -30,6 +37,37 @@ export function getSummaryRepo(ctx: AccountRepoContext): {
     messages_count: Number(sessRow?.msgs ?? 0),
     last_time: lastTime,
     last_size: lastSize || Number(sessRow?.sz ?? 0),
+  };
+}
+
+/** Compute true newest archived message timestamp and counts for incremental phone backup guidance. */
+export function getIncrementalWatermarkSummaryRepo(
+  ctx: AccountRepoContext
+): IncrementalWatermarkSummary {
+  const row = ctx.stmt(`
+    SELECT
+      COALESCE(SUM(CASE WHEN ${ctx.activeSessionSql} AND msg_count > 0 THEN 1 ELSE 0 END), 0) AS archived_sessions,
+      COALESCE(SUM(msg_count), 0) AS archived_messages,
+      COALESCE(MAX(CASE WHEN msg_count > 0 THEN last_msg_time ELSE 0 END), 0) AS max_sess_time
+    FROM sessions
+  `).get() as {
+    archived_sessions: number;
+    archived_messages: number;
+    max_sess_time: number;
+  };
+  const cursorRow = ctx.stmt(`
+    SELECT COALESCE(MAX(newest_msg_time), 0) AS max_cursor_time
+    FROM sync_cursors
+  `).get() as { max_cursor_time: number };
+  const latestMsgTime = Math.max(
+    Number(row?.max_sess_time ?? 0),
+    Number(cursorRow?.max_cursor_time ?? 0)
+  );
+  return {
+    latest_msg_time: latestMsgTime,
+    last_backup_time: ctx.getMetaNumber("last_time"),
+    archived_sessions: Number(row?.archived_sessions ?? 0),
+    archived_messages: Number(row?.archived_messages ?? 0),
   };
 }
 

@@ -11,9 +11,9 @@ import {
 } from "lucide-react";
 import { LogoutConfirmDialog } from "@/components/LogoutConfirmDialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { SegmentedBackupProgress } from "@/components/SegmentedBackupProgress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import {
   Tooltip,
@@ -206,11 +206,13 @@ export function ChatWorkbenchHeader({
               </Badge>
             </div>
             <div className="flex items-center gap-2.5 shrink-0">
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {(account.speed_bps ?? 0) > 0 ? `${formatBytes(account.speed_bps)}/s · ` : ""}
-                {(account.eta_ms ?? 0) > 0 ? `${formatEta(account.eta_ms)} · ` : ""}
-                <strong className="text-primary">{backupPct}%</strong>
-              </span>
+              {((account.speed_bps ?? 0) > 0 || (account.eta_ms ?? 0) > 0) && (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {(account.speed_bps ?? 0) > 0 ? `${formatBytes(account.speed_bps)}/s` : ""}
+                  {(account.speed_bps ?? 0) > 0 && (account.eta_ms ?? 0) > 0 ? " · " : ""}
+                  {(account.eta_ms ?? 0) > 0 ? formatEta(account.eta_ms) : ""}
+                </span>
+              )}
               {onRequestBackup && (
                 <Button
                   size="xs"
@@ -222,7 +224,19 @@ export function ChatWorkbenchHeader({
               )}
             </div>
           </div>
-          <Progress value={backupPct} className="h-1.5 mt-2" />
+          <SegmentedBackupProgress
+            compact
+            className="mt-2"
+            progress={{
+              stage: account.backup_stage,
+              remote_phase: account.remote_phase,
+              stage_fetch_proc: account.stage_fetch_proc,
+              stage_transfer_proc: account.stage_transfer_proc,
+              stage_parse_proc: account.stage_parse_proc,
+              stage_sync_proc: account.stage_sync_proc,
+              stage_index_proc: account.stage_index_proc,
+            }}
+          />
         </div>
       )}
 

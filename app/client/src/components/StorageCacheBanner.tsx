@@ -22,6 +22,7 @@ import { getErrorMessage } from "@/lib/utils";
 import type { StorageTempCacheReport } from "@/types/amicite";
 
 const BANNER_RECLAIMABLE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+const BANNER_MEDIA_CACHE_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
 
 interface StorageCacheBannerProps {
   variant?: "banner" | "card";
@@ -40,6 +41,7 @@ export function StorageCacheBanner({
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [includeMediaCache, setIncludeMediaCache] = useState(false);
+  const [includeUnreferencedMigration, setIncludeUnreferencedMigration] = useState(false);
   const [readonlyBlocked, setReadonlyBlocked] = useState(false);
 
   const loadStats = useCallback(async (force = false) => {
@@ -60,11 +62,15 @@ export function StorageCacheBanner({
     void loadStats();
   }, [loadStats, refreshSignal]);
 
-  const handleCleanup = async () => {
+  const handleCleanup = async (forceIncludeMediaCache?: boolean) => {
     setCleaning(true);
     try {
       const res = await api.cleanupTempCache({
-        includeMediaCache: variant === "card" ? includeMediaCache : false,
+        includeMediaCache:
+          forceIncludeMediaCache ?? (variant === "card" ? includeMediaCache : false),
+        includeEncryptedTemp: true,
+        includeUnreferencedMigration:
+          variant === "card" ? includeUnreferencedMigration : false,
       });
       if (res.code !== API_CODE.OK) {
         toast.error(res.msg || "清理传输缓存失败");
@@ -72,15 +78,17 @@ export function StorageCacheBanner({
       }
       setReport(res);
       setReadonlyBlocked(Boolean(res.readonly_blocked));
+      const freedDisplay =
+        res.actual_disk_freed_bytes > 0 ? res.actual_disk_freed_bytes : res.unlinked_bytes;
       if (res.readonly_blocked && res.deleted_files === 0) {
         toast.warning(
-          "部分应用暂存受只读挂载或权限限制，未能清理；迁移目录文件保持不变"
+          "部分缓存受只读挂载或权限限制未能清理，请检查目录写入权限"
         );
       } else {
         toast.success(
-          res.deleted_files > 0 || res.actual_disk_freed_bytes > 0
-            ? `已清理 ${res.deleted_files} 项应用暂存，实测释放空间 ${formatBytes(res.actual_disk_freed_bytes)}`
-            : "当前没有可清理的应用暂存"
+          res.deleted_files > 0 || freedDisplay > 0
+            ? `已清理 ${res.deleted_files} 项缓存残留，释放空间 ${formatBytes(freedDisplay)}`
+            : "当前没有可清理的缓存或加密残留"
         );
       }
       await onCleaned?.();
@@ -104,39 +112,82 @@ export function StorageCacheBanner({
   const totalTempFiles =
     report.encrypted_temp_files + report.aborted_unreferenced_files;
   const migrationReviewBytes = report.encrypted_temp_bytes + report.aborted_unreferenced_bytes;
+  const appCacheBytes = report.reclaimable_bytes + report.media_cache_bytes;
+  const totalCacheBytes = appCacheBytes + migrationReviewBytes;
   const detectedDirs = report.detected_dirs ?? [];
   const primaryDetectedDir = detectedDirs[0]?.path;
 
   if (variant === "banner") {
-    const shouldShow =
-      report.disk_low_space ||
+    const hasHighCache =
       migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
-      readonlyBlocked;
+      report.reclaimable_bytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES ||
+      report.media_cache_bytes >= BANNER_MEDIA_CACHE_THRESHOLD_BYTES;
+    // 存储空间告急仅在无用缓存确实占用较多时触发；正在上传数据或仅正常数据占满时不误报
+    const lowDiskWithCache = report.disk_low_space && totalCacheBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES;
+    const shouldShow = lowDiskWithCache || hasHighCache || readonlyBlocked;
     if (!shouldShow) {
       return null;
     }
 
+    const showMigrationReviewAction = migrationReviewBytes > 0 || detectedDirs.length > 0;
+    const isCritical = lowDiskWithCache;
+
     return (
-      <Alert variant={report.disk_low_space ? "destructive" : "warning"}>
+      <Alert variant={isCritical ? "destructive" : "warning"}>
         <AlertTriangle className="size-4" />
         <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
           <span>
-            {report.disk_low_space
-              ? `存储空间告急（仅剩 ${formatBytes(diskFree)} 可用）`
-              : migrationReviewBytes > 0
-                ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移数据`
-                : `检测到 ${formatBytes(report.reclaimable_bytes)} 可清理应用暂存`}
+            {isCritical
+              ? `存储空间告急（仅剩 ${formatBytes(diskFree)} 可用，缓存占用 ${formatBytes(totalCacheBytes)}）`
+              : migrationReviewBytes >= BANNER_RECLAIMABLE_THRESHOLD_BYTES
+                ? `检测到 ${formatBytes(migrationReviewBytes)} 待核验迁移残留`
+                : `检测到 ${formatBytes(appCacheBytes)} 可清理缓存`}
           </span>
-          <Button
-            type="button"
-            size="xs"
-            variant={report.disk_low_space ? "destructive" : "default"}
-            disabled={!onReviewMigration}
-            onClick={() => onReviewMigration?.(primaryDetectedDir)}
-          >
-            <FolderSearch className="size-3.5" />
-            扫描微备份目录
-          </Button>
+          {showMigrationReviewAction ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {report.reclaimable_bytes > 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={isCritical ? "destructive" : "default"}
+                  disabled={cleaning || Boolean(report.active_upload)}
+                  onClick={() => void handleCleanup(report.media_cache_bytes > 0)}
+                >
+                  {cleaning ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="size-3.5" />
+                  )}
+                  {cleaning ? "清理中..." : "一键清理"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                variant={report.reclaimable_bytes > 0 ? "outline" : isCritical ? "destructive" : "default"}
+                disabled={!onReviewMigration}
+                onClick={() => onReviewMigration?.(primaryDetectedDir)}
+              >
+                <FolderSearch className="size-3.5" />
+                扫描微备份目录
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="xs"
+              variant={isCritical ? "destructive" : "default"}
+              disabled={cleaning || Boolean(report.active_upload)}
+              onClick={() => void handleCleanup(report.media_cache_bytes > 0)}
+            >
+              {cleaning ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="size-3.5" />
+              )}
+              {report.active_upload ? "任务完成后可清理" : cleaning ? "清理中..." : "清理缓存"}
+            </Button>
+          )}
         </AlertTitle>
         <AlertDescription className="mt-1 space-y-1.5 text-xs leading-relaxed">
           <p>
@@ -146,13 +197,13 @@ export function StorageCacheBanner({
                 )}，未入库残留 ${formatBytes(
                   report.aborted_unreferenced_bytes
                 )}）。这些文件可能仍是待导入内容，清理前请先扫描并确认归档结果。${
-                  report.reclaimable_bytes > 0
-                    ? `另有 ${formatBytes(report.reclaimable_bytes)} 应用暂存可在系统设置中清理。`
+                  appCacheBytes > 0
+                    ? `另有 ${formatBytes(appCacheBytes)} 应用暂存与媒体缓存可在系统设置中清理。`
                     : ""
                 }`
-              : report.disk_low_space
-                ? "存储空间不足。先检查迁移目录是否还有待导入内容，再清理应用更新暂存。"
-                : `发现 ${formatBytes(report.reclaimable_bytes)} 应用暂存，可在系统设置中清理。`}
+              : isCritical
+                ? `当前可用空间不足，且检测到 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}）。`
+                : `发现 ${formatBytes(appCacheBytes)} 可清理缓存（应用暂存 ${formatBytes(report.reclaimable_bytes)}、媒体缓存 ${formatBytes(report.media_cache_bytes)}），可在系统设置中清理。`}
           </p>
           {detectedDirs.length > 0 && (
             <div className="space-y-0.5">
@@ -187,7 +238,7 @@ export function StorageCacheBanner({
           存储空间与传输缓存清理
         </CardTitle>
         <CardDescription>
-          迁移分片和附件先列为待核验内容；清理只处理应用更新暂存及可选的应用媒体缓存。
+          系统支持自动及一键清理已完成的协议加密分片、应用更新暂存，并可按需清理未入库迁移冗余附件（严格保留 .xb 与已入库媒体）。
         </CardDescription>
         <CardAction className="flex items-center gap-2">
           <Badge variant={report.disk_low_space ? "destructive" : "secondary"}>
@@ -224,15 +275,15 @@ export function StorageCacheBanner({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
           <div className="rounded-lg border bg-muted/20 px-3 py-2">
-            <p className="text-[11px] text-muted-foreground">协议加密分片 (BAK_*，保留)</p>
+            <p className="text-[11px] text-muted-foreground">协议加密分片 (BAK_*)</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">
               {formatBytes(report.encrypted_temp_bytes)}
             </p>
           </div>
           <div className="rounded-lg border bg-muted/20 px-3 py-2">
-            <p className="text-[11px] text-muted-foreground">未核验迁移附件（保留）</p>
+            <p className="text-[11px] text-muted-foreground">未入库迁移冗余文件</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">
-              {formatBytes(report.aborted_unreferenced_bytes + report.update_staging_bytes)}
+              {formatBytes(report.aborted_unreferenced_bytes)}
             </p>
           </div>
           <div className="rounded-lg border bg-muted/20 px-3 py-2">
@@ -291,18 +342,35 @@ export function StorageCacheBanner({
           </div>
         )}
 
-        <div className="flex items-center gap-2 pt-0.5">
-          <Checkbox
-            id="cleanup-include-media-cache"
-            checked={includeMediaCache}
-            onCheckedChange={(checked) => setIncludeMediaCache(checked === true)}
-          />
-          <Label
-            htmlFor="cleanup-include-media-cache"
-            className="text-xs text-muted-foreground cursor-pointer font-normal"
-          >
-            同时清空本地转码与媒体镜像缓存（{formatBytes(report.media_cache_bytes)}，不影响已归档消息）
-          </Label>
+        <div className="space-y-2 pt-0.5">
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="cleanup-include-media-cache"
+              checked={includeMediaCache}
+              onCheckedChange={(checked) => setIncludeMediaCache(checked === true)}
+            />
+            <Label
+              htmlFor="cleanup-include-media-cache"
+              className="text-xs text-muted-foreground cursor-pointer font-normal"
+            >
+              同时清空本地转码与媒体镜像缓存（{formatBytes(report.media_cache_bytes)}，不影响已归档消息）
+            </Label>
+          </div>
+          {report.aborted_unreferenced_bytes > 0 && (
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="cleanup-include-unreferenced-migration"
+                checked={includeUnreferencedMigration}
+                onCheckedChange={(checked) => setIncludeUnreferencedMigration(checked === true)}
+              />
+              <Label
+                htmlFor="cleanup-include-unreferenced-migration"
+                className="text-xs text-muted-foreground cursor-pointer font-normal"
+              >
+                同时清理未入库的迁移目录冗余文件（{formatBytes(report.aborted_unreferenced_bytes)}，严格保留 .xb 与已入库附件）
+              </Label>
+            </div>
+          )}
         </div>
 
         {readonlyBlocked && (
@@ -318,10 +386,12 @@ export function StorageCacheBanner({
 
       <CardFooter className="flex-wrap justify-between gap-2 border-t [.border-t]:pt-4">
         <span className="text-xs text-muted-foreground tabular-nums">
-          应用暂存可回收{" "}
+          可清理回收{" "}
           <strong className="text-foreground">
             {formatBytes(
-              report.reclaimable_bytes + (includeMediaCache ? report.media_cache_bytes : 0)
+              report.reclaimable_bytes +
+                (includeMediaCache ? report.media_cache_bytes : 0) +
+                (includeUnreferencedMigration ? report.aborted_unreferenced_bytes : 0)
             )}
           </strong>
         </span>
@@ -329,7 +399,7 @@ export function StorageCacheBanner({
         <Button
           type="button"
           size="sm"
-          disabled={cleaning}
+          disabled={cleaning || Boolean(report.active_upload)}
           onClick={() => void handleCleanup()}
         >
           {cleaning ? (
@@ -337,7 +407,11 @@ export function StorageCacheBanner({
           ) : (
             <Sparkles className="size-3.5" />
           )}
-          {cleaning ? "正在清理应用暂存..." : "清理应用暂存与媒体缓存"}
+          {report.active_upload
+            ? "传输完成后可清理"
+            : cleaning
+              ? "正在清理缓存与残留..."
+              : "一键清理缓存与加密残留"}
         </Button>
       </CardFooter>
     </Card>

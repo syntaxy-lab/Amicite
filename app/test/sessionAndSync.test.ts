@@ -5,6 +5,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { buildServer } from "../src/api/server.js";
 import type { AppConfig } from "../src/config.js";
 import { API_CODE, type AccountConnState } from "../src/constants.js";
@@ -1539,6 +1540,557 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
       assert.equal(store.findAccountDb(wxid)?.getSummary().messages_count, 1);
     } finally {
       store.close();
+    }
+  });
+
+  it("emits deduplicated warning notices on transfer stall and explicit phone pause, then resets on recovery", async () => {
+    const root = makeTempDir("amicite-transfer-stall-");
+    const cfg = makeConfig(root);
+    const store = SqliteStore.open(cfg.dataDir);
+    const driver = new MockWeChatTransportDriver();
+    const events = new AppEventBus();
+    const notices: Array<{ id: string; level: string; title: string; message: string }> = [];
+    events.subscribe((evt) => {
+      if (evt.type === "notice") {
+        notices.push({
+          id: String(evt.id ?? ""),
+          level: String(evt.level ?? ""),
+          title: String(evt.title ?? ""),
+          message: String(evt.message ?? ""),
+        });
+      }
+    });
+
+    const wxid = "wxid_mock_alice";
+    store.upsertAccountProfile({ wxid, nickname: "Stall Tester", status: 1 });
+    driver.remoteMessagesBySess.set("sess_stall_1", [
+      {
+        id: "sm_1",
+        msg_type: 1,
+        create_time: 1780000900,
+        speak: wxid,
+        speak_name: "Alice",
+        content: "恢复后入库消息",
+      },
+    ]);
+
+    const pollQueue: RemoteBackupStatus[] = [
+      // Polls 1-5: stalled at proc1=0.25, speedBps=0 (exceeds transferStallWarnMs=60ms)
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "接收手机迁移数据" },
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "接收手机迁移数据" },
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "接收手机迁移数据" },
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "接收手机迁移数据" },
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "接收手机迁移数据" },
+      // Polls 6-7: explicit phone pause message (emits pause notice once)
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "迁移已暂停，请在手机上继续或重新开始" },
+      { phase: "transferring", proc: 0.125, proc1: 0.25, proc2: 0, proc3: 0, speedBps: 0, etaMs: 0, transferredCount: 6, totalCount: 100, msg: "迁移已暂停，请在手机上继续或重新开始" },
+      // Poll 8: resumed & advancing -> Poll 9: ready
+      { phase: "transferring", proc: 0.35, proc1: 0.7, proc2: 0, proc3: 0, speedBps: 5_000_000, etaMs: 1000, transferredCount: 70, totalCount: 100, msg: "接收手机迁移数据" },
+      { phase: "ready", proc: 1, proc1: 1, proc2: 1, proc3: 1, speedBps: 0, etaMs: 0, transferredCount: 100, totalCount: 100, msg: "备份完成" },
+    ];
+    let pollIdx = 0;
+    driver.prepareRemoteBackup = async (): Promise<RemoteBackupPrepareResult> => ({
+      triggerMode: "phone_push",
+      transferMode: "v3.5",
+      status: {
+        phase: "transferring",
+        proc: 0.125,
+        proc1: 0.25,
+        proc2: 0,
+        proc3: 0,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 6,
+        totalCount: 100,
+        msg: "接收手机迁移数据",
+        transferMode: "v3.5",
+      },
+    });
+    driver.pollRemoteBackup = async (): Promise<RemoteBackupStatus> => {
+      const next = pollQueue[Math.min(pollIdx, pollQueue.length - 1)]!;
+      pollIdx += 1;
+      return next;
+    };
+
+    const sessions = new AccountSessionManager(store, driver, events);
+    const coordinator = new BackupCoordinator(store, driver, sessions, events, undefined, {
+      waitingPhoneTimeoutMs: 2000,
+      pollIntervalMs: 20,
+      transferStallWarnMs: 60,
+    });
+
+    try {
+      await coordinator.startBackup({ wxid });
+      await waitUntil(async () => coordinator.getStatus(wxid).status === 2, 4000);
+      assert.equal(store.findAccountDb(wxid)?.getSummary().messages_count, 1);
+      assert.equal(notices.length, 2);
+      assert.equal(notices[0]!.title, "手机端传输疑似停滞");
+      assert.match(notices[0]!.message, /25\.0%/);
+      assert.equal(notices[1]!.title, "手机端聊天迁移已暂停");
+      assert.equal(notices[1]!.message, "迁移已暂停，请在手机上继续或重新开始");
+    } finally {
+      store.close();
+    }
+  });
+
+  function writeTestXbDb(
+    xbPath: string,
+    wxid: string,
+    rows: Array<{
+      id: number;
+      session: string;
+      speak: string;
+      msg_type: number;
+      content: string;
+      create_time: number;
+      new_msgid: number;
+    }>
+  ): void {
+    fs.mkdirSync(path.dirname(xbPath), { recursive: true });
+    const db = new DatabaseSync(xbPath);
+    try {
+      db.exec(`
+        CREATE TABLE map (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT);
+        CREATE TABLE wx_config (id INTEGER PRIMARY KEY AUTOINCREMENT, wxid TEXT DEFAULT '', ex TEXT DEFAULT '');
+        CREATE TABLE wx_friend (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          friend_id TEXT,
+          nickname TEXT DEFAULT '',
+          small_head TEXT DEFAULT '',
+          remark TEXT DEFAULT '',
+          contact_type INTEGER DEFAULT 1,
+          alias TEXT DEFAULT '',
+          country TEXT DEFAULT '',
+          provice TEXT DEFAULT '',
+          city TEXT DEFAULT '',
+          sex INTEGER DEFAULT 0,
+          status INTEGER DEFAULT 0
+        );
+        CREATE TABLE wx_chat (
+          id INTEGER PRIMARY KEY,
+          session TEXT,
+          speak TEXT,
+          msg_type INTEGER,
+          content TEXT,
+          xml TEXT DEFAULT '',
+          type INTEGER DEFAULT 0,
+          status INTEGER DEFAULT 0,
+          create_time INTEGER,
+          msg_source TEXT DEFAULT '',
+          push_content TEXT DEFAULT '',
+          new_msgid INTEGER DEFAULT 0,
+          msg_seq INTEGER DEFAULT 0,
+          mutable_media_id_list TEXT DEFAULT '',
+          ex TEXT DEFAULT ''
+        );
+      `);
+      db.prepare("INSERT INTO wx_config (wxid) VALUES (?)").run(wxid);
+      db.prepare("INSERT INTO wx_friend (friend_id, nickname) VALUES (?, ?)").run(wxid, "Owner");
+      const insertChat = db.prepare(`
+        INSERT INTO wx_chat (id, session, speak, msg_type, content, create_time, new_msgid)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const r of rows) {
+        insertChat.run(
+          r.id,
+          r.session,
+          r.speak,
+          r.msg_type,
+          Buffer.from(r.content, "utf8").toString("hex"),
+          r.create_time,
+          r.new_msgid
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  it("rescues unsynced shared .xb messages when protocol errors mid-parsing even if listRemoteSessions returns empty", async () => {
+    const root = makeTempDir("amicite-xb-error-rescue-");
+    const cfg = makeConfig(root);
+    const mediaRoot = path.join(root, "protocol-shares");
+    const store = SqliteStore.open(cfg.dataDir);
+    const wxid = "wxid_xb_rescue";
+    store.upsertAccountProfile({ wxid, nickname: "RescueUser", status: 1 });
+    store.openAccountDb(wxid).upsertMessagesBatch(wxid, "peer_existing", [
+      {
+        id: "m_existing_1",
+        msg_type: 1,
+        create_time: 1700000000,
+        speak: "peer_existing",
+        content: "existing record",
+      },
+    ]);
+
+    const xbPath = path.join(mediaRoot, "data", "WeChatFiles", wxid, `${wxid}.xb`);
+    const migSub = path.join(mediaRoot, "data", "WeChatFiles", wxid, "MigrationFiles", "android_live");
+    const keptMediaDir = path.join(migSub, "media");
+    fs.mkdirSync(keptMediaDir, { recursive: true });
+    const encBakPath = path.join(migSub, "BAK_0_TEXT");
+    const encDbPath = path.join(migSub, "Backup.db");
+    const keptMediaPath = path.join(keptMediaDir, "kept.jpg");
+    fs.writeFileSync(encBakPath, Buffer.alloc(1024, 9));
+    fs.writeFileSync(encDbPath, Buffer.alloc(512, 8));
+    fs.writeFileSync(keptMediaPath, "image-bytes");
+    writeTestXbDb(xbPath, wxid, [
+      {
+        id: 1,
+        session: "peer_xb",
+        speak: "peer_xb",
+        msg_type: 1,
+        content: "rescued row 1",
+        create_time: 1700000100,
+        new_msgid: 9001,
+      },
+      {
+        id: 2,
+        session: "peer_xb",
+        speak: wxid,
+        msg_type: 1,
+        content: "rescued row 2",
+        create_time: 1700000200,
+        new_msgid: 9002,
+      },
+    ]);
+
+    const notices: Array<{ level: string; title: string; message: string }> = [];
+    const events = new AppEventBus();
+    events.subscribe((evt) => {
+      if (evt.type === "notice") {
+        notices.push({ level: evt.level, title: evt.title, message: evt.message });
+      }
+    });
+
+    const driver = new MockWeChatTransportDriver();
+    driver.getAccountConnection = async () => ({ state: "online" });
+    driver.prepareRemoteBackup = async () => ({
+      triggerMode: "phone_push",
+      status: {
+        phase: "parsing",
+        proc: 0.63,
+        proc1: 0.85,
+        proc2: 0.63,
+        proc3: 0,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 85,
+        totalCount: 100,
+        msg: "正在解密解析手机数据",
+      },
+    });
+    driver.pollRemoteBackup = async () => ({
+      phase: "error",
+      proc: 0.63,
+      proc1: 0.85,
+      proc2: 0.63,
+      proc3: 0,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 85,
+      totalCount: 100,
+      msg: "磁盘空间不足",
+    });
+    driver.listRemoteSessions = async () => [];
+
+    const sessions = new AccountSessionManager(store, driver, events);
+    const coordinator = new BackupCoordinator(store, driver, sessions, events, mediaRoot, {
+      waitingPhoneTimeoutMs: 2000,
+      pollIntervalMs: 20,
+    });
+
+    try {
+      await coordinator.startBackup({ wxid });
+      await waitUntil(async () => coordinator.getStatus(wxid).status === 2, 4000);
+      const st = coordinator.getStatus(wxid);
+      assert.equal(st.status, 2);
+      assert.match(st.msg, /协议端因「磁盘空间不足」提前中止，已抢救合并已解析的 2 条新消息（累计 3 条）/);
+      assert.equal(store.findAccountDb(wxid)?.getSummary().messages_count, 3);
+      assert.ok(
+        notices.some(
+          (n) =>
+            n.level === "warning" &&
+            n.title.includes("抢救") &&
+            n.message.includes("磁盘空间不足")
+        )
+      );
+      assert.equal(fs.existsSync(encBakPath), false);
+      assert.equal(fs.existsSync(encDbPath), false);
+      assert.equal(fs.existsSync(xbPath), true);
+      assert.equal(fs.existsSync(keptMediaPath), true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("auto-ingests unsynced shared .xb messages when observeRemoteAccounts sees idle have_chat=true with last_time=0", async () => {
+    const root = makeTempDir("amicite-xb-idle-auto-");
+    const cfg = makeConfig(root);
+    const mediaRoot = path.join(root, "protocol-shares");
+    const store = SqliteStore.open(cfg.dataDir);
+    const wxid = "wxid_idle_xb";
+    store.upsertAccountProfile({ wxid, nickname: "IdleXbUser", status: 1 });
+    const db = store.openAccountDb(wxid);
+    db.upsertMessagesBatch(wxid, "peer_existing", [
+      {
+        id: "m_existing_1",
+        msg_type: 1,
+        create_time: 1700000000,
+        speak: "peer_existing",
+        content: "existing record",
+      },
+    ]);
+    db.setMetaNumber("last_time", 1700000000);
+
+    const xbPath = path.join(mediaRoot, "data", "WeChatFiles", wxid, `${wxid}.xb`);
+    writeTestXbDb(xbPath, wxid, [
+      {
+        id: 1,
+        session: "peer_xb",
+        speak: "peer_xb",
+        msg_type: 1,
+        content: "idle xb row 1",
+        create_time: 1700000100,
+        new_msgid: 9101,
+      },
+      {
+        id: 2,
+        session: "peer_xb",
+        speak: wxid,
+        msg_type: 1,
+        content: "idle xb row 2",
+        create_time: 1700000200,
+        new_msgid: 9102,
+      },
+    ]);
+
+    let listSessionsCalls = 0;
+    let streamCalls = 0;
+    const driver = new MockWeChatTransportDriver();
+    driver.getAccountConnection = async () => ({ state: "online" });
+    driver.listRemoteSessions = async () => {
+      listSessionsCalls += 1;
+      return [
+        {
+          wxid: "peer_xb",
+          nickname: "Peer XB",
+          isgroup: false,
+          contact_type: 1,
+          remote_total: 0,
+          last_time: 0,
+        },
+      ];
+    };
+    driver.streamSessionMessages = async function* () {
+      streamCalls += 1;
+      yield { messages: [], done: true };
+    };
+
+    const events = new AppEventBus();
+    const sessions = new AccountSessionManager(store, driver, events);
+    const coordinator = new BackupCoordinator(store, driver, sessions, events, mediaRoot, {
+      waitingPhoneTimeoutMs: 2000,
+      pollIntervalMs: 20,
+    });
+
+    try {
+      const remoteDescriptor = [
+        {
+          wxid,
+          nickname: "IdleXbUser",
+          status: 1,
+          have_chat: true,
+          last_time: 0,
+          last_size: 0,
+          backup: {
+            phase: "idle" as const,
+            proc: 0,
+            proc1: 0,
+            proc2: 0,
+            proc3: 0,
+            speedBps: 0,
+            etaMs: 0,
+            transferredCount: 0,
+            totalCount: 0,
+            msg: "未备份",
+            haveChat: true,
+          },
+        },
+      ];
+      coordinator.observeRemoteAccounts(remoteDescriptor);
+      await waitUntil(
+        async () =>
+          store.findAccountDb(wxid)?.getSummary().messages_count === 3 &&
+          coordinator.getStatus(wxid).status === 2,
+        4000
+      );
+      assert.equal(streamCalls, 0);
+      assert.equal(store.findAccountDb(wxid)?.getSummary().messages_count, 3);
+
+      const callsAfterFirstIngest = listSessionsCalls;
+      coordinator.observeRemoteAccounts(remoteDescriptor);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(listSessionsCalls, callsAfterFirstIngest);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("exposes incremental anchor, detects partial incremental phone exports, filters by dateStart, and avoids out-of-bounds tail probes", async () => {
+    const requestedPages: number[] = [];
+    const upstream = http.createServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (u.pathname === "/api/wx/list") {
+        res.end(
+          JSON.stringify({
+            code: 1,
+            users: [{ wxid: "wxid_inc1", nickname: "IncUser", head: "", status: 1 }],
+          })
+        );
+        return;
+      }
+      if (u.pathname === "/api/wx/backup_status") {
+        res.end(JSON.stringify({ code: 1, backup_status: 0, backup_proc: 0 }));
+        return;
+      }
+      if (u.pathname === "/api/wx/backup_version") {
+        res.end(JSON.stringify({ code: 1, transfer_mode: "v3.5" }));
+        return;
+      }
+      if (u.pathname === "/api/msg/sess_list") {
+        res.end(
+          JSON.stringify({
+            code: 1,
+            total: 1,
+            sess: [
+              {
+                wxid: "peer_inc",
+                nickname: "Peer Inc",
+                // Simulate a partial incremental phone export containing only 2 recent messages
+                // while local archive already stores 2500 historical messages
+                total: 2,
+                end_time: 1765411200, // 2025-12-11 08:00:00 BJT
+                display_content: "最新增量消息",
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (u.pathname === "/api/msg/sess_chat") {
+        const page = Number(u.searchParams.get("page") || "1");
+        requestedPages.push(page);
+        res.end(
+          JSON.stringify({
+            code: 1,
+            total: 2,
+            chats:
+              page === 1
+                ? [
+                    {
+                      id: "inc_old_skip",
+                      msg_type: 1,
+                      create_time: 1765238400, // 2025-12-09 08:00:00 BJT
+                      is_self: false,
+                      speak: "peer_inc",
+                      content: "旧日期过滤跳过",
+                    },
+                    {
+                      id: "inc_new_keep",
+                      msg_type: 1,
+                      create_time: 1765411200, // 2025-12-11 08:00:00 BJT
+                      is_self: false,
+                      speak: "peer_inc",
+                      content: "增量保留消息",
+                    },
+                  ]
+                : [],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ code: 404 }));
+    });
+
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const port = (upstream.address() as { port: number }).port;
+    const root = makeTempDir("amicite-inc-anchor-");
+    const cfg = { ...makeConfig(root), protocolUrl: `http://127.0.0.1:${port}` };
+    const store = SqliteStore.open(cfg.dataDir);
+    store.upsertAccountProfile({ wxid: "wxid_inc1", nickname: "IncUser", status: 1 });
+    const db = store.openAccountDb("wxid_inc1");
+
+    // Seed 2500 historical messages up to 2025-12-08 08:00:00 BJT (1765152000)
+    const hist: StoredMessage[] = [];
+    for (let i = 0; i < 2500; i += 1) {
+      hist.push({
+        id: `hist_${i}`,
+        msg_type: 1,
+        create_time: 1765000000 + i * 60,
+        speak: "peer_inc",
+        speak_name: "Peer Inc",
+        content: `历史消息 ${i}`,
+      });
+    }
+    hist[hist.length - 1]!.create_time = 1765152000;
+    db.upsertMessagesBatch("wxid_inc1", "peer_inc", hist);
+    db.syncWatermarksFromStoredSessions(["peer_inc"]);
+    db.setMetaNumber("last_time", 1765152000);
+
+    const driver = new DirectProtocolDriver(cfg.protocolUrl);
+    const app = await buildServer(cfg, store, { enableAccessLog: false, transportDriver: driver });
+    try {
+      const qRes = (
+        await app.inject({
+          method: "GET",
+          url: "/api/wx/backup?w=wxid_inc1&include=sessions,history",
+        })
+      ).json();
+      assert.equal(qRes.code, API_CODE.OK);
+      assert.equal(qRes.incremental_anchor.latest_msg_time, 1765152000);
+      assert.equal(qRes.incremental_anchor.recommended_start_date, "2025-12-08");
+      assert.equal(qRes.incremental_anchor.archived_messages, 2500);
+      assert.equal(qRes.sessions.length, 1);
+      assert.equal(qRes.sessions[0].has_remote_updates, true);
+      assert.equal(qRes.sessions[0].raw_remote_total, 2);
+      assert.equal(qRes.sessions[0].unsynced_count, 2);
+
+      // Run selective date-filtered sync starting from 2025-12-10
+      const startRes = (
+        await app.inject({
+          method: "POST",
+          url: "/api/wx/backup",
+          payload: {
+            w: "wxid_inc1",
+            mode: "selective",
+            sessionIds: ["peer_inc"],
+            dateStart: "2025-12-10",
+            syncExistingOnly: true,
+          },
+        })
+      ).json();
+      assert.equal(startRes.code, API_CODE.OK);
+
+      await waitUntil(async () => {
+        const st = (await app.inject({ method: "GET", url: "/api/wx/backup?w=wxid_inc1" })).json();
+        return st.status === 2;
+      });
+
+      // Verify no out-of-bounds page=2/3 probe was issued when knownSyncedCount (2500) > remoteTotal (2)
+      assert.deepEqual(requestedPages, [1]);
+      assert.equal(db.hasMessage("peer_inc", "inc_old_skip"), false);
+      assert.equal(db.hasMessage("peer_inc", "inc_new_keep"), true);
+      assert.equal(db.getSummary().messages_count, 2501);
+      const history = db.getBackupHistory(5);
+      assert.equal(history[0]?.date_start, "2025-12-10");
+      assert.equal(history[0]?.added_messages, 1);
+    } finally {
+      await app.close();
+      store.close();
+      upstream.closeAllConnections?.();
+      upstream.close();
     }
   });
 });

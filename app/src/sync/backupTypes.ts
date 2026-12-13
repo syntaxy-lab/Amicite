@@ -8,6 +8,16 @@ export interface BackupNotice {
   message: string;
 }
 
+export interface IncrementalBackupAnchor {
+  latest_msg_time: number;
+  last_backup_time: number;
+  recommended_since_time: number;
+  recommended_start_date?: string;
+  archived_sessions: number;
+  archived_messages: number;
+  transfer_mode?: string;
+}
+
 export interface SelectableSessionDto {
   wxid: string;
   nickname: string;
@@ -18,6 +28,11 @@ export interface SelectableSessionDto {
   isgroup: boolean;
   total: number;
   remote_total: number;
+  raw_remote_total?: number;
+  remote_last_time?: number;
+  backed_up_last_time?: number;
+  has_remote_updates?: boolean;
+  unsynced_count?: number;
   size_bytes: number;
   estimated_size: number;
   last_time: number;
@@ -55,6 +70,8 @@ export interface BackupProgressState {
     | "error";
   proc: number;
   stage_fetch_proc: number;
+  stage_transfer_proc?: number;
+  stage_parse_proc?: number;
   stage_sync_proc: number;
   stage_index_proc: number;
   msg: string;

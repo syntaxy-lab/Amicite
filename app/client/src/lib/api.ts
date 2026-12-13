@@ -222,10 +222,18 @@ export const api = {
     ),
   cleanupTempCache: (opts?: {
     includeMediaCache?: boolean;
+    includeEncryptedTemp?: boolean;
+    includeUnreferencedMigration?: boolean;
   }) =>
     postJson<StorageTempCacheCleanupResponse>("/api/app/storage/temp_cache", {
       ...(opts?.includeMediaCache !== undefined
         ? { include_media_cache: opts.includeMediaCache }
+        : {}),
+      ...(opts?.includeEncryptedTemp !== undefined
+        ? { include_encrypted_temp: opts.includeEncryptedTemp }
+        : {}),
+      ...(opts?.includeUnreferencedMigration !== undefined
+        ? { include_unreferenced_migration: opts.includeUnreferencedMigration }
         : {}),
     }),
 
@@ -280,6 +288,8 @@ export const api = {
     w: string;
     sessionIds?: string[];
     mode?: "full" | "incremental" | "selective";
+    dateStart?: string;
+    dateEnd?: string;
     syncExistingOnly?: boolean;
   }) =>
     postJson<ApiBaseResponse & { started?: boolean; state?: BackupProgressState }>(

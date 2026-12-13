@@ -3,6 +3,7 @@ import path from "node:path";
 import { linkOrCopyFile, yieldToEventLoop } from "../backup/wxBackupMediaCopy.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { AppEventBus } from "../events/eventBus.js";
+import { appLogStore } from "../logger.js";
 import type { AccountSessionManager } from "../session/accountSessionManager.js";
 import { ProtocolNotLoggedInError } from "../transport/resilientHttpClient.js";
 import type {
@@ -17,10 +18,20 @@ import {
   hasUnsyncedRemoteData,
   sleepAbortable,
 } from "./backupTypes.js";
+import { inspectSharedXbSyncState } from "./localXbFastSync.js";
 
 export { linkOrCopyFile };
 
 const MAX_TRANSIENT_POLL_ERRORS = 12;
+const DEFAULT_TRANSFER_STALL_WARN_MS = 90_000;
+
+function isExplicitPauseMessage(msg: string): boolean {
+  return /暂停/.test(msg);
+}
+
+function buildTransferProgressKey(remote: RemoteBackupStatus): string {
+  return `${remote.proc1}:${remote.proc}:${remote.transferredCount}`;
+}
 
 export interface BackupSyncRunnerDeps {
   store: SqliteStore;
@@ -30,13 +41,19 @@ export interface BackupSyncRunnerDeps {
   localMediaDir: string;
   waitingPhoneTimeoutMs: number;
   pollIntervalMs: number;
+  transferStallWarnMs?: number;
   manualCancelCooldownUntil: Map<string, number>;
   activeJobs: Map<string, ActiveJobEntry>;
   emitProgress: (state: BackupProgressState) => void;
+  emitNotice?: (level: "warning" | "info", title: string, message: string) => void;
   onRemotePhaseObserved?: (wxid: string, phase: RemoteBackupPhase) => void;
   cleanupProtocolEncryptedTempAsync: (
     context: "idle_startup" | "aborted_transfer"
   ) => Promise<unknown>;
+  cleanupAccountEncryptedTempOnComplete?: (
+    wxid: string,
+    ignoreJobEntry?: ActiveJobEntry
+  ) => Promise<{ freedBytes: number; readonlyBlocked: boolean; deletedFiles: number }>;
 }
 
 export function applyRemoteTransferStatus(
@@ -49,6 +66,8 @@ export function applyRemoteTransferStatus(
   if (phase === "waiting" || (phase === "idle" && !seenActivePhase)) {
     state.stage = "waiting_phone";
     state.stage_fetch_proc = 0.05;
+    state.stage_transfer_proc = 0;
+    state.stage_parse_proc = 0;
     state.proc = 0.03;
     state.speed_bps = 0;
     state.eta_ms = 0;
@@ -60,19 +79,17 @@ export function applyRemoteTransferStatus(
     state.stage = "fetching";
     const countRatio =
       remote.totalCount > 0 ? remote.transferredCount / remote.totalCount : 0;
-    const transferRatio = Math.max(
-      0.04,
-      Math.min(
-        0.99,
-        remote.proc1 > 0
-          ? remote.proc1
-          : remote.proc > 0
-          ? remote.proc
-          : countRatio > 0
-          ? countRatio
-          : 0.08
-      )
-    );
+    const rawTransferRatio =
+      remote.proc1 > 0
+        ? remote.proc1
+        : remote.proc > 0
+        ? remote.proc
+        : countRatio > 0
+        ? countRatio
+        : 0;
+    const transferRatio = Math.max(0.04, Math.min(0.99, rawTransferRatio || 0.08));
+    state.stage_transfer_proc = Math.max(0, Math.min(0.99, rawTransferRatio));
+    state.stage_parse_proc = 0;
     state.stage_fetch_proc = Math.max(0.05, Math.min(0.6, transferRatio * 0.6));
     state.proc = 0.05 + transferRatio * 0.43;
     state.speed_bps = remote.speedBps;
@@ -87,16 +104,24 @@ export function applyRemoteTransferStatus(
     const countRatio =
       remote.totalCount > 0 ? remote.transferredCount / remote.totalCount : 0;
     const rawParseRatio =
-      remote.proc > 0
+      phase === "finalizing"
+        ? remote.proc3 > 0
+          ? Math.max(remote.proc2, 0.9 + remote.proc3 * 0.1)
+          : Math.max(remote.proc2, 0.9)
+        : remote.proc2 > 0
+        ? remote.proc2
+        : remote.proc3 > 0
+        ? remote.proc3
+        : remote.proc > 0 && remote.proc1 >= 0.99
+        ? Math.max(0.02, (remote.proc - 0.5 * remote.proc1) / 0.5)
+        : remote.proc > 0
         ? remote.proc
-        : remote.proc2 > 0 || remote.proc3 > 0
-        ? remote.proc2 * 0.75 + remote.proc3 * 0.25
         : countRatio > 0
         ? countRatio
-        : phase === "finalizing"
-        ? 0.85
-        : 0.15;
+        : 0.05;
     const parseRatio = Math.max(0.05, Math.min(0.99, rawParseRatio));
+    state.stage_transfer_proc = 1;
+    state.stage_parse_proc = parseRatio;
     state.stage_fetch_proc = Math.max(0.62, Math.min(0.99, 0.6 + parseRatio * 0.39));
     state.proc = 0.5 + parseRatio * 0.22;
     state.speed_bps = remote.speedBps;
@@ -236,6 +261,8 @@ export async function waitForRemoteTransferIfNeeded(
     if (preRemotes.length > 0 && hasUnsyncedRemoteData(preRemotes, existingWatermarks)) {
       state.stage = "fetching";
       state.stage_fetch_proc = 1;
+      state.stage_transfer_proc = 1;
+      state.stage_parse_proc = 1;
       state.proc = 0.72;
       state.msg = `检测到协议端已有 ${preRemotes.length} 个会话待同步，正在自动增量拉取...`;
       state.updated_at = Math.floor(Date.now() / 1000);
@@ -244,11 +271,98 @@ export async function waitForRemoteTransferIfNeeded(
     }
   }
 
+  const stallWarnMs = Math.max(50, deps.transferStallWarnMs ?? DEFAULT_TRANSFER_STALL_WARN_MS);
+  let lastTransferProgressKey = buildTransferProgressKey(prep.status);
+  let lastTransferAdvanceAt = Date.now();
+  let pauseNoticeSent = false;
+  let stallNoticeSent = false;
+  let pausedProgressKey = "";
+  let activeStallDetail = "";
+
+  const emitTransferWarning = (title: string, message: string) => {
+    if (deps.emitNotice) {
+      deps.emitNotice("warning", title, message);
+    } else {
+      appLogStore.warn("backup", title, message);
+    }
+  };
+
+  const inspectTransferPauseOrStall = (remote: RemoteBackupStatus) => {
+    if (remote.phase !== "transferring") {
+      if (pauseNoticeSent || stallNoticeSent) {
+        pauseNoticeSent = false;
+        stallNoticeSent = false;
+        pausedProgressKey = "";
+        activeStallDetail = "";
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const progressKey = buildTransferProgressKey(remote);
+    const progressAdvanced = progressKey !== lastTransferProgressKey || remote.speedBps > 0;
+    const explicitPause = isExplicitPauseMessage(remote.msg);
+
+    if (progressAdvanced) {
+      lastTransferProgressKey = progressKey;
+      lastTransferAdvanceAt = now;
+    }
+
+    if (explicitPause) {
+      if (!pauseNoticeSent) {
+        pauseNoticeSent = true;
+        stallNoticeSent = false;
+        activeStallDetail = "";
+        pausedProgressKey = progressKey;
+        emitTransferWarning(
+          "手机端聊天迁移已暂停",
+          remote.msg || "手机端迁移已暂停，请点亮手机并在微信中点击「继续」恢复传输"
+        );
+      }
+      return;
+    }
+
+    if (pauseNoticeSent && (progressKey !== pausedProgressKey || remote.speedBps > 0)) {
+      pauseNoticeSent = false;
+      pausedProgressKey = "";
+      appLogStore.info(
+        "backup",
+        `账号 ${wxid} 手机端聊天迁移已恢复传输`,
+        `当前传输进度 ${(Math.max(remote.proc1, remote.proc) * 100).toFixed(1)}%`
+      );
+    }
+
+    if (progressAdvanced) {
+      if (stallNoticeSent) {
+        stallNoticeSent = false;
+        activeStallDetail = "";
+        appLogStore.info(
+          "backup",
+          `账号 ${wxid} 手机端聊天迁移已恢复传输`,
+          `当前传输进度 ${(Math.max(remote.proc1, remote.proc) * 100).toFixed(1)}%`
+        );
+      }
+      return;
+    }
+
+    if (!stallNoticeSent && now - lastTransferAdvanceAt >= stallWarnMs) {
+      stallNoticeSent = true;
+      const pctText = `${(Math.max(remote.proc1, remote.proc) * 100).toFixed(1)}%`;
+      const elapsedSec = Math.max(1, Math.round((now - lastTransferAdvanceAt) / 1000));
+      activeStallDetail = `传输已停滞超过 ${elapsedSec} 秒（当前传输进度 ${pctText}），请检查手机微信是否息屏、退到后台或 Wi-Fi 断开`;
+      emitTransferWarning("手机端传输疑似停滞", activeStallDetail);
+    }
+  };
+
   const applyPhoneStatus = (remote: RemoteBackupStatus) => {
     applyRemoteTransferStatus(state, remote, seenActivePhase);
+    if (stallNoticeSent && remote.phase === "transferring" && activeStallDetail) {
+      state.msg = activeStallDetail;
+    }
     deps.emitProgress(state);
   };
 
+  inspectTransferPauseOrStall(prep.status);
   applyPhoneStatus(prep.status);
 
   let lastPoll = prep.status;
@@ -272,6 +386,8 @@ export async function waitForRemoteTransferIfNeeded(
     if (seenActivePhase && lastPoll.phase === "ready") {
       state.stage = "fetching";
       state.stage_fetch_proc = 1;
+      state.stage_transfer_proc = 1;
+      state.stage_parse_proc = 1;
       state.proc = 0.72;
       state.speed_bps = 0;
       state.eta_ms = 0;
@@ -283,9 +399,17 @@ export async function waitForRemoteTransferIfNeeded(
 
     if (seenTransferWork && lastPoll.phase === "idle") {
       const preRemotes = await deps.driver.listRemoteSessions(wxid).catch(() => []);
-      if (lastPoll.haveChat || preRemotes.length > 0) {
+      const xbState = inspectSharedXbSyncState({
+        store: deps.store,
+        localMediaDir: deps.localMediaDir,
+        wxid,
+        useCache: false,
+      });
+      if (lastPoll.haveChat || preRemotes.length > 0 || xbState.hasUnsyncedChanges) {
         state.stage = "fetching";
         state.stage_fetch_proc = 1;
+        state.stage_transfer_proc = 1;
+        state.stage_parse_proc = 1;
         state.proc = 0.72;
         state.speed_bps = 0;
         state.eta_ms = 0;
@@ -298,17 +422,43 @@ export async function waitForRemoteTransferIfNeeded(
 
     if (seenActivePhase && (lastPoll.phase === "cancelled" || lastPoll.phase === "error")) {
       const preRemotes = await deps.driver.listRemoteSessions(wxid).catch(() => []);
-      const hasPartialData =
+      const xbState = inspectSharedXbSyncState({
+        store: deps.store,
+        localMediaDir: deps.localMediaDir,
+        wxid,
+        useCache: false,
+      });
+      const hasPartialRemoteData =
         preRemotes.length > 0 &&
         (seenTransferWork || hasUnsyncedRemoteData(preRemotes, existingWatermarks));
+      const hasPartialXbData = xbState.hasUnsyncedChanges;
+      const hasPartialData = hasPartialRemoteData || hasPartialXbData;
       if (hasPartialData) {
         deps.manualCancelCooldownUntil.set(wxid, Date.now() + 15_000);
         state.stage = "fetching";
         state.stage_fetch_proc = 1;
+        state.stage_transfer_proc = 1;
+        state.stage_parse_proc = 1;
         state.proc = 0.72;
         state.speed_bps = 0;
         state.eta_ms = 0;
-        state.msg = `手机端提前结束传输，正在合并已解析的 ${preRemotes.length} 个会话记录...`;
+        if (lastPoll.phase === "error") {
+          const reason = lastPoll.msg ? `（${lastPoll.msg}）` : "";
+          const scopeDesc = xbState.hasUnsyncedChanges
+            ? `已解析的 ${xbState.totalMessages.toLocaleString()} 条消息`
+            : `已解析的 ${preRemotes.length} 个会话记录`;
+          deps.emitNotice?.(
+            "warning",
+            "协议端提前中止，正在抢救合并已解析数据",
+            `手机端解析过程中途中止${reason}，正在自动抢救合并${scopeDesc}...`
+          );
+          state.msg = `协议端提前中止${reason}，正在抢救合并${scopeDesc}...`;
+        } else {
+          state.msg =
+            preRemotes.length > 0
+              ? `手机端提前结束传输，正在合并已解析的 ${preRemotes.length} 个会话记录...`
+              : `手机端提前结束传输，正在合并已解析的 ${xbState.totalMessages.toLocaleString()} 条消息...`;
+        }
         state.updated_at = Math.floor(Date.now() / 1000);
         deps.emitProgress(state);
         return {
@@ -380,6 +530,7 @@ export async function waitForRemoteTransferIfNeeded(
       seenActivePhase = true;
     }
 
+    inspectTransferPauseOrStall(lastPoll);
     applyPhoneStatus(lastPoll);
   }
 }

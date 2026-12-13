@@ -4,12 +4,14 @@ import type { AppConfig } from "../config.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
+import { inspectSharedXbSyncState } from "./localXbFastSync.js";
 
 const ENCRYPTED_OR_TEMP_FILE_RE =
   /^(?:Backup\.db(?:-(?:shm|wal|journal))?|BAK_\d+(?:_.*)?|.*\.(?:tmp|temp|part|enc_tmp))$/i;
 const BUCKET_NAMES = ["MigrationFiles", "BackupFiles"] as const;
 const LOW_DISK_FREE_BYTES = 12 * 1024 * 1024 * 1024;
 const LOW_DISK_FREE_RATIO = 0.06;
+const LOW_DISK_CACHE_WARN_BYTES = 64 * 1024 * 1024;
 const TEMP_CACHE_TTL_MS = 180_000;
 
 export interface StorageDetectedDir {
@@ -25,6 +27,7 @@ export interface StorageTempCacheReport {
   disk_free_bytes: number;
   disk_total_bytes: number;
   disk_low_space: boolean;
+  active_upload?: boolean;
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;
@@ -42,7 +45,7 @@ const tempCacheReportCache = new Map<
 >();
 const tempCacheInFlight = new Map<string, Promise<StorageTempCacheReport>>();
 
-function buildTempCacheKey(cfg: AppConfig, store: SqliteStore): string {
+function buildTempCacheBaseKey(cfg: AppConfig, store: SqliteStore): string {
   return [
     cfg.dataDir ? path.resolve(cfg.dataDir) : "",
     cfg.localMediaDir ? path.resolve(cfg.localMediaDir) : "",
@@ -51,11 +54,29 @@ function buildTempCacheKey(cfg: AppConfig, store: SqliteStore): string {
   ].join("|");
 }
 
+function buildTempCacheKey(
+  cfg: AppConfig,
+  store: SqliteStore,
+  activeUploadSet: Set<string>
+): string {
+  const base = buildTempCacheBaseKey(cfg, store);
+  if (activeUploadSet.size === 0) return base;
+  return `${base}|active:${[...activeUploadSet].sort().join(",")}`;
+}
+
 export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore): void {
   if (cfg && store) {
-    const key = buildTempCacheKey(cfg, store);
-    tempCacheReportCache.delete(key);
-    tempCacheInFlight.delete(key);
+    const baseKey = buildTempCacheBaseKey(cfg, store);
+    for (const key of tempCacheReportCache.keys()) {
+      if (key === baseKey || key.startsWith(`${baseKey}|`)) {
+        tempCacheReportCache.delete(key);
+      }
+    }
+    for (const key of tempCacheInFlight.keys()) {
+      if (key === baseKey || key.startsWith(`${baseKey}|`)) {
+        tempCacheInFlight.delete(key);
+      }
+    }
     return;
   }
   tempCacheReportCache.clear();
@@ -64,20 +85,6 @@ export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore)
 
 async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
-}
-
-export interface StorageTempCacheReport {
-  disk_free_bytes: number;
-  disk_total_bytes: number;
-  disk_low_space: boolean;
-  encrypted_temp_bytes: number;
-  encrypted_temp_files: number;
-  aborted_unreferenced_bytes: number;
-  aborted_unreferenced_files: number;
-  update_staging_bytes: number;
-  media_cache_bytes: number;
-  reclaimable_bytes: number;
-  scanned_roots: string[];
 }
 
 export interface DeepTempCacheCleanupResult extends StorageTempCacheReport {
@@ -144,15 +151,19 @@ function normalizeMediaSuffixKeys(rawUrl: string): string[] {
   return [...keys];
 }
 
-function collectAllReferencedMediaKeys(store: SqliteStore): Set<string> {
+async function collectAllReferencedMediaKeysAsync(store: SqliteStore): Promise<Set<string>> {
   const keys = new Set<string>();
   for (const u of store.listUsers()) {
     const db = store.findAccountDb(u.wxid);
     if (!db) continue;
-    for (const url of db.collectReferencedMediaUrls()) {
-      for (const k of normalizeMediaSuffixKeys(url)) {
-        keys.add(k);
+    for (const chunk of db.iterateReferencedMediaUrlChunks(10_000)) {
+      for (const url of chunk) {
+        if (!url.includes("MigrationFiles") && !url.includes("%")) continue;
+        for (const k of normalizeMediaSuffixKeys(url)) {
+          keys.add(k);
+        }
       }
+      await yieldToEventLoop();
     }
   }
   return keys;
@@ -225,7 +236,7 @@ async function findAccountDirsInRoot(root: string): Promise<string[]> {
 
 interface ScannedCleanupTargets {
   encryptedFiles: Array<{ path: string; size: number }>;
-  abortedUnreferencedFiles: Array<{ path: string; size: number }>;
+  abortedUnreferencedFiles: Array<{ path: string; size: number; safeToClean: boolean }>;
   stagingPaths: Array<{ path: string; size: number; isDir: boolean }>;
   scannedRoots: string[];
   detectedDirs: StorageDetectedDir[];
@@ -264,15 +275,20 @@ async function sumDirectoryBytes(
   return total;
 }
 
+interface MigrationCandidate {
+  path: string;
+  size: number;
+  keys: [string, string, string];
+}
+
 async function scanSubtreeTargets(params: {
   dirPath: string;
   accountDirName: string;
   bucketName: "MigrationFiles" | "BackupFiles";
   relFromBucket: string;
   collectUnreferencedMigrationFiles: boolean;
-  referencedKeys: Set<string>;
   encryptedOut: Array<{ path: string; size: number }>;
-  abortedOut: Array<{ path: string; size: number }>;
+  migrationCandidatesOut: MigrationCandidate[];
   depth?: number;
   counter?: { walked: number };
 }): Promise<void> {
@@ -333,27 +349,49 @@ async function scanSubtreeTargets(params: {
       const bucketRel = `${params.bucketName}/${nextRel}`;
       const accountRel = `${params.accountDirName}/${bucketRel}`;
       const fullWeChatRel = `WeChatFiles/${accountRel}`;
-      const isReferenced =
-        params.referencedKeys.has(bucketRel) ||
-        params.referencedKeys.has(accountRel) ||
-        params.referencedKeys.has(fullWeChatRel);
-      if (!isReferenced) {
-        params.abortedOut.push({ path: full, size });
-      }
+      params.migrationCandidatesOut.push({
+        path: full,
+        size,
+        keys: [bucketRel, accountRel, fullWeChatRel],
+      });
     }
   }
 }
 
+function resolveAccountCanonicalWxid(store: SqliteStore, accountDirName: string): string {
+  const resolved = store.resolveCanonicalWxid(accountDirName);
+  if (resolved !== accountDirName || store.getUser(resolved)) {
+    return resolved;
+  }
+  return store.findCanonicalByAlias(accountDirName)?.wxid || resolved;
+}
+
+function isAccountDirActiveUpload(
+  store: SqliteStore,
+  accountDirName: string,
+  activeUploadSet: Set<string>
+): boolean {
+  if (activeUploadSet.size === 0) return false;
+  if (activeUploadSet.has(accountDirName)) return true;
+  const resolved = resolveAccountCanonicalWxid(store, accountDirName);
+  return Boolean(resolved && activeUploadSet.has(resolved));
+}
+
 async function scanAllCleanupTargets(
   cfg: AppConfig,
-  store: SqliteStore
+  store: SqliteStore,
+  activeUploadSet: Set<string>
 ): Promise<ScannedCleanupTargets> {
   const scannedRoots = await resolveUniqueRoots(cfg, store);
-  const referencedKeys = collectAllReferencedMediaKeys(store);
   const encryptedFiles: Array<{ path: string; size: number }> = [];
-  const abortedUnreferencedFiles: Array<{ path: string; size: number }> = [];
+  const abortedUnreferencedFiles: Array<{ path: string; size: number; safeToClean: boolean }> = [];
   const stagingPaths: Array<{ path: string; size: number; isDir: boolean }> = [];
   const seenFilePaths = new Set<string>();
+  const pendingMigrationCandidates: Array<{
+    root: string;
+    item: MigrationCandidate;
+    safeToClean: boolean;
+  }> = [];
   const detectedByRoot = new Map<
     string,
     {
@@ -382,6 +420,26 @@ async function scanAllCleanupTargets(
     const accountDirs = await findAccountDirsInRoot(root);
     for (const accountDir of accountDirs) {
       const accountDirName = path.basename(accountDir);
+      // 正在上传/接收/解密/导入或 .xb 尚未合并入库的账号目录属于活跃迁移数据，不视为无用缓存或残留文件
+      if (isAccountDirActiveUpload(store, accountDirName, activeUploadSet)) {
+        continue;
+      }
+      const canonicalWxid = resolveAccountCanonicalWxid(store, accountDirName);
+      const accountDb = store.findAccountDb(canonicalWxid);
+      if (accountDb?.getMetaString("xb_fast_in_progress") === "1") {
+        continue;
+      }
+      const xbState = inspectSharedXbSyncState({
+        store,
+        localMediaDir: root,
+        wxid: canonicalWxid,
+        useCache: false,
+      });
+      if (xbState.hasUnsyncedChanges) {
+        continue;
+      }
+      const unreferencedSafeToClean =
+        (accountDb?.getSummary().messages_count ?? 0) > 0 || !xbState.hasRows;
       for (const bucketName of BUCKET_NAMES) {
         const bucketDir = path.join(accountDir, bucketName);
         let subEntries: fs.Dirent[];
@@ -412,16 +470,15 @@ async function scanAllCleanupTargets(
           const collectUnreferencedMigrationFiles = bucketName === "MigrationFiles";
 
           const encLocal: Array<{ path: string; size: number }> = [];
-          const protectedMigrationLocal: Array<{ path: string; size: number }> = [];
+          const migrationCandidatesLocal: MigrationCandidate[] = [];
           await scanSubtreeTargets({
             dirPath: fullSub,
             accountDirName,
             bucketName,
             relFromBucket: sub.name,
             collectUnreferencedMigrationFiles,
-            referencedKeys,
             encryptedOut: encLocal,
-            abortedOut: protectedMigrationLocal,
+            migrationCandidatesOut: migrationCandidatesLocal,
           });
 
           for (const item of encLocal) {
@@ -432,16 +489,32 @@ async function scanAllCleanupTargets(
               rootAcc.encrypted_temp_files += 1;
             }
           }
-          for (const item of protectedMigrationLocal) {
-            if (!seenFilePaths.has(item.path)) {
-              seenFilePaths.add(item.path);
-              abortedUnreferencedFiles.push(item);
-              rootAcc.aborted_unreferenced_bytes += item.size;
-              rootAcc.aborted_unreferenced_files += 1;
-            }
+          for (const item of migrationCandidatesLocal) {
+            pendingMigrationCandidates.push({
+              root,
+              item,
+              safeToClean: unreferencedSafeToClean,
+            });
           }
         }
       }
+    }
+  }
+
+  if (pendingMigrationCandidates.length > 0) {
+    const referencedKeys = await collectAllReferencedMediaKeysAsync(store);
+    for (let i = 0; i < pendingMigrationCandidates.length; i += 1) {
+      const { root, item, safeToClean } = pendingMigrationCandidates[i]!;
+      if (i > 0 && i % 200 === 0) {
+        await yieldToEventLoop();
+      }
+      if (seenFilePaths.has(item.path)) continue;
+      if (item.keys.some((k) => referencedKeys.has(k))) continue;
+      seenFilePaths.add(item.path);
+      abortedUnreferencedFiles.push({ path: item.path, size: item.size, safeToClean });
+      const rootAcc = getRootAcc(root);
+      rootAcc.aborted_unreferenced_bytes += item.size;
+      rootAcc.aborted_unreferenced_files += 1;
     }
   }
 
@@ -506,10 +579,18 @@ export async function inspectStorageTempCache(params: {
   mediaServer?: MediaServer;
   force?: boolean;
   forceRefresh?: boolean;
+  activeUploadWxids?: Iterable<string>;
 }): Promise<StorageTempCacheReport> {
   const { cfg, store, mediaServer } = params;
   const bypassCache = Boolean(params.force || params.forceRefresh);
-  const cacheKey = buildTempCacheKey(cfg, store);
+  const activeUploadSet = new Set<string>();
+  if (params.activeUploadWxids) {
+    for (const id of params.activeUploadWxids) {
+      const clean = id.trim();
+      if (clean) activeUploadSet.add(clean);
+    }
+  }
+  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
 
   if (!bypassCache) {
     const cached = tempCacheReportCache.get(cacheKey);
@@ -523,7 +604,7 @@ export async function inspectStorageTempCache(params: {
   }
 
   const task = (async (): Promise<StorageTempCacheReport> => {
-    const targets = await scanAllCleanupTargets(cfg, store);
+    const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet);
     const disk = await readDiskSpace([
       ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
       ...targets.scannedRoots,
@@ -537,18 +618,23 @@ export async function inspectStorageTempCache(params: {
     );
     const updateStagingBytes = targets.stagingPaths.reduce((acc, f) => acc + f.size, 0);
     const mediaCacheBytes = mediaServer?.getCacheBytes() ?? 0;
-    // Only app-owned staging files are automatically reclaimable. Files in the protocol share,
-    // including encrypted chunks and media without a current DB reference, may be pending import.
-    const reclaimableBytes = updateStagingBytes;
-    const diskLowSpace =
+    // 应用更新暂存与非活跃/已入库账号的协议加密传输分片 (BAK_* / Backup.db*) 均可安全一键清理。
+    const reclaimableBytes = updateStagingBytes + encryptedTempBytes;
+    // 只有当无用缓存/非活跃残留占用达到阈值时，低剩余空间才触发「存储空间告急」预警；
+    // 正在上传中的数据或正常归档数据占满磁盘时，不误报缓存空间告急。
+    const uselessCacheBytes =
+      updateStagingBytes + mediaCacheBytes + encryptedTempBytes + abortedUnreferencedBytes;
+    const rawDiskLowSpace =
       disk.totalBytes > 0 &&
       (disk.freeBytes < LOW_DISK_FREE_BYTES ||
         disk.freeBytes / disk.totalBytes < LOW_DISK_FREE_RATIO);
+    const diskLowSpace = rawDiskLowSpace && uselessCacheBytes >= LOW_DISK_CACHE_WARN_BYTES;
 
     const report: StorageTempCacheReport = {
       disk_free_bytes: disk.freeBytes,
       disk_total_bytes: disk.totalBytes,
       disk_low_space: diskLowSpace,
+      active_upload: activeUploadSet.size > 0,
       encrypted_temp_bytes: encryptedTempBytes,
       encrypted_temp_files: targets.encryptedFiles.length,
       aborted_unreferenced_bytes: abortedUnreferencedBytes,
@@ -576,15 +662,51 @@ export async function inspectStorageTempCache(params: {
   return task;
 }
 
+async function pruneEmptyMigrationAncestors(dirPaths: Set<string>): Promise<void> {
+  const sorted = [...dirPaths].sort((a, b) => b.length - a.length);
+  for (const startDir of sorted) {
+    let current = startDir;
+    while (current) {
+      const base = path.basename(current);
+      if (
+        base === "MigrationFiles" ||
+        base === "BackupFiles" ||
+        base === "WeChatFiles" ||
+        current === path.dirname(current)
+      ) {
+        break;
+      }
+      try {
+        const entries = await fs.promises.readdir(current);
+        if (entries.length > 0) break;
+        await fs.promises.rmdir(current);
+        current = path.dirname(current);
+      } catch {
+        break;
+      }
+    }
+  }
+}
+
 export async function executeDeepTempCacheCleanup(params: {
   cfg: AppConfig;
   store: SqliteStore;
   mediaServer?: MediaServer;
   includeMediaCache?: boolean;
+  includeEncryptedTemp?: boolean;
+  includeUnreferencedMigration?: boolean;
+  activeUploadWxids?: Iterable<string>;
 }): Promise<DeepTempCacheCleanupResult> {
   const { cfg, store, mediaServer } = params;
+  const activeUploadSet = new Set<string>();
+  if (params.activeUploadWxids) {
+    for (const id of params.activeUploadWxids) {
+      const clean = id.trim();
+      if (clean) activeUploadSet.add(clean);
+    }
+  }
 
-  const targets = await scanAllCleanupTargets(cfg, store);
+  const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet);
   const diskCandidates = [
     ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
     ...targets.scannedRoots,
@@ -595,6 +717,7 @@ export async function executeDeepTempCacheCleanup(params: {
   let deletedFiles = 0;
   let unlinkedBytes = 0;
   let readonlyBlocked = false;
+  const touchedDirs = new Set<string>();
 
   for (const item of targets.stagingPaths) {
     try {
@@ -615,6 +738,41 @@ export async function executeDeepTempCacheCleanup(params: {
     }
   }
 
+  if (params.includeEncryptedTemp !== false) {
+    for (let i = 0; i < targets.encryptedFiles.length; i += 1) {
+      if (i > 0 && i % 100 === 0) await yieldToEventLoop();
+      const item = targets.encryptedFiles[i]!;
+      try {
+        await fs.promises.unlink(item.path);
+        deletedFiles += 1;
+        unlinkedBytes += item.size;
+        touchedDirs.add(path.dirname(item.path));
+      } catch (err) {
+        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
+      }
+    }
+  }
+
+  if (params.includeUnreferencedMigration) {
+    for (let i = 0; i < targets.abortedUnreferencedFiles.length; i += 1) {
+      if (i > 0 && i % 200 === 0) await yieldToEventLoop();
+      const item = targets.abortedUnreferencedFiles[i]!;
+      if (!item.safeToClean) continue;
+      try {
+        await fs.promises.unlink(item.path);
+        deletedFiles += 1;
+        unlinkedBytes += item.size;
+        touchedDirs.add(path.dirname(item.path));
+      } catch (err) {
+        if (isReadOnlyOrPermError(err)) readonlyBlocked = true;
+      }
+    }
+  }
+
+  if (touchedDirs.size > 0) {
+    await pruneEmptyMigrationAncestors(touchedDirs);
+  }
+
   if (params.includeMediaCache && mediaServer) {
     const clearedCacheBytes = await mediaServer.clearCache();
     if (clearedCacheBytes > 0) {
@@ -629,6 +787,7 @@ export async function executeDeepTempCacheCleanup(params: {
     store,
     mediaServer,
     forceRefresh: true,
+    activeUploadWxids: activeUploadSet,
   });
   const actualDiskFreedBytes = Math.max(
     0,
@@ -637,7 +796,7 @@ export async function executeDeepTempCacheCleanup(params: {
 
   appLogStore.info(
     "backup",
-    `执行应用暂存清理：移除 ${deletedFiles} 项（实测磁盘新增可用 ${actualDiskFreedBytes} B）；协议共享目录中的迁移数据均予保留`
+    `执行存储缓存清理：移除 ${deletedFiles} 项（约 ${unlinkedBytes} B，实测磁盘新增可用 ${actualDiskFreedBytes} B）`
   );
 
   return {

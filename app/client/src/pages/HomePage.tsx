@@ -34,6 +34,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Progress } from "@/components/ui/progress";
+import { SegmentedBackupProgress } from "@/components/SegmentedBackupProgress";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
@@ -136,7 +137,10 @@ export function HomePage({
 
       <StorageCacheBanner
         variant="banner"
-        refreshSignal={accounts.length}
+        refreshSignal={
+          accounts.length * 2 +
+          (accounts.some((acc) => acc.backup_status === 1 || acc.restore_status === 1) ? 1 : 0)
+        }
         onCleaned={() => onRefresh()}
         onReviewMigration={(dirPath) => onStartImport(dirPath)}
       />
@@ -232,6 +236,7 @@ export function HomePage({
             const isBackingUp = acc.backup_status === TASK_STATUS.RUNNING;
             const isMigratingWxBackup = isBackingUp && acc.backup_stage === "wxbackup_import";
             const isRestoring = acc.restore_status === TASK_STATUS.RUNNING;
+            const showThreeStageProgress = isBackingUp && !isMigratingWxBackup;
             const activePct = Math.round(
               (isBackingUp ? acc.backup_proc ?? 0 : isRestoring ? acc.restore_proc ?? 0 : 0) *
                 100
@@ -305,7 +310,7 @@ export function HomePage({
                   </div>
 
                   {(isBackingUp || isRestoring) && (
-                    <div className="space-y-1.5 rounded-xl border bg-primary/5 px-3.5 py-2.5">
+                    <div className="space-y-2 rounded-xl border bg-primary/5 px-3.5 py-2.5">
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="flex items-center gap-1.5 text-primary font-medium truncate">
                           {(isBackingUp || isRestoring) && (
@@ -317,15 +322,35 @@ export function HomePage({
                         </span>
                         <span className="text-muted-foreground tabular-nums shrink-0">
                           {isBackingUp && (acc.speed_bps ?? 0) > 0
-                            ? `${formatBytes(acc.speed_bps)}/s · `
+                            ? `${formatBytes(acc.speed_bps)}/s`
+                            : ""}
+                          {isBackingUp && (acc.speed_bps ?? 0) > 0 && (acc.eta_ms ?? 0) > 0
+                            ? " · "
                             : ""}
                           {isBackingUp && (acc.eta_ms ?? 0) > 0
-                            ? `${formatEta(acc.eta_ms)} · `
+                            ? formatEta(acc.eta_ms)
                             : ""}
-                          {activePct}%
+                          {!showThreeStageProgress
+                            ? `${(isBackingUp && ((acc.speed_bps ?? 0) > 0 || (acc.eta_ms ?? 0) > 0)) ? " · " : ""}${activePct}%`
+                            : ""}
                         </span>
                       </div>
-                      <Progress value={activePct} />
+                      {showThreeStageProgress ? (
+                        <SegmentedBackupProgress
+                          compact
+                          progress={{
+                            stage: acc.backup_stage,
+                            remote_phase: acc.remote_phase,
+                            stage_fetch_proc: acc.stage_fetch_proc,
+                            stage_transfer_proc: acc.stage_transfer_proc,
+                            stage_parse_proc: acc.stage_parse_proc,
+                            stage_sync_proc: acc.stage_sync_proc,
+                            stage_index_proc: acc.stage_index_proc,
+                          }}
+                        />
+                      ) : (
+                        <Progress value={activePct} />
+                      )}
                     </div>
                   )}
                 </CardContent>

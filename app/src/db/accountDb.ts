@@ -33,6 +33,7 @@ import {
 import {
   countExportMessagesRepo,
   getContactsCountRepo,
+  getIncrementalWatermarkSummaryRepo,
   getSessionRowRepo,
   getSummaryRepo,
   hasStoredGroupMembersRepo,
@@ -46,6 +47,7 @@ import {
   querySessionListRepo,
   searchGlobalRepo,
   summarizeFilteredBackupRepo,
+  type IncrementalWatermarkSummary,
 } from "./accountQueryRepo.js";
 import type { AccountRepoContext, SessionRowSummary } from "./accountRepoContext.js";
 import {
@@ -425,6 +427,55 @@ export class AccountDb {
     return rows.map((r) => r.url).filter(Boolean);
   }
 
+  /**
+   * 按 rowid 分块单遍扫描提取本地媒体/头像路径，便于异步调用方在分块间让出事件循环，避免大库全表 UNION 阻塞请求。
+   */
+  *iterateReferencedMediaUrlChunks(chunkSize = 10_000): Generator<string[]> {
+    const safeLimit = Math.max(500, Math.min(50_000, Math.floor(chunkSize)));
+    const msgStmt = this.db.prepare(`
+      SELECT rowid, media_url, thumb_url, speak_head
+      FROM messages
+      WHERE rowid > ?
+      ORDER BY rowid ASC
+      LIMIT ?
+    `);
+    let lastRowid = 0;
+    while (true) {
+      const rows = msgStmt.all(lastRowid, safeLimit) as Array<{
+        rowid: number | bigint;
+        media_url: string;
+        thumb_url: string;
+        speak_head: string;
+      }>;
+      if (rows.length === 0) break;
+      const batch: string[] = [];
+      for (const r of rows) {
+        if (r.media_url) batch.push(r.media_url);
+        if (r.thumb_url) batch.push(r.thumb_url);
+        if (r.speak_head) batch.push(r.speak_head);
+      }
+      lastRowid = Number(rows[rows.length - 1]!.rowid);
+      if (batch.length > 0) {
+        yield batch;
+      }
+      if (rows.length < safeLimit) break;
+    }
+
+    const sessRows = this.db
+      .prepare("SELECT small_head FROM sessions WHERE small_head != ''")
+      .all() as Array<{ small_head: string }>;
+    if (sessRows.length > 0) {
+      yield sessRows.map((r) => r.small_head);
+    }
+
+    const gmRows = this.db
+      .prepare("SELECT head FROM group_members WHERE head != ''")
+      .all() as Array<{ head: string }>;
+    if (gmRows.length > 0) {
+      yield gmRows.map((r) => r.head);
+    }
+  }
+
   collectUnmirroredMediaUrls(
     afterRowid: number,
     limit = 2000
@@ -650,6 +701,10 @@ export class AccountDb {
     last_size: number;
   } {
     return getSummaryRepo(this.getRepoContext());
+  }
+
+  getIncrementalWatermarkSummary(): IncrementalWatermarkSummary {
+    return getIncrementalWatermarkSummaryRepo(this.getRepoContext());
   }
 
   findSessionForRestore(hint: {

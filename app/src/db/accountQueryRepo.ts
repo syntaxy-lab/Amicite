@@ -6,6 +6,7 @@ import type { MediaCategory, StoredMessage } from "./types.js";
 
 export {
   getContactsCountRepo,
+  getIncrementalWatermarkSummaryRepo,
   getSessionRowRepo,
   getSummaryRepo,
   hasStoredGroupMembersRepo,
@@ -14,6 +15,7 @@ export {
   queryGroupMembersRepo,
   querySessionDatesRepo,
   querySessionListRepo,
+  type IncrementalWatermarkSummary,
 } from "./accountDirectoryQueryRepo.js";
 
 export {

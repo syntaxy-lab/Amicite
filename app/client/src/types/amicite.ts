@@ -38,9 +38,12 @@ export interface WxAccount {
   backup_messages_count?: number;
   backup_status?: number;
   backup_stage?: string;
+  remote_phase?: string;
   backup_msg?: string;
   backup_proc?: number;
   stage_fetch_proc?: number;
+  stage_transfer_proc?: number;
+  stage_parse_proc?: number;
   stage_sync_proc?: number;
   stage_index_proc?: number;
   speed_bps?: number;
@@ -76,6 +79,31 @@ export interface WxLoginResponse extends ApiBaseResponse {
   };
 }
 
+export interface IncrementalBackupAnchor {
+  latest_msg_time: number;
+  last_backup_time: number;
+  recommended_since_time: number;
+  recommended_start_date?: string;
+  archived_sessions: number;
+  archived_messages: number;
+  transfer_mode?: string;
+}
+
+export interface BackupHistoryRecord {
+  id: string;
+  time: number;
+  mode: "full" | "incremental" | "selective";
+  session_ids: string[];
+  session_count: number;
+  message_count: number;
+  added_messages: number;
+  size_bytes: number;
+  media_types: string[];
+  date_start?: string;
+  date_end?: string;
+  status: "completed" | "cancelled";
+}
+
 export interface SelectableBackupSession {
   wxid: string;
   nickname: string;
@@ -86,6 +114,11 @@ export interface SelectableBackupSession {
   isgroup: boolean;
   total: number;
   remote_total: number;
+  raw_remote_total?: number;
+  remote_last_time?: number;
+  backed_up_last_time?: number;
+  has_remote_updates?: boolean;
+  unsynced_count?: number;
   size_bytes: number;
   estimated_size: number;
   last_time: number;
@@ -102,6 +135,8 @@ export interface BackupProgressState {
   remote_phase?: string;
   proc: number;
   stage_fetch_proc: number;
+  stage_transfer_proc?: number;
+  stage_parse_proc?: number;
   stage_sync_proc: number;
   stage_index_proc: number;
   msg: string;
@@ -223,6 +258,7 @@ export interface StorageTempCacheReport extends ApiBaseResponse {
   disk_free_bytes: number;
   disk_total_bytes: number;
   disk_low_space: boolean;
+  active_upload?: boolean;
   encrypted_temp_bytes: number;
   encrypted_temp_files: number;
   aborted_unreferenced_bytes: number;
@@ -251,7 +287,10 @@ export interface BackupStatusResponse
   last_time?: number;
   last_size?: number;
   total?: number;
+  transfer_mode?: string;
+  incremental_anchor?: IncrementalBackupAnchor;
   sessions?: SelectableBackupSession[];
+  history?: BackupHistoryRecord[];
 }
 
 export interface ChatSession {
@@ -538,7 +577,13 @@ export interface BackupProgressSseEvent {
   wxid: string;
   status: number;
   stage: string;
+  remote_phase?: string;
   proc: number;
+  stage_fetch_proc?: number;
+  stage_transfer_proc?: number;
+  stage_parse_proc?: number;
+  stage_sync_proc?: number;
+  stage_index_proc?: number;
   msg: string;
   session_count?: number;
   sessions_done?: number;

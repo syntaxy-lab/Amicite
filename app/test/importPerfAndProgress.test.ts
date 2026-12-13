@@ -648,6 +648,50 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
         assert.equal(forcedBody.encrypted_temp_bytes, 10000);
         assert.equal(forcedBody.detected_dirs[0]!.path, fs.realpathSync(root1));
         assert.equal(forcedBody.detected_dirs[0]!.total_bytes, 7500);
+
+        // executeDeepTempCacheCleanup deletes encrypted chunks by default while keeping unreferenced unless opted in
+        store.upsertAccountProfile({ wxid: "wxid_det_1", nickname: "DetUser", status: 1 });
+        store.openAccountDb("wxid_det_1").upsertMessagesBatch("wxid_det_1", "peer_1", [
+          {
+            id: "m_keep_1",
+            msg_type: 1,
+            create_time: 1700000000,
+            speak: "peer_1",
+            content: "db record",
+          },
+        ]);
+        const cleanupEncryptedRes = await app.inject({
+          method: "POST",
+          url: "/api/app/storage/temp_cache",
+          payload: {},
+        });
+        assert.equal(cleanupEncryptedRes.statusCode, 200);
+        const encBody = cleanupEncryptedRes.json() as {
+          deleted_files: number;
+          encrypted_temp_bytes: number;
+          aborted_unreferenced_bytes: number;
+          reclaimable_bytes: number;
+        };
+        assert.equal(encBody.deleted_files, 3);
+        assert.equal(encBody.encrypted_temp_bytes, 0);
+        assert.equal(encBody.aborted_unreferenced_bytes, 2500);
+        assert.equal(encBody.reclaimable_bytes, 0);
+        assert.equal(fs.existsSync(path.join(r1Mig, "BAK_0_TEXT")), false);
+        assert.equal(fs.existsSync(path.join(r1Mig, "aborted_chunk.dat")), true);
+
+        const cleanupUnrefRes = await app.inject({
+          method: "POST",
+          url: "/api/app/storage/temp_cache",
+          payload: { include_unreferenced_migration: true },
+        });
+        assert.equal(cleanupUnrefRes.statusCode, 200);
+        const unrefBody = cleanupUnrefRes.json() as {
+          deleted_files: number;
+          aborted_unreferenced_bytes: number;
+        };
+        assert.equal(unrefBody.deleted_files, 1);
+        assert.equal(unrefBody.aborted_unreferenced_bytes, 0);
+        assert.equal(fs.existsSync(path.join(r1Mig, "aborted_chunk.dat")), false);
       } finally {
         await app.close();
       }
@@ -875,6 +919,114 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       assert.equal(store.getKV("device_name"), "Authorized NAS");
     } finally {
       await app.close();
+      store.close();
+    }
+  });
+
+  it("lazily and chunkedly collects referenced media URLs in inspectStorageTempCache without full-table UNION", async () => {
+    const dir = makeTempDir("amicite-lazy-temp-cache-");
+    const cfg = makeConfig(dir);
+    const store = SqliteStore.open(cfg.dataDir);
+    const mediaServer = new MediaServer(cfg.localMediaDir!, cfg.mediaCacheDir!, 32);
+    const wxid = "wxid_lazy_scan";
+
+    try {
+      store.upsertAccountProfile({ wxid, nickname: "Lazy Scan", status: 0 });
+      const db = store.openAccountDb(wxid);
+      const refRel = `/WeChatFiles/${wxid}/MigrationFiles/sess_a/kept.jpg`;
+      db.upsertSessions([
+        {
+          wxid: "sess_a",
+          nickname: "Peer A",
+          contact_type: 1,
+          isgroup: false,
+          small_head: "/WeChatFiles/sess_head.jpg",
+        },
+      ]);
+      db.upsertMessagesBatch(wxid, "sess_a", [
+        {
+          id: "m1",
+          msg_type: 3,
+          create_time: 1780000100,
+          speak: wxid,
+          content: "[图片]",
+          media_url: refRel,
+        },
+        {
+          id: "m2",
+          msg_type: 3,
+          create_time: 1780000200,
+          speak: "sess_a",
+          content: "[图片]",
+          thumb_url: `/WeChatFiles/${wxid}/BackupFiles/sess_a/thumb.jpg`,
+          speak_head: "https://wx.qlogo.cn/avatar.jpg",
+        },
+        {
+          id: "m3",
+          msg_type: 1,
+          create_time: 1780000300,
+          speak: wxid,
+          content: "hello",
+        },
+      ]);
+
+      // Chunked iterator yields all referenced URLs across small chunks
+      const chunkedUrls: string[] = [];
+      for (const chunk of db.iterateReferencedMediaUrlChunks(1)) {
+        chunkedUrls.push(...chunk);
+      }
+      assert.ok(chunkedUrls.includes(refRel));
+      assert.ok(chunkedUrls.includes("/WeChatFiles/sess_head.jpg"));
+      assert.ok(chunkedUrls.includes("https://wx.qlogo.cn/avatar.jpg"));
+
+      // Spy on legacy UNION method and chunked iterator: when no MigrationFiles candidates exist, neither runs
+      let unionCalled = 0;
+      let chunkedCalled = 0;
+      const origUnion = db.collectReferencedMediaUrls.bind(db);
+      const origIter = db.iterateReferencedMediaUrlChunks.bind(db);
+      db.collectReferencedMediaUrls = () => {
+        unionCalled += 1;
+        return origUnion();
+      };
+      db.iterateReferencedMediaUrlChunks = (chunkSize?: number) => {
+        chunkedCalled += 1;
+        return origIter(chunkSize);
+      };
+
+      const backupDir = path.join(cfg.localMediaDir!, "WeChatFiles", wxid, "BackupFiles", "sess_a");
+      fs.mkdirSync(backupDir, { recursive: true });
+      fs.writeFileSync(path.join(backupDir, "BAK_0_TEXT"), Buffer.alloc(512, 1));
+
+      const noMigReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.equal(noMigReport.encrypted_temp_bytes, 512);
+      assert.equal(unionCalled, 0);
+      assert.equal(chunkedCalled, 0);
+
+      // Once MigrationFiles candidates exist, only chunked iterator runs (never legacy 3-table UNION)
+      const migDir = path.join(cfg.localMediaDir!, "WeChatFiles", wxid, "MigrationFiles", "sess_a");
+      fs.mkdirSync(migDir, { recursive: true });
+      fs.writeFileSync(path.join(migDir, "kept.jpg"), Buffer.alloc(1234, 2));
+      fs.writeFileSync(path.join(migDir, "aborted.jpg"), Buffer.alloc(2345, 3));
+
+      const withMigReport = await inspectStorageTempCache({ cfg, store, mediaServer, force: true });
+      assert.equal(unionCalled, 0);
+      assert.equal(chunkedCalled, 1);
+      assert.equal(withMigReport.aborted_unreferenced_files, 1);
+      assert.equal(withMigReport.aborted_unreferenced_bytes, 2345);
+
+      // When wxid is actively uploading/migrating, its files are excluded from cache/temp alerts
+      const activeUploadReport = await inspectStorageTempCache({
+        cfg,
+        store,
+        mediaServer,
+        force: true,
+        activeUploadWxids: [wxid],
+      });
+      assert.equal(activeUploadReport.active_upload, true);
+      assert.equal(activeUploadReport.encrypted_temp_bytes, 0);
+      assert.equal(activeUploadReport.aborted_unreferenced_bytes, 0);
+      assert.equal(activeUploadReport.detected_dirs.length, 0);
+    } finally {
       store.close();
     }
   });

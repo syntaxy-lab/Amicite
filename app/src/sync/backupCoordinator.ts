@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { SqliteStore } from "../db/sqliteStore.js";
-import { isDefinitePersonalWxid, isGroupWxid } from "../db/helpers.js";
+import { formatDateYMD, isDefinitePersonalWxid, isGroupWxid } from "../db/helpers.js";
 import type { BackupHistoryItem } from "../db/types.js";
 import type { AppEventBus } from "../events/eventBus.js";
 import { appLogStore } from "../logger.js";
@@ -28,8 +28,11 @@ import {
   type BackupRunRequest,
   type ExternalTaskHandle,
   hasUnsyncedRemoteData,
+  type IncrementalBackupAnchor,
   type SelectableSessionDto,
 } from "./backupTypes.js";
+import { inspectSharedXbSyncState } from "./localXbFastSync.js";
+import { invalidateStorageTempCache } from "./storageCacheRelief.js";
 import {
   cleanupOrphanedEncryptedChunks,
   DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS,
@@ -51,6 +54,8 @@ export type {
  * 2. 基于会话增量水印 + 有界去重窗口的流式入库，断线/取消后自动续传
  * 3. 三阶段 (会话发现 -> 流式同步 -> WAL/FTS 索引) EMA 平滑进度与实时 SSE 推送
  */
+const IDLE_ORPHAN_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+
 export class BackupCoordinator {
   private readonly store: SqliteStore;
   private readonly driver: WeChatTransportDriver;
@@ -59,6 +64,7 @@ export class BackupCoordinator {
   private readonly localMediaDir: string;
   private readonly waitingPhoneTimeoutMs: number;
   private readonly pollIntervalMs: number;
+  private readonly transferStallWarnMs: number;
   private readonly orphanChunkMinAgeMs: number;
   private readonly startupCleanupDelayMs: number;
   private readonly startedAt = Date.now();
@@ -66,12 +72,13 @@ export class BackupCoordinator {
   private readonly states = new Map<string, BackupProgressState>();
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
   private readonly lastObservedRemotePhases = new Map<string, RemoteBackupPhase>();
+  private readonly lastObservedTransferModes = new Map<string, string>();
   private readonly manualCancelCooldownUntil = new Map<string, number>();
   private readonly cancelledRemoteStickiness = new Set<string>();
   private readonly suppressedAutoIngestWxids = new Set<string>();
   private readonly lastCheckedReadyFingerprint = new Map<string, string>();
   private readonly probingReadyWxids = new Set<string>();
-  private orphanCleanupDone = false;
+  private lastIdleCleanupAt = 0;
   private cleanupInFlight: Promise<{
     freedBytes: number;
     readonlyBlocked: boolean;
@@ -88,6 +95,7 @@ export class BackupCoordinator {
     opts?: {
       waitingPhoneTimeoutMs?: number;
       pollIntervalMs?: number;
+      transferStallWarnMs?: number;
       orphanChunkMinAgeMs?: number;
       startupCleanupDelayMs?: number;
     }
@@ -99,6 +107,7 @@ export class BackupCoordinator {
     this.localMediaDir = localMediaDir ? path.resolve(localMediaDir) : "";
     this.waitingPhoneTimeoutMs = Math.max(50, opts?.waitingPhoneTimeoutMs ?? 180_000);
     this.pollIntervalMs = Math.max(10, opts?.pollIntervalMs ?? 800);
+    this.transferStallWarnMs = Math.max(50, opts?.transferStallWarnMs ?? 90_000);
     this.orphanChunkMinAgeMs = Math.max(
       0,
       opts?.orphanChunkMinAgeMs ?? DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS
@@ -110,6 +119,39 @@ export class BackupCoordinator {
     const clean = (wxid || "").trim();
     if (!clean) return;
     this.lastObservedRemotePhases.set(clean, phase);
+  }
+
+  recordObservedTransferMode(wxid: string, transferMode?: string): void {
+    const clean = (wxid || "").trim();
+    const mode = (transferMode || "").trim();
+    if (!clean || !mode) return;
+    this.lastObservedTransferModes.set(clean, mode);
+  }
+
+  getTransferMode(wxid: string): string | undefined {
+    const clean = (wxid || "").trim();
+    if (!clean) return undefined;
+    return this.lastObservedTransferModes.get(clean);
+  }
+
+  getIncrementalAnchor(wxid: string): IncrementalBackupAnchor {
+    const db = this.store.findAccountDb(wxid);
+    const wm = db?.getIncrementalWatermarkSummary();
+    const latestMsgTime = wm?.latest_msg_time ?? 0;
+    const lastBackupTime = wm?.last_backup_time ?? 0;
+    const recommendedSinceTime = latestMsgTime || lastBackupTime || 0;
+    const transferMode = this.getTransferMode(wxid);
+    return {
+      latest_msg_time: latestMsgTime,
+      last_backup_time: lastBackupTime,
+      recommended_since_time: recommendedSinceTime,
+      ...(recommendedSinceTime > 0
+        ? { recommended_start_date: formatDateYMD(recommendedSinceTime) }
+        : {}),
+      archived_sessions: wm?.archived_sessions ?? 0,
+      archived_messages: wm?.archived_messages ?? 0,
+      ...(transferMode ? { transfer_mode: transferMode } : {}),
+    };
   }
 
   isAccountParsingOrFinalizing(wxid: string): boolean {
@@ -205,12 +247,23 @@ export class BackupCoordinator {
       localMediaDir: this.localMediaDir,
       waitingPhoneTimeoutMs: this.waitingPhoneTimeoutMs,
       pollIntervalMs: this.pollIntervalMs,
+      transferStallWarnMs: this.transferStallWarnMs,
       manualCancelCooldownUntil: this.manualCancelCooldownUntil,
       activeJobs: this.activeJobs,
       emitProgress: (state) => this.emitProgress(state),
+      emitNotice: (level, title, message) => {
+        this.emitNotice(level, title, message);
+      },
       onRemotePhaseObserved: (w, phase) => this.recordObservedRemotePhase(w, phase),
       cleanupProtocolEncryptedTempAsync: (context) =>
         this.cleanupProtocolEncryptedTempAsync(context),
+      cleanupAccountEncryptedTempOnComplete: (w, entry) =>
+        this.cleanupProtocolEncryptedTempAsync("completed_sync", {
+          wxid: w,
+          minAgeMs: 0,
+          ignoreJobEntry: entry,
+          suppressNotice: true,
+        }),
     };
   }
 
@@ -367,18 +420,40 @@ export class BackupCoordinator {
     };
   }
 
-  private cleanupProtocolEncryptedTempAsync(
-    context: "idle_startup" | "aborted_transfer"
+  private async cleanupProtocolEncryptedTempAsync(
+    context: "idle_startup" | "aborted_transfer" | "completed_sync",
+    options?: {
+      wxid?: string;
+      minAgeMs?: number;
+      ignoreJobEntry?: ActiveJobEntry;
+      suppressNotice?: boolean;
+    }
   ): Promise<{ freedBytes: number; readonlyBlocked: boolean; deletedFiles: number }> {
     if (!this.localMediaDir) {
-      return Promise.resolve({ freedBytes: 0, readonlyBlocked: false, deletedFiles: 0 });
+      return { freedBytes: 0, readonlyBlocked: false, deletedFiles: 0 };
     }
-    if (this.cleanupInFlight) {
+    if (!options?.wxid && this.cleanupInFlight) {
       return this.cleanupInFlight;
     }
+    if (this.cleanupInFlight) {
+      await this.cleanupInFlight.catch(() => null);
+    }
+
+    let onlyAccountNames: Set<string> | undefined;
+    if (options?.wxid) {
+      onlyAccountNames = new Set<string>([options.wxid]);
+      for (const alias of this.store.getRemoteAliasesForCanonical(options.wxid)) {
+        if (alias.trim()) onlyAccountNames.add(alias.trim());
+      }
+      const userAlias = this.store.getUser(options.wxid)?.alias?.trim();
+      if (userAlias) onlyAccountNames.add(userAlias);
+    }
+
     const task = (async () => {
       const res = await cleanupOrphanedEncryptedChunks(this.localMediaDir, {
-        minAgeMs: this.orphanChunkMinAgeMs,
+        minAgeMs: options?.minAgeMs ?? this.orphanChunkMinAgeMs,
+        onlyAccountNames,
+        ignoreXbMtime: Boolean(options?.wxid) || context === "completed_sync",
         isAccountSafeToClean: async (accountDirName, accountDirPath) => {
           const resolvedByWxid = this.store.resolveCanonicalWxid(accountDirName);
           const canonicalWxid =
@@ -390,7 +465,8 @@ export class BackupCoordinator {
               ? [canonicalWxid, accountDirName]
               : [accountDirName];
           for (const id of idCandidates) {
-            if (this.activeJobs.has(id)) return false;
+            const activeJob = this.activeJobs.get(id);
+            if (activeJob && activeJob !== options?.ignoreJobEntry) return false;
             const phase = this.lastObservedRemotePhases.get(id);
             if (
               phase === "waiting" ||
@@ -415,20 +491,34 @@ export class BackupCoordinator {
             if (!db) return false;
             if (db.getSummary().messages_count === 0) return false;
             if (db.getMetaString("xb_fast_in_progress") === "1") return false;
+            const xbState = inspectSharedXbSyncState({
+              store: this.store,
+              localMediaDir: this.localMediaDir,
+              wxid: canonicalWxid,
+              useCache: false,
+            });
+            if (xbState.hasUnsyncedChanges) return false;
           }
           return true;
         },
       });
       if (res.deletedFiles > 0) {
+        invalidateStorageTempCache();
         const freedText = formatFreedBytes(res.freedBytes);
-        const title =
-          context === "idle_startup"
-            ? `已自动清理历史未完结加密缓存（释放 ${freedText}）`
-            : `已自动清理本次未完结加密缓存（释放 ${freedText}）`;
-        const message =
-          "检测到手机端中途停止留下的未解密传输分片（无法继续整理入库），已自动清理释放磁盘空间；建议在手机微信使用「选择聊天备份」分批传完。";
-        this.emitNotice("warning", title, message);
-      } else if (res.readonlyBlocked) {
+        appLogStore.info(
+          "backup",
+          `已自动清理${context === "completed_sync" ? "已完成传输的" : "历史"}加密分片 ${res.deletedFiles} 项（释放 ${freedText}）`
+        );
+        if (!options?.suppressNotice) {
+          const title =
+            context === "idle_startup"
+              ? `已自动清理历史未完结加密缓存（释放 ${freedText}）`
+              : `已自动清理本次未完结加密缓存（释放 ${freedText}）`;
+          const message =
+            "检测到手机端中途停止留下的未解密传输分片（无法继续整理入库），已自动清理释放磁盘空间；建议在手机微信使用「选择聊天备份」分批传完。";
+          this.emitNotice("warning", title, message);
+        }
+      } else if (res.readonlyBlocked && !options?.suppressNotice) {
         this.emitNotice(
           "warning",
           "检测到未完结加密缓存，但 /protocol-shares 为只读挂载",
@@ -441,7 +531,9 @@ export class BackupCoordinator {
         this.cleanupInFlight = null;
       }
     });
-    this.cleanupInFlight = task;
+    if (!options?.wxid) {
+      this.cleanupInFlight = task;
+    }
     return task;
   }
 
@@ -452,8 +544,17 @@ export class BackupCoordinator {
       prev &&
       prev.status === state.status &&
       prev.stage === state.stage &&
+      prev.remote_phase === state.remote_phase &&
       prev.msg === state.msg &&
       Math.round(prev.proc * 100) === Math.round(state.proc * 100) &&
+      Math.round((prev.stage_transfer_proc ?? 0) * 100) ===
+        Math.round((state.stage_transfer_proc ?? 0) * 100) &&
+      Math.round((prev.stage_parse_proc ?? 0) * 100) ===
+        Math.round((state.stage_parse_proc ?? 0) * 100) &&
+      Math.round((prev.stage_sync_proc ?? 0) * 100) ===
+        Math.round((state.stage_sync_proc ?? 0) * 100) &&
+      Math.round((prev.stage_index_proc ?? 0) * 100) ===
+        Math.round((state.stage_index_proc ?? 0) * 100) &&
       prev.sessions_done === state.sessions_done &&
       prev.added_messages === state.added_messages &&
       prev.speed_bps === state.speed_bps &&
@@ -466,7 +567,13 @@ export class BackupCoordinator {
       wxid: state.wxid,
       status: state.status,
       stage: state.stage,
+      remote_phase: state.remote_phase,
       proc: state.proc,
+      stage_fetch_proc: state.stage_fetch_proc,
+      stage_transfer_proc: state.stage_transfer_proc,
+      stage_parse_proc: state.stage_parse_proc,
+      stage_sync_proc: state.stage_sync_proc,
+      stage_index_proc: state.stage_index_proc,
       msg: state.msg,
       session_count: state.session_count,
       sessions_done: state.sessions_done,
@@ -508,9 +615,12 @@ export class BackupCoordinator {
   async listSelectableSessions(wxid: string): Promise<SelectableSessionDto[]> {
     const db = this.store.findAccountDb(wxid);
     const localSessions = db?.querySessionList({ page: 1, size: 2000, sort: "recent" }).sess ?? [];
+    const watermarks = db?.getAllSyncWatermarks() ?? new Map();
 
     const merged = new Map<string, SelectableSessionDto>();
     for (const s of localSessions) {
+      const wm = watermarks.get(s.wxid);
+      const backedUpLastTime = Math.max(s.end_time || 0, wm?.newest_msg_time || 0);
       merged.set(s.wxid, {
         wxid: s.wxid,
         nickname: s.nickname,
@@ -521,6 +631,11 @@ export class BackupCoordinator {
         isgroup: s.isgroup,
         total: s.total,
         remote_total: s.total,
+        raw_remote_total: 0,
+        remote_last_time: 0,
+        backed_up_last_time: backedUpLastTime,
+        has_remote_updates: false,
+        unsynced_count: 0,
         size_bytes: s.size_bytes,
         estimated_size: s.size_bytes,
         last_time: s.end_time,
@@ -541,7 +656,21 @@ export class BackupCoordinator {
         const remotes = await this.driver.listRemoteSessions(wxid);
         for (const r of remotes) {
           const prev = merged.get(r.wxid);
-          const remoteTotal = Math.max(Number(r.remote_total || 0), prev?.total ?? 0);
+          const rawRemoteTotal = Number(r.remote_total || 0);
+          const remoteLastTime = Number(r.last_time || 0);
+          const backedUpCount = prev?.backed_up_count ?? 0;
+          const backedUpLastTime = prev?.backed_up_last_time ?? 0;
+          const remoteTotal = Math.max(rawRemoteTotal, backedUpCount);
+          const hasRemoteUpdates =
+            rawRemoteTotal > backedUpCount ||
+            (remoteLastTime > 0 && remoteLastTime > backedUpLastTime) ||
+            (backedUpCount === 0 && rawRemoteTotal > 0);
+          const unsyncedCount =
+            rawRemoteTotal > backedUpCount
+              ? rawRemoteTotal - backedUpCount
+              : remoteLastTime > backedUpLastTime && rawRemoteTotal > 0
+              ? rawRemoteTotal
+              : 0;
           const preserveLocal =
             Boolean(prev && prev.total > 0) &&
             !isGroupWxid(r.wxid) &&
@@ -556,12 +685,17 @@ export class BackupCoordinator {
             isgroup: preserveLocal && prev ? prev.isgroup : r.isgroup,
             total: remoteTotal,
             remote_total: remoteTotal,
+            raw_remote_total: rawRemoteTotal,
+            remote_last_time: remoteLastTime,
+            backed_up_last_time: backedUpLastTime,
+            has_remote_updates: hasRemoteUpdates,
+            unsynced_count: unsyncedCount,
             size_bytes: prev?.size_bytes ?? Number(r.remote_size_bytes || 0),
             estimated_size: Math.max(prev?.size_bytes ?? 0, Number(r.remote_size_bytes || 0)),
-            last_time: Math.max(r.last_time || 0, prev?.last_time ?? 0),
+            last_time: Math.max(remoteLastTime, prev?.last_time ?? 0),
             display_content: r.display_content || prev?.display_content || "",
             already_backed_up: Boolean(prev && prev.total > 0),
-            backed_up_count: prev?.total ?? 0,
+            backed_up_count: backedUpCount,
             pinned: r.pinned ?? prev?.pinned,
           });
         }
@@ -692,15 +826,26 @@ export class BackupCoordinator {
   private async probeAndAutoIngestReadyRemote(wxid: string): Promise<void> {
     try {
       if (this.activeJobs.has(wxid) || this.suppressedAutoIngestWxids.has(wxid)) return;
-      const remotes = await this.driver.listRemoteSessions(wxid);
-      if (remotes.length === 0) return;
+      const xbState = inspectSharedXbSyncState({
+        store: this.store,
+        localMediaDir: this.localMediaDir,
+        wxid,
+        useCache: false,
+      });
+      const remotes = await this.driver.listRemoteSessions(wxid).catch((err) => {
+        if (xbState.hasUnsyncedChanges) return [];
+        throw err;
+      });
       const db = this.store.findAccountDb(wxid);
       const watermarks = db?.getAllSyncWatermarks() ?? new Map();
-      if (!hasUnsyncedRemoteData(remotes, watermarks)) return;
+      const hasRemoteUnsynced = remotes.length > 0 && hasUnsyncedRemoteData(remotes, watermarks);
+      if (!xbState.hasUnsyncedChanges && !hasRemoteUnsynced) return;
       if (this.activeJobs.has(wxid) || this.suppressedAutoIngestWxids.has(wxid)) return;
       appLogStore.info(
         "backup",
-        `检测到账号 ${wxid} 协议端已有 ${remotes.length} 个待入库会话，自动触发增量入库`
+        xbState.hasUnsyncedChanges
+          ? `检测到账号 ${wxid} 共享 .xb 数据库有 ${xbState.totalMessages} 条待合并消息（远程会话 ${remotes.length} 个），自动触发增量入库`
+          : `检测到账号 ${wxid} 协议端已有 ${remotes.length} 个待入库会话，自动触发增量入库`
       );
       await this.startBackup({ wxid, mode: "incremental", syncExistingOnly: true });
     } catch {
@@ -722,22 +867,22 @@ export class BackupCoordinator {
     } else {
       this.consecutiveIdleObservations = 0;
     }
+    const now = Date.now();
     if (
-      !this.orphanCleanupDone &&
       this.consecutiveIdleObservations >= 2 &&
-      Date.now() - this.startedAt >= this.startupCleanupDelayMs
+      now - this.startedAt >= this.startupCleanupDelayMs &&
+      (this.lastIdleCleanupAt === 0 || now - this.lastIdleCleanupAt >= IDLE_ORPHAN_CLEANUP_INTERVAL_MS)
     ) {
-      this.orphanCleanupDone = true;
+      this.lastIdleCleanupAt = now;
       void this.cleanupProtocolEncryptedTempAsync("idle_startup");
     }
-
-    const now = Date.now();
     for (const ru of remoteAccounts) {
       const wxid = ru.wxid?.trim();
       if (!wxid) continue;
       const remote = ru.backup;
       const phase = remote?.phase ?? "idle";
       this.recordObservedRemotePhase(wxid, phase);
+      this.recordObservedTransferMode(wxid, ru.transfer_mode || remote?.transferMode);
       if (Number(ru.status) !== 1) continue;
       if (this.activeJobs.has(wxid)) continue;
       if (!this.store.getUser(wxid)) continue;
@@ -768,14 +913,26 @@ export class BackupCoordinator {
       if (phase === "ready" || ru.have_chat === true) {
         if (this.suppressedAutoIngestWxids.has(wxid)) continue;
         const summary = this.store.findAccountDb(wxid)?.getSummary();
+        const xbState =
+          phase !== "ready" &&
+          ru.have_chat === true &&
+          (summary?.sessions_count ?? 0) > 0 &&
+          (ru.last_time ?? 0) <= (summary?.last_time ?? 0)
+            ? inspectSharedXbSyncState({
+                store: this.store,
+                localMediaDir: this.localMediaDir,
+                wxid,
+              })
+            : null;
         const shouldProbe =
           phase === "ready" ||
           (ru.have_chat === true &&
             ((summary?.sessions_count ?? 0) === 0 ||
-              (ru.last_time ?? 0) > (summary?.last_time ?? 0)));
+              (ru.last_time ?? 0) > (summary?.last_time ?? 0) ||
+              Boolean(xbState?.hasUnsyncedChanges)));
         if (!shouldProbe) continue;
 
-        const fp = `${phase}:${ru.last_time ?? 0}:${ru.last_size ?? 0}:${ru.have_chat ? 1 : 0}:${remote?.totalCount ?? 0}:${remote?.proc ?? 0}`;
+        const fp = `${phase}:${ru.last_time ?? 0}:${ru.last_size ?? 0}:${ru.have_chat ? 1 : 0}:${remote?.totalCount ?? 0}:${remote?.proc ?? 0}:${xbState?.fingerprint ?? ""}`;
         if (this.lastCheckedReadyFingerprint.get(wxid) === fp || this.probingReadyWxids.has(wxid)) {
           continue;
         }
@@ -854,6 +1011,7 @@ export class BackupCoordinator {
     this.manualCancelCooldownUntil.delete(wxid);
     this.cancelledRemoteStickiness.delete(wxid);
     this.lastObservedRemotePhases.delete(wxid);
+    this.lastObservedTransferModes.delete(wxid);
     this.lastCheckedReadyFingerprint.delete(wxid);
     this.probingReadyWxids.delete(wxid);
     this.suppressedAutoIngestWxids.delete(wxid);

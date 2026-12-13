@@ -260,8 +260,30 @@ export function useAccountBootstrapAndEvents({
                     typeof bp.status === "number" ? bp.status : item.backup_status,
                   backup_stage:
                     typeof bp.stage === "string" ? bp.stage : item.backup_stage,
+                  remote_phase:
+                    typeof bp.remote_phase === "string" ? bp.remote_phase : item.remote_phase,
                   backup_proc:
                     typeof bp.proc === "number" ? bp.proc : item.backup_proc,
+                  stage_fetch_proc:
+                    typeof bp.stage_fetch_proc === "number"
+                      ? bp.stage_fetch_proc
+                      : item.stage_fetch_proc,
+                  stage_transfer_proc:
+                    typeof bp.stage_transfer_proc === "number"
+                      ? bp.stage_transfer_proc
+                      : item.stage_transfer_proc,
+                  stage_parse_proc:
+                    typeof bp.stage_parse_proc === "number"
+                      ? bp.stage_parse_proc
+                      : item.stage_parse_proc,
+                  stage_sync_proc:
+                    typeof bp.stage_sync_proc === "number"
+                      ? bp.stage_sync_proc
+                      : item.stage_sync_proc,
+                  stage_index_proc:
+                    typeof bp.stage_index_proc === "number"
+                      ? bp.stage_index_proc
+                      : item.stage_index_proc,
                   backup_msg:
                     typeof bp.msg === "string" ? bp.msg : item.backup_msg,
                   speed_bps:

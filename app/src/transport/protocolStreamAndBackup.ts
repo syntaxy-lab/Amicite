@@ -324,7 +324,11 @@ export async function* streamProtocolSessionMessages(
   let page = 1;
   let nextPagePromise: Promise<ProtocolSessChatResponse> | null = null;
 
-  if (afterTime > 0 && knownSyncedCount >= pageSize * 2) {
+  if (
+    afterTime > 0 &&
+    knownSyncedCount >= pageSize * 2 &&
+    !(cursor.remoteTotal !== undefined && cursor.remoteTotal > 0 && knownSyncedCount > cursor.remoteTotal)
+  ) {
     const candidatePage = Math.max(1, Math.floor((knownSyncedCount - pageSize) / pageSize) + 1);
     if (candidatePage > 1) {
       if (signal?.aborted) {

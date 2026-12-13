@@ -69,9 +69,12 @@ function mapLiveAccountLogItem(u: Record<string, unknown>) {
     conn_state: typeof u.conn_state === "string" ? u.conn_state : "offline",
     backup_status: Number(u.backup_status ?? 0) || 0,
     backup_stage: typeof u.backup_stage === "string" ? u.backup_stage : "idle",
+    remote_phase: typeof u.remote_phase === "string" ? u.remote_phase : undefined,
     backup_msg: typeof u.backup_msg === "string" ? u.backup_msg : "",
     backup_proc: Number(u.backup_proc ?? 0) || 0,
     stage_fetch_proc: Number(u.stage_fetch_proc ?? 0) || 0,
+    stage_transfer_proc: Number(u.stage_transfer_proc ?? 0) || 0,
+    stage_parse_proc: Number(u.stage_parse_proc ?? 0) || 0,
     stage_sync_proc: Number(u.stage_sync_proc ?? 0) || 0,
     stage_index_proc: Number(u.stage_index_proc ?? 0) || 0,
     speed_bps: Number(u.speed_bps ?? 0) || 0,
@@ -568,16 +571,33 @@ export function createAppRoutes(
     },
 
     "/api/app/storage/temp_cache": async (req, reply) => {
+      const activeUploadWxids = new Set<string>();
+      const protection = backupCoordinator.getActiveBackupProtectionState();
+      for (const wxid of protection.activeWxids) {
+        activeUploadWxids.add(wxid);
+        for (const alias of store.getRemoteAliasesForCanonical(wxid)) {
+          activeUploadWxids.add(alias);
+        }
+      }
+      for (const u of store.listUsers()) {
+        if (backupCoordinator.getStatus(u.wxid).status === 1) {
+          activeUploadWxids.add(u.wxid);
+          for (const alias of store.getRemoteAliasesForCanonical(u.wxid)) {
+            activeUploadWxids.add(alias);
+          }
+        }
+      }
+
       if (req.method === "POST") {
         if (!auth.ensureAdminAccess(req, reply)) return;
         const body = readBodyObject(req);
         const activeTaskUser = store.listUsers().find(
           (u) => backupCoordinator.getStatus(u.wxid).status === 1
         );
-        if (activeTaskUser) {
+        if (activeTaskUser || protection.busy) {
           return reply.send({
             code: API_CODE.BAD_PARAMS,
-            msg: "当前有备份或迁移任务正在执行，请等待完成后再清理应用暂存",
+            msg: protection.reason || "当前有备份或迁移任务正在执行，请等待完成后再清理缓存",
           });
         }
         const cleaned = await executeDeepTempCacheCleanup({
@@ -585,6 +605,10 @@ export function createAppRoutes(
           store,
           mediaServer,
           includeMediaCache: Boolean(body.include_media_cache),
+          includeEncryptedTemp:
+            body.include_encrypted_temp === undefined ? true : Boolean(body.include_encrypted_temp),
+          includeUnreferencedMigration: Boolean(body.include_unreferenced_migration),
+          activeUploadWxids,
         });
         return reply.send({
           code: API_CODE.OK,
@@ -595,7 +619,13 @@ export function createAppRoutes(
 
       const q = req.query as Record<string, string | undefined>;
       const force = q.force === "1" || q.force === "true";
-      const report = await inspectStorageTempCache({ cfg, store, mediaServer, force });
+      const report = await inspectStorageTempCache({
+        cfg,
+        store,
+        mediaServer,
+        force,
+        activeUploadWxids,
+      });
       return reply.send({
         code: API_CODE.OK,
         msg: "ok",

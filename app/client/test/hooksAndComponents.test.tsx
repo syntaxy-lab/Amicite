@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-l
 import { MessageBubble } from "@/components/MessageBubble";
 import { AppShell } from "@/components/AppShell";
 import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
+import { SelectiveBackupDialog } from "@/components/SelectiveBackupDialog";
 import { ChatDateCalendar } from "@/components/chat/ChatDatePicker";
 import { ChatWorkbenchHeader } from "@/components/chat/ChatWorkbenchHeader";
 import { SessionInspectorPanel } from "@/components/chat/SessionInspectorPanel";
@@ -1270,6 +1271,236 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
     }
   });
 
+  it("HomePage renders three-stage segmented progress for phone transfer, parsing, and ingest", () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ code: 1, msg: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    try {
+      const transferringAcc: WxAccount = {
+        wxid: "wxid_seg_1",
+        nickname: "分段进度号",
+        head: "",
+        status: 1,
+        conn_state: "online",
+        backup_status: TASK_STATUS.RUNNING,
+        backup_stage: "fetching",
+        remote_phase: "transferring",
+        backup_proc: 0.45,
+        stage_transfer_proc: 0.95,
+        stage_parse_proc: 0,
+        stage_sync_proc: 0,
+        stage_index_proc: 0,
+        backup_msg: "接收手机迁移数据",
+        speed_bps: 77 * 1024 * 1024,
+      };
+
+      const { getByText, queryByText, rerender } = render(
+        <TooltipProvider>
+          <HomePage
+            accounts={[transferringAcc]}
+            loading={false}
+            listReady={true}
+            onRefresh={async () => undefined}
+            onStartAddAccount={() => undefined}
+            onStartBackup={() => undefined}
+            onStartRestore={() => undefined}
+            onReloginAccount={() => undefined}
+            onLogoutAccount={async () => undefined}
+            onStartImport={() => undefined}
+            onOpenChat={() => undefined}
+            onOpenDelete={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      assert.ok(getByText("77.0 MB/s"));
+      assert.equal(queryByText(/45%/), null);
+      assert.ok(getByText("1. 手机传输"));
+      assert.ok(getByText("95%"));
+      assert.ok(getByText("2. 解密整理"));
+      assert.ok(getByText("3. 合库索引"));
+
+      rerender(
+        <TooltipProvider>
+          <HomePage
+            accounts={[
+              {
+                ...transferringAcc,
+                remote_phase: "parsing",
+                stage_transfer_proc: 1,
+                stage_parse_proc: 0.4,
+                backup_msg: "正在解密迁移包",
+                speed_bps: 0,
+              },
+            ]}
+            loading={false}
+            listReady={true}
+            onRefresh={async () => undefined}
+            onStartAddAccount={() => undefined}
+            onStartBackup={() => undefined}
+            onStartRestore={() => undefined}
+            onReloginAccount={() => undefined}
+            onLogoutAccount={async () => undefined}
+            onStartImport={() => undefined}
+            onOpenChat={() => undefined}
+            onOpenDelete={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      assert.ok(getByText("100%"));
+      assert.ok(getByText("40%"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("StorageCacheBanner suppresses low-space alert when cache is negligible and alerts only when cache is large", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    let currentReport: Awaited<ReturnType<typeof api.getTempCacheStats>> = {
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 5 * 1024 * 1024 * 1024,
+      disk_total_bytes: 100 * 1024 * 1024 * 1024,
+      disk_low_space: true,
+      active_upload: true,
+      encrypted_temp_bytes: 0,
+      encrypted_temp_files: 0,
+      aborted_unreferenced_bytes: 0,
+      aborted_unreferenced_files: 0,
+      update_staging_bytes: 0,
+      media_cache_bytes: 1024 * 1024,
+      reclaimable_bytes: 0,
+      scanned_roots: ["/data"],
+      detected_dirs: [],
+    };
+    api.getTempCacheStats = async () => currentReport;
+
+    try {
+      const noCacheView = render(
+        <TooltipProvider>
+          <StorageCacheBanner variant="banner" />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.equal(noCacheView.container.firstChild, null);
+      });
+      cleanup();
+
+      currentReport = {
+        ...currentReport,
+        active_upload: false,
+        update_staging_bytes: 128 * 1024 * 1024,
+        reclaimable_bytes: 128 * 1024 * 1024,
+      };
+      const highCacheView = render(
+        <TooltipProvider>
+          <StorageCacheBanner variant="banner" />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(highCacheView.getByText(/存储空间告急/));
+        assert.ok(highCacheView.getByRole("button", { name: "清理缓存" }));
+      });
+    } finally {
+      api.getTempCacheStats = origGetTempCacheStats;
+    }
+  });
+
+  it("StorageCacheBanner allows one-click cleanup of reclaimable encrypted chunks and opt-in unreferenced migration files", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    const origCleanupTempCache = api.cleanupTempCache;
+    const cleanupPayloads: Array<Record<string, unknown>> = [];
+
+    const reportWithResiduals: Awaited<ReturnType<typeof api.getTempCacheStats>> = {
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 5 * 1024 * 1024 * 1024,
+      disk_total_bytes: 100 * 1024 * 1024 * 1024,
+      disk_low_space: true,
+      active_upload: false,
+      encrypted_temp_bytes: 200 * 1024 * 1024,
+      encrypted_temp_files: 4,
+      aborted_unreferenced_bytes: 120 * 1024 * 1024,
+      aborted_unreferenced_files: 12,
+      update_staging_bytes: 0,
+      media_cache_bytes: 0,
+      reclaimable_bytes: 200 * 1024 * 1024,
+      scanned_roots: ["/protocol-shares"],
+      detected_dirs: [
+        {
+          path: "/protocol-shares",
+          encrypted_temp_bytes: 200 * 1024 * 1024,
+          encrypted_temp_files: 4,
+          aborted_unreferenced_bytes: 120 * 1024 * 1024,
+          aborted_unreferenced_files: 12,
+          total_bytes: 320 * 1024 * 1024,
+        },
+      ],
+    };
+
+    api.getTempCacheStats = async () => reportWithResiduals;
+    api.cleanupTempCache = async (opts) => {
+      cleanupPayloads.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        ...reportWithResiduals,
+        disk_low_space: false,
+        encrypted_temp_bytes: 0,
+        encrypted_temp_files: 0,
+        aborted_unreferenced_bytes: opts?.includeUnreferencedMigration ? 0 : 120 * 1024 * 1024,
+        aborted_unreferenced_files: opts?.includeUnreferencedMigration ? 0 : 12,
+        reclaimable_bytes: 0,
+        deleted_files: opts?.includeUnreferencedMigration ? 16 : 4,
+        unlinked_bytes: 200 * 1024 * 1024,
+        actual_disk_freed_bytes: 200 * 1024 * 1024,
+        protocol_restarted: false,
+        readonly_blocked: false,
+      };
+    };
+
+    try {
+      const bannerView = render(
+        <TooltipProvider>
+          <StorageCacheBanner variant="banner" onReviewMigration={() => undefined} />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(bannerView.getByRole("button", { name: "一键清理" }));
+        assert.ok(bannerView.getByRole("button", { name: "扫描微备份目录" }));
+      });
+      fireEvent.click(bannerView.getByRole("button", { name: "一键清理" }));
+      await waitFor(() => {
+        assert.equal(cleanupPayloads.length, 1);
+      });
+      assert.equal(cleanupPayloads[0]!.includeEncryptedTemp, true);
+      assert.equal(cleanupPayloads[0]!.includeUnreferencedMigration, false);
+      cleanup();
+
+      const cardView = render(
+        <TooltipProvider>
+          <StorageCacheBanner variant="card" />
+        </TooltipProvider>
+      );
+      await waitFor(() => {
+        assert.ok(cardView.getByText(/同时清理未入库的迁移目录冗余文件/));
+      });
+      fireEvent.click(cardView.getByText(/同时清理未入库的迁移目录冗余文件/));
+      fireEvent.click(cardView.getByRole("button", { name: "一键清理缓存与加密残留" }));
+      await waitFor(() => {
+        assert.equal(cleanupPayloads.length, 2);
+      });
+      assert.equal(cleanupPayloads[1]!.includeEncryptedTemp, true);
+      assert.equal(cleanupPayloads[1]!.includeUnreferencedMigration, true);
+    } finally {
+      api.getTempCacheStats = origGetTempCacheStats;
+      api.cleanupTempCache = origCleanupTempCache;
+    }
+  });
+
   it("ImportArchiveDialog pre-fills initialFolderPath and auto-scans when autoScanOnOpen is true", async () => {
     const origScan = api.scanWxBackupFolder;
     const scannedTargets: string[] = [];
@@ -1586,6 +1817,167 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       api.checkForUpdates = origCheckForUpdates;
       api.getUpdateStatus = origGetUpdateStatus;
       api.cancelUpdate = origCancelUpdate;
+    }
+  });
+
+  it("SelectiveBackupDialog shows incremental anchor date, detects partial remote updates, and submits selective date-filtered sync", async () => {
+    const origGetBackupStatus = api.getBackupStatus;
+    const origStartBackup = api.startBackup;
+    const startCalls: Array<Parameters<typeof api.startBackup>[0]> = [];
+
+    const account: WxAccount = {
+      wxid: "wxid_inc_ui",
+      nickname: "增量测试号",
+      head: "",
+      status: 1,
+      conn_state: "online",
+      backup_sessions_count: 1,
+      backup_messages_count: 1200,
+      last_time: 1765152000,
+    };
+
+    api.getBackupStatus = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      wxid: account.wxid,
+      status: TASK_STATUS.IDLE,
+      stage: "completed",
+      proc: 1,
+      incremental_anchor: {
+        latest_msg_time: 1765152000,
+        last_backup_time: 1765152000,
+        recommended_since_time: 1765152000,
+        recommended_start_date: "2025-12-08",
+        archived_sessions: 1,
+        archived_messages: 1200,
+      },
+      sessions: [
+        {
+          wxid: "peer_pending",
+          nickname: "张三",
+          contact_type: 1,
+          isgroup: false,
+          total: 1200,
+          remote_total: 1200,
+          raw_remote_total: 5,
+          remote_last_time: 1765411200,
+          backed_up_last_time: 1765152000,
+          has_remote_updates: true,
+          unsynced_count: 5,
+          size_bytes: 2048,
+          estimated_size: 2048,
+          last_time: 1765411200,
+          display_content: "新消息",
+          already_backed_up: true,
+          backed_up_count: 1200,
+        },
+        {
+          wxid: "peer_synced",
+          nickname: "李四",
+          contact_type: 1,
+          isgroup: false,
+          total: 300,
+          remote_total: 300,
+          has_remote_updates: false,
+          unsynced_count: 0,
+          size_bytes: 1024,
+          estimated_size: 1024,
+          last_time: 1765000000,
+          display_content: "已同步",
+          already_backed_up: true,
+          backed_up_count: 300,
+        },
+      ],
+      history: [
+        {
+          id: "bak_1",
+          time: 1765152000,
+          mode: "incremental",
+          session_ids: ["peer_pending"],
+          session_count: 1,
+          message_count: 1200,
+          added_messages: 15,
+          size_bytes: 4096,
+          media_types: ["text"],
+          status: "completed",
+        },
+      ],
+    });
+
+    api.startBackup = async (params) => {
+      startCalls.push(params);
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        started: true,
+        state: {
+          wxid: account.wxid,
+          status: TASK_STATUS.COMPLETED,
+          stage: "completed",
+          proc: 1,
+          stage_fetch_proc: 1,
+          stage_sync_proc: 1,
+          stage_index_proc: 1,
+          msg: "备份完成：新增 5 条，累计 1205 条",
+          session_count: 1,
+          sessions_done: 1,
+          message_count: 1205,
+          added_messages: 5,
+          size_bytes: 4096,
+          speed_bps: 0,
+          eta_ms: 0,
+          updated_at: 1765411205,
+        },
+      };
+    };
+
+    try {
+      const { getByRole, getByText } = render(
+        <TooltipProvider>
+          <SelectiveBackupDialog
+            open={true}
+            account={account}
+            onOpenChange={() => undefined}
+            onBackupCompleted={() => undefined}
+            onOpenChat={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("增量断点已就绪"));
+        assert.ok(getByText("2025-12-08"));
+        assert.ok(getByText("检测到协议端已有待入库新数据"));
+      });
+
+      // Expand advanced filter and auto-fill recommended start date
+      fireEvent.click(getByRole("button", { name: /同步过滤与核验选项/ }));
+      await waitFor(() => {
+        assert.ok(getByRole("button", { name: "填入 2025-12-08" }));
+      });
+      fireEvent.click(getByRole("button", { name: "填入 2025-12-08" }));
+
+      // Expand per-session picker and sync selected pending session
+      fireEvent.click(getByRole("button", { name: /按会话勾选同步/ }));
+      await waitFor(() => {
+        assert.ok(getByText("张三"));
+        assert.ok(getByRole("button", { name: "同步所选会话 (1)" }));
+      });
+      fireEvent.click(getByRole("button", { name: "同步所选会话 (1)" }));
+
+      await waitFor(() => {
+        assert.equal(startCalls.length, 1);
+      });
+      assert.deepEqual(startCalls[0], {
+        w: "wxid_inc_ui",
+        syncExistingOnly: true,
+        mode: "selective",
+        sessionIds: ["peer_pending"],
+        dateStart: "2025-12-08",
+      });
+    } finally {
+      api.getBackupStatus = origGetBackupStatus;
+      api.startBackup = origStartBackup;
     }
   });
 });

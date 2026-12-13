@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { throwIfImportAborted, yieldToEventLoop } from "../backup/wxBackupMediaCopy.js";
 import {
@@ -44,6 +45,7 @@ export interface SharedXbFastSyncResult {
   addedBytes: number;
   estimatedSizeBytes: number;
   touchedSessionIds: string[];
+  xbSessionIds: string[];
   referencedMediaUrls: Set<string>;
 }
 
@@ -95,6 +97,182 @@ function findMatchingSharedXbAccount(
     }
   }
   return null;
+}
+
+export interface SharedXbInspectionResult {
+  matched: boolean;
+  xbAccountWxid?: string;
+  xbPath?: string;
+  totalMessages: number;
+  hasRows: boolean;
+  hasUnsyncedChanges: boolean;
+  fingerprint: string;
+}
+
+const XB_SCAN_CACHE_TTL_MS = 5_000;
+const xbTargetPathCache = new Map<
+  string,
+  { checkedAt: number; target: WxBackupScanAccount | null }
+>();
+const xbInspectStatCache = new Map<
+  string,
+  {
+    statKey: string;
+    totalInXb: number;
+    minRid: bigint | number | null;
+    maxRid: bigint | number | null;
+    firstFp: string;
+    lastFp: string;
+  }
+>();
+
+function readFileStatStamp(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/**
+ * Inspect whether a shared `.xb` backup file for `wxid` exists, contains parsed `wx_chat`
+ * rows, and differs from the last completed `xb_fast_*` watermark stored in `AccountDb`.
+ */
+export function inspectSharedXbSyncState(opts: {
+  store: SqliteStore;
+  localMediaDir: string;
+  wxid: string;
+  useCache?: boolean;
+}): SharedXbInspectionResult {
+  const { store, localMediaDir, wxid, useCache = true } = opts;
+  const empty: SharedXbInspectionResult = {
+    matched: false,
+    totalMessages: 0,
+    hasRows: false,
+    hasUnsyncedChanges: false,
+    fingerprint: "",
+  };
+  if (!localMediaDir || !localMediaDir.trim()) return empty;
+
+  const cacheKey = `${localMediaDir}::${wxid}`;
+  const now = Date.now();
+  let target: WxBackupScanAccount | null = null;
+  const cachedTarget = xbTargetPathCache.get(cacheKey);
+  if (
+    useCache &&
+    cachedTarget &&
+    now - cachedTarget.checkedAt < XB_SCAN_CACHE_TTL_MS &&
+    (!cachedTarget.target || fs.existsSync(cachedTarget.target.xb_path))
+  ) {
+    target = cachedTarget.target;
+  } else {
+    target = findMatchingSharedXbAccount(store, localMediaDir, wxid);
+    xbTargetPathCache.set(cacheKey, { checkedAt: now, target });
+  }
+  if (!target) return empty;
+
+  const statKey = `${readFileStatStamp(target.xb_path)}|${readFileStatStamp(`${target.xb_path}-wal`)}`;
+  if (statKey.startsWith("missing|")) return empty;
+
+  let inspected = useCache ? xbInspectStatCache.get(target.xb_path) : undefined;
+  if (!inspected || inspected.statKey !== statKey) {
+    try {
+      const { db: xbDb, close } = openWxBackupDbReadOnly(target.xb_path);
+      try {
+        const hasChatTable = xbDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1"
+          )
+          .get() as { name?: string } | undefined;
+        if (!hasChatTable?.name) {
+          inspected = {
+            statKey,
+            totalInXb: 0,
+            minRid: null,
+            maxRid: null,
+            firstFp: "",
+            lastFp: "",
+          };
+        } else {
+          const bounds = xbDb
+            .prepare(
+              "SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat"
+            )
+            .get() as {
+            cnt: number | bigint;
+            min_rid: number | bigint | null;
+            max_rid: number | bigint | null;
+          };
+          const totalInXb = toSafeNumber(bounds?.cnt);
+          const minRid = sqliteCursorValue(bounds?.min_rid);
+          const maxRid = sqliteCursorValue(bounds?.max_rid);
+          const firstFp = minRid !== null ? readXbRowFingerprint(xbDb, minRid) : "";
+          const lastFp = maxRid !== null ? readXbRowFingerprint(xbDb, maxRid) : "";
+          inspected = { statKey, totalInXb, minRid, maxRid, firstFp, lastFp };
+        }
+        xbInspectStatCache.set(target.xb_path, inspected);
+      } finally {
+        close();
+      }
+    } catch {
+      return empty;
+    }
+  }
+
+  const { totalInXb, minRid, maxRid, firstFp, lastFp } = inspected;
+  if (totalInXb <= 0 || minRid === null || maxRid === null) {
+    return {
+      matched: true,
+      xbAccountWxid: target.wxid,
+      xbPath: target.xb_path,
+      totalMessages: 0,
+      hasRows: false,
+      hasUnsyncedChanges: false,
+      fingerprint: `${target.xb_path}:0`,
+    };
+  }
+
+  const accountDb = store.findAccountDb(wxid);
+  let alreadySynced = false;
+  if (accountDb) {
+    const prevPath = accountDb.getMetaString("xb_fast_path");
+    const prevCount = accountDb.getMetaNumber("xb_fast_count");
+    const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
+    const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
+    const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
+    const inProgress = accountDb.getMetaString("xb_fast_in_progress") === "1";
+    alreadySynced =
+      !inProgress &&
+      prevPath === target.xb_path &&
+      prevMaxRidStr === String(maxRid) &&
+      totalInXb === prevCount &&
+      Boolean(firstFp) &&
+      firstFp === prevFirstFp &&
+      Boolean(lastFp) &&
+      lastFp === prevLastFp;
+  }
+
+  return {
+    matched: true,
+    xbAccountWxid: target.wxid,
+    xbPath: target.xb_path,
+    totalMessages: totalInXb,
+    hasRows: true,
+    hasUnsyncedChanges: !alreadySynced,
+    fingerprint: `${target.xb_path}:${totalInXb}:${String(maxRid)}:${lastFp}:${alreadySynced ? "synced" : "pending"}`,
+  };
+}
+
+/**
+ * Convenience helper returning `true` when the matched shared `.xb` database contains parsed rows.
+ */
+export function hasSharedXbParsedMessages(opts: {
+  store: SqliteStore;
+  localMediaDir: string;
+  wxid: string;
+}): boolean {
+  return inspectSharedXbSyncState({ ...opts, useCache: false }).hasRows;
 }
 
 function backfillEmojiUrlsFromOpenedXb(
@@ -214,6 +392,8 @@ export async function trySyncFromSharedXb(opts: {
   wxid: string;
   mode: "full" | "incremental" | "selective";
   filterSet: Set<string> | null;
+  minTimeSec?: number | null;
+  maxTimeSec?: number | null;
   signal: AbortSignal;
   onProgress?: (info: {
     processedMessages: number;
@@ -223,7 +403,21 @@ export async function trySyncFromSharedXb(opts: {
     sessionsCount: number;
   }) => void;
 }): Promise<SharedXbFastSyncResult> {
-  const { store, accountDb, localMediaDir, wxid, mode, filterSet, signal, onProgress } = opts;
+  const {
+    store,
+    accountDb,
+    localMediaDir,
+    wxid,
+    mode,
+    filterSet,
+    minTimeSec = null,
+    maxTimeSec = null,
+    signal,
+    onProgress,
+  } = opts;
+  const hasDateFilter =
+    (minTimeSec !== null && minTimeSec !== undefined) ||
+    (maxTimeSec !== null && maxTimeSec !== undefined);
   const target = findMatchingSharedXbAccount(store, localMediaDir, wxid);
   if (!target) {
     return {
@@ -233,6 +427,7 @@ export async function trySyncFromSharedXb(opts: {
       addedBytes: 0,
       estimatedSizeBytes: 0,
       touchedSessionIds: [],
+      xbSessionIds: [],
       referencedMediaUrls: new Set(),
     };
   }
@@ -259,6 +454,7 @@ export async function trySyncFromSharedXb(opts: {
         addedBytes: 0,
         estimatedSizeBytes: target.estimated_size_bytes,
         touchedSessionIds: [],
+        xbSessionIds: [],
         referencedMediaUrls: new Set(),
       };
     }
@@ -272,11 +468,19 @@ export async function trySyncFromSharedXb(opts: {
 
     const firstFp = readXbRowFingerprint(xbDb, minRid);
     const lastFp = readXbRowFingerprint(xbDb, maxRid);
+    const readDistinctXbSessionIds = () =>
+      (
+        xbDb
+          .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
+          .all() as Array<{ session: string }>
+      )
+        .map((r) => r.session.trim())
+        .filter(Boolean);
 
     let lastRowid: bigint | number | null = null;
     let remainingEstimate = totalInXb;
 
-    if (!filterSet && mode !== "full") {
+    if (!filterSet && !hasDateFilter && mode !== "full") {
       const prevPath = accountDb.getMetaString("xb_fast_path");
       const prevCount = accountDb.getMetaNumber("xb_fast_count");
       const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
@@ -300,6 +504,7 @@ export async function trySyncFromSharedXb(opts: {
                 addedBytes: 0,
                 estimatedSizeBytes: target.estimated_size_bytes,
                 touchedSessionIds: [],
+                xbSessionIds: readDistinctXbSessionIds(),
                 referencedMediaUrls: new Set(),
               };
             }
@@ -532,6 +737,12 @@ export async function trySyncFromSharedXb(opts: {
             target.wxid,
             emojiMd5CdnMap
           );
+          if (
+            (minTimeSec !== null && minTimeSec !== undefined && parsed.create_time < minTimeSec) ||
+            (maxTimeSec !== null && maxTimeSec !== undefined && parsed.create_time > maxTimeSec)
+          ) {
+            continue;
+          }
           let list = bySession.get(sessWxid);
           if (!list) {
             list = [];
@@ -564,7 +775,7 @@ export async function trySyncFromSharedXb(opts: {
         }
 
         chunksProcessed += 1;
-        if (!filterSet && lastRowid !== null) {
+        if (!filterSet && !hasDateFilter && lastRowid !== null) {
           accountDb.setMetaEntries({
             xb_fast_path: target.xb_path,
             xb_fast_first_fp: firstFp,
@@ -573,7 +784,7 @@ export async function trySyncFromSharedXb(opts: {
             xb_fast_in_progress: "1",
           });
         }
-        if (chunksProcessed % 4 === 0 && touchedSessions.size > 0) {
+        if (!hasDateFilter && chunksProcessed % 4 === 0 && touchedSessions.size > 0) {
           accountDb.syncWatermarksFromStoredSessions(touchedSessions);
         }
 
@@ -596,13 +807,15 @@ export async function trySyncFromSharedXb(opts: {
         for (const sessWxid of touchedSessions) {
           accountDb.syncGatewayTotalToStoredCount(sessWxid);
         }
-        accountDb.syncWatermarksFromStoredSessions(touchedSessions);
+        if (!hasDateFilter) {
+          accountDb.syncWatermarksFromStoredSessions(touchedSessions);
+        }
       }
     }
 
     accountDb.reconcileSessionTypes();
 
-    if (!filterSet) {
+    if (!filterSet && !hasDateFilter) {
       backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, wxid, target.wxid, emojiMd5CdnMap);
       accountDb.setMetaEntries({
         xb_fast_path: target.xb_path,
@@ -624,6 +837,7 @@ export async function trySyncFromSharedXb(opts: {
       addedBytes,
       estimatedSizeBytes: target.estimated_size_bytes,
       touchedSessionIds: [...touchedSessions],
+      xbSessionIds: sessionRows.map((r) => r.session.trim()).filter(Boolean),
       referencedMediaUrls,
     };
   } finally {

@@ -25,11 +25,22 @@ export interface OrphanChunkCleanupOptions {
     accountDirName: string,
     accountDirPath: string
   ) => boolean | Promise<boolean>;
+  /**
+   * Optional allow-list of account directory basenames (`wxid` / aliases) to inspect.
+   * When omitted, all account folders under `localMediaDir` are scanned.
+   */
+  onlyAccountNames?: Iterable<string>;
+  /**
+   * Skip checking sibling `.xb` file mtime when the caller already verified that `.xb`
+   * has no unsynced messages and no backup/parse session is active.
+   */
+  ignoreXbMtime?: boolean;
 }
 
 export const DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS = 6 * 60 * 60 * 1000;
 
-const ENCRYPTED_TEMP_FILE_RE = /^(?:Backup\.db(?:-(?:shm|wal))?|BAK_\d+(?:_.*)?)$/i;
+const ENCRYPTED_TEMP_FILE_RE =
+  /^(?:Backup\.db(?:-(?:shm|wal|journal))?|BAK_\d+(?:_.*)?|.*\.(?:tmp|temp|part|enc_tmp))$/i;
 const CONTAINER_NAMES = ["MigrationFiles", "BackupFiles"] as const;
 
 export function formatFreedBytes(bytes: number): string {
@@ -254,7 +265,13 @@ export async function cleanupOrphanedEncryptedChunks(
   }
 
   const accountDirs = await collectAccountDirs(resolved);
+  const onlyNames = opts?.onlyAccountNames
+    ? new Set(Array.from(opts.onlyAccountNames, (n) => n.trim()).filter(Boolean))
+    : null;
   for (const accountDir of accountDirs) {
+    if (onlyNames && !onlyNames.has(path.basename(accountDir))) {
+      continue;
+    }
     if (opts?.isAccountSafeToClean) {
       let safe = false;
       try {
@@ -267,7 +284,7 @@ export async function cleanupOrphanedEncryptedChunks(
         continue;
       }
     }
-    if (await accountHasRecentXbActivity(accountDir, minAgeMs, nowMs)) {
+    if (!opts?.ignoreXbMtime && (await accountHasRecentXbActivity(accountDir, minAgeMs, nowMs))) {
       result.skippedRecentDirs += 1;
       continue;
     }

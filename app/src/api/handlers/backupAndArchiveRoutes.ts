@@ -94,6 +94,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       });
     }
     const st = backupCoordinator.getStatus(w);
+    const incrementalAnchor = backupCoordinator.getIncrementalAnchor(w);
     const sessions = includes.has("sessions")
       ? await backupCoordinator.listSelectableSessions(w)
       : undefined;
@@ -107,6 +108,10 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       backup_status: st.status,
       backup_msg: st.msg,
       backup_proc: st.proc,
+      incremental_anchor: incrementalAnchor,
+      ...(incrementalAnchor.transfer_mode
+        ? { transfer_mode: incrementalAnchor.transfer_mode }
+        : {}),
       ...(sessions !== undefined ? { total: sessions.length, sessions } : {}),
       ...(history !== undefined ? { history } : {}),
     });

@@ -14,7 +14,13 @@ export type AppEventPayload =
       wxid: string;
       status: number;
       stage: string;
+      remote_phase?: string;
       proc: number;
+      stage_fetch_proc?: number;
+      stage_transfer_proc?: number;
+      stage_parse_proc?: number;
+      stage_sync_proc?: number;
+      stage_index_proc?: number;
       msg: string;
       session_count?: number;
       sessions_done?: number;

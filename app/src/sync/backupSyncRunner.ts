@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { estimateMessageSize } from "../db/helpers.js";
+import { estimateMessageSize, parseDateEnd, parseDateStart } from "../db/helpers.js";
 import type { BackupHistoryItem } from "../db/types.js";
 import { appLogStore } from "../logger.js";
 import { ProtocolNotLoggedInError } from "../transport/resilientHttpClient.js";
@@ -72,6 +72,8 @@ export async function runLocalOrganize(
     stage: "completed",
     proc: 1,
     stage_fetch_proc: 1,
+    stage_transfer_proc: 1,
+    stage_parse_proc: 1,
     stage_sync_proc: 1,
     stage_index_proc: 1,
     msg: `已完成 ${backedSessionIds.length} 个本地会话归档核验`,
@@ -105,7 +107,7 @@ export async function runRemoteSyncPipeline(
   try {
     const preRunSummary = db.getSummary();
     const initialWatermarks = db.getAllSyncWatermarks();
-    const { usedPhoneTransfer, endedEarly } = await waitForRemoteTransferIfNeeded(
+    const { usedPhoneTransfer, endedEarly, endedReason } = await waitForRemoteTransferIfNeeded(
       deps,
       wxid,
       req,
@@ -118,6 +120,9 @@ export async function runRemoteSyncPipeline(
 
     const filterSet =
       Array.isArray(req.sessionIds) && req.sessionIds.length > 0 ? new Set(req.sessionIds) : null;
+    const minTimeSec = req.dateStart ? parseDateStart(req.dateStart) : null;
+    const maxTimeSec = req.dateEnd ? parseDateEnd(req.dateEnd) : null;
+    const hasDateFilter = minTimeSec !== null || maxTimeSec !== null;
     const syncBaseProc = usedPhoneTransfer ? 0.72 : 0.1;
     const syncSpanProc = usedPhoneTransfer ? 0.2 : 0.78;
 
@@ -136,6 +141,8 @@ export async function runRemoteSyncPipeline(
       wxid,
       mode,
       filterSet,
+      minTimeSec,
+      maxTimeSec,
       signal: controller.signal,
       onProgress: ({
         processedMessages,
@@ -153,6 +160,8 @@ export async function runRemoteSyncPipeline(
         );
         state.stage = "syncing";
         state.stage_fetch_proc = 1;
+        state.stage_transfer_proc = 1;
+        state.stage_parse_proc = 1;
         state.stage_sync_proc = ratio;
         state.proc = syncBaseProc + ratio * syncSpanProc;
         state.session_count = sessionsCount;
@@ -226,6 +235,7 @@ export async function runRemoteSyncPipeline(
     }
 
     const watermarks = db.getAllSyncWatermarks();
+    const xbSessionSet = new Set(xbFastResult.xbSessionIds);
     const estimatedTotalMsgs =
       totalSyncedInRun +
       targets.reduce((acc, t) => {
@@ -236,6 +246,8 @@ export async function runRemoteSyncPipeline(
 
     state.stage = "syncing";
     state.stage_fetch_proc = 1;
+    state.stage_transfer_proc = 1;
+    state.stage_parse_proc = 1;
     state.proc = Math.max(state.proc, syncBaseProc);
     state.session_count = Math.max(targets.length, backedSessionIdsSet.size);
     state.sessions_done = 0;
@@ -269,13 +281,15 @@ export async function runRemoteSyncPipeline(
         const initialWatermarkId = mode === "full" ? "" : (wm?.newest_msg_id ?? "");
         const remoteTotal = target.remote_total || 0;
         const remoteLastTime = target.last_time || 0;
+        const xbCoveredSession = xbFastResult.matched && xbSessionSet.has(target.wxid);
 
-        // 会话无新增且无历史缺口：零 HTTP 请求直接跳过
+        // 会话无新增且无历史缺口（或已在本轮 .xb 直连中合并完毕）：零 HTTP 请求直接跳过
         if (
           mode !== "full" &&
+          !hasDateFilter &&
           storedCount > 0 &&
-          remoteTotal > 0 &&
-          remoteTotal <= storedCount &&
+          ((remoteTotal > 0 && remoteTotal <= storedCount) ||
+            (xbFastResult.matched && (remoteTotal === 0 || xbCoveredSession))) &&
           (remoteLastTime === 0 || remoteLastTime <= initialWatermarkTime)
         ) {
           db.syncGatewayTotalToStoredCount(target.wxid);
@@ -314,11 +328,18 @@ export async function runRemoteSyncPipeline(
               batchSize: SYNC_INGEST_BATCH_SIZE,
               pageSize: SYNC_HTTP_PAGE_SIZE,
               knownSyncedCount: knownCount,
+              remoteTotal,
             },
             controller.signal
           )) {
             if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
             const uniqueBatch = chunk.messages.filter((m) => {
+              if (
+                (minTimeSec !== null && m.create_time < minTimeSec) ||
+                (maxTimeSec !== null && m.create_time > maxTimeSec)
+              ) {
+                return false;
+              }
               const accepted = dedupe.tryAccept(`${passAfterTime}:${target.wxid}:${m.id}`);
               if (!accepted) duplicatesSkippedInPass += 1;
               return accepted;
@@ -373,19 +394,21 @@ export async function runRemoteSyncPipeline(
                 prevBatchMaxTime = batchMaxTime;
               }
 
-              // 仅在严格升序流或本会话已拉取完成时推进水位线；降序流中途取消时保留起始水位，防止漏掉更早历史
-              const commitWatermarkTime =
-                streamAscending || chunk.done ? newestTime : initialWatermarkTime;
-              const commitWatermarkId =
-                streamAscending || chunk.done ? newestId : initialWatermarkId;
+              // 仅在严格升序流或本会话已拉取完成且无日期截断时推进水位线；降序流中途取消时保留起始水位，防止漏掉更早历史
+              if (!hasDateFilter) {
+                const commitWatermarkTime =
+                  streamAscending || chunk.done ? newestTime : initialWatermarkTime;
+                const commitWatermarkId =
+                  streamAscending || chunk.done ? newestId : initialWatermarkId;
 
-              db.upsertSyncWatermark({
-                sess_wxid: target.wxid,
-                newest_msg_id: commitWatermarkId,
-                newest_msg_time: commitWatermarkTime,
-                synced_count: sessionSynced,
-                status: "syncing",
-              });
+                db.upsertSyncWatermark({
+                  sess_wxid: target.wxid,
+                  newest_msg_id: commitWatermarkId,
+                  newest_msg_time: commitWatermarkTime,
+                  synced_count: sessionSynced,
+                  status: "syncing",
+                });
+              }
             }
 
             const syncRatio =
@@ -419,7 +442,8 @@ export async function runRemoteSyncPipeline(
         // 若远端总条数大于本地已存条数，但最新时间并未推进（且未对该 remoteTotal 做过历史回填核验），直接全量去重合并
         const needsDirectHistoricalMerge =
           mode === "full" ||
-          (remoteTotal > storedCount &&
+          (!hasDateFilter &&
+            remoteTotal > storedCount &&
             remoteTotal !== prevBackfillCheckedTotal &&
             initialWatermarkTime > 0 &&
             remoteLastTime > 0 &&
@@ -427,18 +451,25 @@ export async function runRemoteSyncPipeline(
 
         if (needsDirectHistoricalMerge) {
           await consumeStreamPass(0, "", 0);
-          if (remoteTotal > 0) {
+          if (!hasDateFilter && remoteTotal > 0) {
             db.setMetaNumber(backfillDoneKey, remoteTotal);
           }
         } else {
+          const effectiveAfterTime =
+            minTimeSec !== null && minTimeSec > initialWatermarkTime
+              ? Math.max(0, minTimeSec - 1)
+              : initialWatermarkTime;
+          const effectiveAfterId =
+            effectiveAfterTime === initialWatermarkTime ? initialWatermarkId : "";
           const { duplicatesSkippedInPass } = await consumeStreamPass(
-            initialWatermarkTime,
-            initialWatermarkId,
+            effectiveAfterTime,
+            effectiveAfterId,
             storedCount
           );
           const countAfterTail = db.getSessionRow(target.wxid)?.msg_count ?? sessionSynced;
           // 尾部同步后若远端总条数仍多于（本地落库条数 + 已知重复条数），说明同时包含更早历史回填消息 -> 自动补跑全会话去重合并
           if (
+            !hasDateFilter &&
             initialWatermarkTime > 0 &&
             remoteTotal > countAfterTail + duplicatesSkippedInPass &&
             remoteTotal !== prevBackfillCheckedTotal
@@ -450,13 +481,15 @@ export async function runRemoteSyncPipeline(
 
         const finalStoredCount = db.getSessionRow(target.wxid)?.msg_count ?? sessionSynced;
         db.syncGatewayTotalToStoredCount(target.wxid);
-        db.upsertSyncWatermark({
-          sess_wxid: target.wxid,
-          newest_msg_id: newestId,
-          newest_msg_time: newestTime,
-          synced_count: Math.max(sessionSynced, finalStoredCount),
-          status: "done",
-        });
+        if (!hasDateFilter) {
+          db.upsertSyncWatermark({
+            sess_wxid: target.wxid,
+            newest_msg_id: newestId,
+            newest_msg_time: newestTime,
+            synced_count: Math.max(sessionSynced, finalStoredCount),
+            status: "done",
+          });
+        }
         backedSessionIdsSet.add(target.wxid);
       }
     } finally {
@@ -531,21 +564,40 @@ export async function runRemoteSyncPipeline(
       added_messages: totalAddedInRun,
       size_bytes: summary.last_size,
       media_types: ["text", "image", "video", "voice", "file", "link", "location", "other"],
+      date_start: req.dateStart || undefined,
+      date_end: req.dateEnd || undefined,
       status: "completed",
     };
     db.addBackupHistory(historyItem);
     deps.store.updateAccountBackupStats(wxid, nowSec, summary.last_size);
 
+    if (usedPhoneTransfer || xbFastResult.matched) {
+      await deps.cleanupAccountEncryptedTempOnComplete?.(wxid, jobEntry).catch(() => null);
+    }
+
     state.status = 2;
     state.stage = "completed";
+    state.stage_transfer_proc = 1;
+    state.stage_parse_proc = 1;
+    state.stage_sync_proc = 1;
     state.stage_index_proc = 1;
     state.proc = 1;
     state.message_count = summary.messages_count;
     state.size_bytes = summary.last_size;
     state.eta_ms = 0;
-    state.msg = endedEarly
-      ? `手机端提前结束传输，已合并已接收的 ${totalAddedInRun} 条新消息（累计 ${summary.messages_count} 条）`
-      : `备份完成：新增 ${totalAddedInRun} 条，累计 ${summary.messages_count} 条`;
+    if (endedEarly === "error") {
+      const reasonSuffix = endedReason ? `（${endedReason}）` : "";
+      state.msg = `协议端因「${endedReason || "异常"}」提前中止，已抢救合并已解析的 ${totalAddedInRun} 条新消息（累计 ${summary.messages_count} 条）`;
+      deps.emitNotice?.(
+        "warning",
+        "协议端提前中止，已完成部分数据抢救入库",
+        `协议端在解析阶段提前中止${reasonSuffix}，已抢救合并 ${totalAddedInRun} 条新消息（累计 ${summary.messages_count} 条）。建议释放宿主机存储空间后按需增量补传剩余记录。`
+      );
+    } else if (endedEarly) {
+      state.msg = `手机端提前结束传输，已合并已接收的 ${totalAddedInRun} 条新消息（累计 ${summary.messages_count} 条）`;
+    } else {
+      state.msg = `备份完成：新增 ${totalAddedInRun} 条，累计 ${summary.messages_count} 条`;
+    }
     state.updated_at = nowSec;
     deps.emitProgress(state);
 
