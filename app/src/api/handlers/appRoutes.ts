@@ -264,6 +264,21 @@ export function createAppRoutes(
       });
     },
 
+    "/api/app/update/cancel": async (req, reply) => {
+      if (req.method !== "POST") {
+        return reply.code(405).send({ code: API_CODE.BAD_PARAMS, msg: "Method Not Allowed" });
+      }
+      if (!auth.ensureAdminAccess(req, reply)) return;
+      const { cancelled, state } = selfUpdateManager.cancelUpdate();
+      return reply.send({
+        code: API_CODE.OK,
+        msg: cancelled ? "已取消更新" : "当前无正在进行的更新",
+        cancelled,
+        state,
+        ...state,
+      });
+    },
+
     "/api/app/health": async (_req, reply) =>
       reply.send({
         code: API_CODE.OK,

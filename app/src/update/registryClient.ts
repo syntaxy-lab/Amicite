@@ -218,14 +218,18 @@ export async function fetchRegistryWithAuth(
   url: string,
   accept: string,
   auth: RegistryCredentials | null,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
+  const signal = externalSignal
+    ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
   const res = await fetch(url, {
     headers: {
       Accept: accept,
       "User-Agent": DOCKER_CLIENT_USER_AGENT,
     },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   });
   if (res.status !== 401) return res;
 
@@ -238,7 +242,9 @@ export async function fetchRegistryWithAuth(
         "User-Agent": DOCKER_CLIENT_USER_AGENT,
         Authorization: `Bearer ${token}`,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: externalSignal
+        ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
     });
   }
 
@@ -251,7 +257,9 @@ export async function fetchRegistryWithAuth(
         "User-Agent": DOCKER_CLIENT_USER_AGENT,
         Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: externalSignal
+        ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
     });
   }
 
@@ -394,6 +402,50 @@ async function fetchRemoteRegistryInfoSingle(
     layers,
     resolvedRegistry: parsed.registry,
   };
+}
+
+export async function probeFastestReachableMirror(
+  parsed: ParsedImageRef,
+  mirrors: string[],
+  auth: RegistryCredentials | null,
+  timeoutMs = 3_000,
+  externalSignal?: AbortSignal
+): Promise<string | undefined> {
+  if (mirrors.length === 0) return undefined;
+  const accept = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+  ].join(", ");
+
+  try {
+    return await Promise.any(
+      mirrors.map(async (registry) => {
+        const target = withRegistryHost(parsed, registry);
+        const manifestUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/manifests/${encodeURIComponent(target.tag)}`;
+        const res = await fetchRegistryWithAuth(
+          manifestUrl,
+          accept,
+          auth,
+          timeoutMs,
+          externalSignal
+        );
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const ct = res.headers.get("content-type") || "";
+        const text = await res.text();
+        if (ct.includes("text/html") || text.trimStart().startsWith("<")) {
+          throw new Error("non-JSON mirror response");
+        }
+        JSON.parse(text);
+        return registry;
+      })
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function fetchRemoteRegistryInfo(

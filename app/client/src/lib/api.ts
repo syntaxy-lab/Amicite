@@ -179,6 +179,13 @@ export const api = {
   checkForUpdates: () => requestJson<AppUpdateCheckResponse>("/api/app/update/check"),
   getUpdateStatus: () => requestJson<AppUpdateStatusResponse>("/api/app/update/status"),
   applyUpdate: () => postJson<AppUpdateStatusResponse>("/api/app/update/apply", {}),
+  cancelUpdate: () =>
+    postJson<
+      AppUpdateStatusResponse & {
+        cancelled?: boolean;
+        state?: AppUpdateStatusResponse;
+      }
+    >("/api/app/update/cancel", {}),
   getStoragePath: (w?: string) =>
     requestJson<
       ApiBaseResponse & {

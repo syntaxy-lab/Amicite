@@ -20,6 +20,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ARCHIVE_IMPORT_PROGRESS_EVENT } from "@/hooks/useAppEnvironment";
 import { isAccountUnlocked, useAppController } from "@/hooks/useAppController";
 import { StorageCacheBanner } from "@/components/StorageCacheBanner";
+import { HelpPage } from "@/pages/HelpPage";
 import { HomePage } from "@/pages/HomePage";
 import { LogsPage } from "@/pages/LogsPage";
 import { api, ApiHttpError } from "@/lib/api";
@@ -1474,6 +1475,91 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       window.setInterval = origSetInterval;
       window.clearInterval = origClearInterval;
       api.getAppLogs = origGetAppLogs;
+    }
+  });
+
+  it("HelpPage shows elapsed time, rich pulling progress, and exits updating state when clicking 取消更新", async () => {
+    const origCheckForUpdates = api.checkForUpdates;
+    const origGetUpdateStatus = api.getUpdateStatus;
+    const origCancelUpdate = api.cancelUpdate;
+
+    let cancelCalls = 0;
+
+    api.checkForUpdates = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      supported: true,
+      update_method: "docker_socket",
+      current: {
+        version: "1.1.19",
+        vcs_ref: "abc1234",
+        build_date: "2026-12-13T00:00:00Z",
+        image_ref: "ghcr.io/syntaxy-lab/amicite-app:latest",
+        digest: "sha256:1111",
+      },
+      remote: {
+        version: "1.1.20",
+        digest: "sha256:2222",
+        vcs_ref: "def5678",
+        build_date: "2026-12-13T01:00:00Z",
+      },
+      has_update: true,
+      checked_at: Date.now(),
+    });
+
+    api.getUpdateStatus = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      phase: "pulling",
+      progress: 42,
+      message: "Downloading (0fb5a2d1efb5) · 18.2 MB / 48.0 MB · 1.4 MB/s",
+      started_at: Date.now() - 85_000,
+      updated_at: Date.now(),
+    });
+
+    api.cancelUpdate = async () => {
+      cancelCalls += 1;
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        cancelled: true,
+        phase: "idle",
+        progress: 0,
+        message: "已取消更新",
+        updated_at: Date.now(),
+      };
+    };
+
+    try {
+      const { getByRole, getByText, queryByRole, queryByText } = render(
+        <TooltipProvider>
+          <HelpPage versionInfo={{ code: API_CODE.OK, msg: "ok", version: "1.1.19" }} />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(
+          getByText("Downloading (0fb5a2d1efb5) · 18.2 MB / 48.0 MB · 1.4 MB/s")
+        );
+        assert.ok(getByText(/已耗时 \d{2}:\d{2}/));
+        assert.ok(getByText("42%"));
+        assert.ok(getByRole("button", { name: "取消更新" }));
+      });
+
+      fireEvent.click(getByRole("button", { name: "取消更新" }));
+
+      await waitFor(() => {
+        assert.equal(cancelCalls, 1);
+        assert.equal(Boolean(queryByRole("button", { name: "取消更新" })), false);
+        assert.equal(
+          Boolean(queryByText("Downloading (0fb5a2d1efb5) · 18.2 MB / 48.0 MB · 1.4 MB/s")),
+          false
+        );
+      });
+    } finally {
+      api.checkForUpdates = origCheckForUpdates;
+      api.getUpdateStatus = origGetUpdateStatus;
+      api.cancelUpdate = origCancelUpdate;
     }
   });
 });

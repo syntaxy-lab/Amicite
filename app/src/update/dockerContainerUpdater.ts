@@ -55,6 +55,19 @@ export function dockerRequest<T = unknown>(
   });
 }
 
+function formatPullSize(bytes: number): string {
+  if (bytes >= 1024 * 100) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export interface DockerPullOptions {
+  signal?: AbortSignal;
+  minTrickleBps?: number;
+  trickleGraceMs?: number;
+}
+
 export function dockerPullImage(
   fromImage: string,
   tag: string,
@@ -63,9 +76,16 @@ export function dockerPullImage(
   onProgress: (progress: number, detail: string) => void,
   platform?: string,
   sockPath = DOCKER_SOCK,
-  stallTimeoutMs = 45_000
+  stallTimeoutMs = 45_000,
+  opts?: DockerPullOptions
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      reject(new DOMException("更新已取消", "AbortError"));
+      return;
+    }
+
     const platformParam = platform ? `&platform=${encodeURIComponent(platform)}` : "";
     const query = `fromImage=${encodeURIComponent(fromImage)}&tag=${encodeURIComponent(tag)}${platformParam}`;
     const headers: Record<string, string> = {};
@@ -80,24 +100,47 @@ export function dockerPullImage(
     }
     let settled = false;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearStallTimer = () => {
+    let trickleTimer: ReturnType<typeof setInterval> | null = null;
+    let activeRes: http.IncomingMessage | null = null;
+    const clearTimers = () => {
       if (stallTimer) {
         clearTimeout(stallTimer);
         stallTimer = null;
+      }
+      if (trickleTimer) {
+        clearInterval(trickleTimer);
+        trickleTimer = null;
+      }
+    };
+    const cleanupAbort = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
       }
     };
     const finishResolve = () => {
       if (settled) return;
       settled = true;
-      clearStallTimer();
+      clearTimers();
+      cleanupAbort();
       resolve();
     };
     const finishReject = (err: Error) => {
       if (settled) return;
       settled = true;
-      clearStallTimer();
+      clearTimers();
+      cleanupAbort();
       reject(err);
     };
+    const onAbort = () => {
+      const abortErr = new DOMException("更新已取消", "AbortError");
+      activeRes?.destroy(abortErr);
+      req.destroy(abortErr);
+      finishReject(abortErr as unknown as Error);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     const req = http.request(
       {
         socketPath: sockPath,
@@ -106,11 +149,20 @@ export function dockerPullImage(
         headers: Object.keys(headers).length > 0 ? headers : undefined,
       },
       (res) => {
+        activeRes = res;
+        const clearStallOnly = () => {
+          if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+        };
         const armStallTimer = () => {
-          clearStallTimer();
+          clearStallOnly();
           if (stallTimeoutMs <= 0) return;
           stallTimer = setTimeout(() => {
-            const err = new Error(`拉取镜像响应超时 (${Math.round(stallTimeoutMs / 1000)}s 无数据返回)`);
+            const err = new Error(
+              `拉取镜像响应超时 (${Math.round(stallTimeoutMs / 1000)}s 无有效下载进度)`
+            );
             res.destroy(err);
             req.destroy(err);
             finishReject(err);
@@ -135,8 +187,64 @@ export function dockerPullImage(
           return;
         }
 
-        const layerStates = new Map<string, { current: number; total: number; done: boolean }>();
+        const layerStates = new Map<
+          string,
+          { status: string; current: number; total: number; downloadedBytes: number; done: boolean }
+        >();
+        const milestoneStages = new Map<string, string>();
         let buffer = "";
+        const pullStartedAt = Date.now();
+        let lastStallResetBytes = 0;
+        let lastObservedCumulativeBytes = 0;
+        let speedWindowStartAt = pullStartedAt;
+        let speedWindowStartBytes = 0;
+        let smoothedSpeedBps = 0;
+
+        const minTrickleBps = opts?.minTrickleBps ?? 0;
+        const trickleGraceMs = opts?.trickleGraceMs ?? 15_000;
+        let trickleWindowAt = pullStartedAt;
+        let trickleWindowBytes = 0;
+
+        if (minTrickleBps > 0 && stallTimeoutMs > 0) {
+          trickleTimer = setInterval(() => {
+            if (settled) return;
+            const now = Date.now();
+            if (now - pullStartedAt < trickleGraceMs) {
+              trickleWindowAt = now;
+              trickleWindowBytes = lastObservedCumulativeBytes;
+              return;
+            }
+            let hasActiveDownload = false;
+            for (const item of layerStates.values()) {
+              if (!item.done && item.status.includes("downloading")) {
+                hasActiveDownload = true;
+                break;
+              }
+            }
+            if (!hasActiveDownload) {
+              trickleWindowAt = now;
+              trickleWindowBytes = lastObservedCumulativeBytes;
+              return;
+            }
+            const windowMs = now - trickleWindowAt;
+            if (windowMs >= 5_000) {
+              const deltaBytes = Math.max(0, lastObservedCumulativeBytes - trickleWindowBytes);
+              const bps = (deltaBytes * 1000) / windowMs;
+              if (bps < minTrickleBps) {
+                const err = new Error(
+                  `镜像下载速度过慢 (${Math.round(bps / 1024)} KB/s)，切换备用镜像源`
+                );
+                res.destroy(err);
+                req.destroy(err);
+                finishReject(err);
+                return;
+              }
+              trickleWindowAt = now;
+              trickleWindowBytes = lastObservedCumulativeBytes;
+            }
+          }, 2_000);
+          trickleTimer.unref?.();
+        }
 
         const processNdjsonLine = (trimmed: string): boolean => {
           try {
@@ -152,34 +260,139 @@ export function dockerPullImage(
               finishReject(new Error(evt.error));
               return false;
             }
+
+            const rawStatus = (evt.status ?? "").trim();
+            const lowerStatus = rawStatus.toLowerCase();
+            const evtCur =
+              typeof evt.progressDetail?.current === "number" &&
+              Number.isFinite(evt.progressDetail.current)
+                ? Math.max(0, evt.progressDetail.current)
+                : 0;
+            const evtTot =
+              typeof evt.progressDetail?.total === "number" &&
+              Number.isFinite(evt.progressDetail.total)
+                ? Math.max(0, evt.progressDetail.total)
+                : 0;
+
             if (evt.id) {
               const prev = layerStates.get(evt.id) ?? {
+                status: "",
                 current: 0,
                 total: 0,
+                downloadedBytes: 0,
                 done: false,
               };
-              const st = (evt.status ?? "").toLowerCase();
-              if (st.includes("complete") || st.includes("already exists")) {
+              prev.status = lowerStatus;
+              if (evtTot > 0) prev.total = evtTot;
+              if (lowerStatus.includes("pull complete") || lowerStatus.includes("already exists")) {
                 prev.done = true;
-                if (prev.total > 0) prev.current = prev.total;
-              } else if (evt.progressDetail?.total) {
-                prev.total = evt.progressDetail.total;
-                prev.current = evt.progressDetail.current ?? prev.current;
+                if (prev.total > 0) {
+                  prev.current = prev.total;
+                  prev.downloadedBytes = Math.max(prev.downloadedBytes, prev.total);
+                }
+              } else if (
+                lowerStatus.includes("download complete") ||
+                lowerStatus.includes("verifying checksum")
+              ) {
+                if (prev.total > 0) {
+                  prev.current = prev.total;
+                  prev.downloadedBytes = Math.max(prev.downloadedBytes, prev.total);
+                }
+              } else if (lowerStatus.includes("extracting")) {
+                if (evtTot > 0) {
+                  prev.current = evtCur;
+                  prev.downloadedBytes = Math.max(prev.downloadedBytes, evtTot);
+                }
+              } else if (evtCur > 0 || evtTot > 0) {
+                prev.current = evtCur;
+                prev.downloadedBytes = Math.max(prev.downloadedBytes, evtCur);
               }
               layerStates.set(evt.id, prev);
             }
+
+            let doneCount = 0;
+            let partialSum = 0;
+            let cumulativeDownloadedBytes = 0;
+            let cumulativeTotalBytes = 0;
+            for (const item of layerStates.values()) {
+              cumulativeDownloadedBytes += item.downloadedBytes;
+              if (item.total > 0) cumulativeTotalBytes += item.total;
+              if (item.done) {
+                doneCount += 1;
+              } else if (item.total > 0 && item.current > 0) {
+                partialSum += Math.min(0.99, item.current / item.total);
+              }
+            }
+            lastObservedCumulativeBytes = cumulativeDownloadedBytes;
+
+            // Only reset byte-stall timer when bytes advance >= 16 KB or layer hits a milestone stage
+            let shouldResetStall = cumulativeDownloadedBytes - lastStallResetBytes >= 16 * 1024;
+            if (shouldResetStall) {
+              lastStallResetBytes = cumulativeDownloadedBytes;
+            }
+            if (evt.id && lowerStatus) {
+              const milestone = lowerStatus.includes("pull complete")
+                ? "pull_complete"
+                : lowerStatus.includes("already exists")
+                  ? "already_exists"
+                  : lowerStatus.includes("extracting")
+                    ? "extracting"
+                    : lowerStatus.includes("download complete")
+                      ? "download_complete"
+                      : "";
+              if (milestone && milestoneStages.get(evt.id) !== milestone) {
+                milestoneStages.set(evt.id, milestone);
+                shouldResetStall = true;
+              }
+            }
+            if (shouldResetStall) {
+              armStallTimer();
+            }
+
+            const now = Date.now();
+            const speedWindowMs = now - speedWindowStartAt;
+            if (cumulativeDownloadedBytes > speedWindowStartBytes && speedWindowMs >= 400) {
+              const instSpeed =
+                ((cumulativeDownloadedBytes - speedWindowStartBytes) * 1000) / speedWindowMs;
+              smoothedSpeedBps =
+                smoothedSpeedBps > 0
+                  ? Math.round(smoothedSpeedBps * 0.6 + instSpeed * 0.4)
+                  : Math.round(instSpeed);
+              speedWindowStartAt = now;
+              speedWindowStartBytes = cumulativeDownloadedBytes;
+            } else if (
+              smoothedSpeedBps === 0 &&
+              cumulativeDownloadedBytes >= 16 * 1024 &&
+              now - pullStartedAt >= 200
+            ) {
+              smoothedSpeedBps = Math.round(
+                (cumulativeDownloadedBytes * 1000) / Math.max(1, now - pullStartedAt)
+              );
+            }
+
             let pct = 20;
             if (layerStates.size > 0) {
-              let doneCount = 0;
-              for (const item of layerStates.values()) {
-                if (item.done) doneCount += 1;
-              }
-              pct = 15 + Math.round((doneCount / layerStates.size) * 60);
+              pct = Math.max(
+                15,
+                Math.min(75, 15 + Math.round(((doneCount + partialSum) / layerStates.size) * 60))
+              );
             }
-            const detail = evt.status
-              ? `${evt.status}${evt.id ? ` (${evt.id})` : ""}`
+
+            const baseDetail = rawStatus
+              ? `${rawStatus}${evt.id ? ` (${evt.id})` : ""}`
               : "正在拉取镜像层...";
-            onProgress(Math.min(75, pct), detail);
+            const dispCur = evtTot > 0 ? evtCur : cumulativeDownloadedBytes;
+            const dispTot = evtTot > 0 ? evtTot : cumulativeTotalBytes;
+            const detailParts = [baseDetail];
+            if (dispCur > 0 && dispTot > 0) {
+              detailParts.push(`${formatPullSize(dispCur)} / ${formatPullSize(dispTot)}`);
+            } else if (dispCur > 0) {
+              detailParts.push(formatPullSize(dispCur));
+            }
+            if (smoothedSpeedBps > 0 && lowerStatus.includes("downloading")) {
+              detailParts.push(`${formatPullSize(smoothedSpeedBps)}/s`);
+            }
+            onProgress(pct, detailParts.join(" · "));
           } catch {
             // ignore partial json line
           }
@@ -187,7 +400,6 @@ export function dockerPullImage(
         };
 
         res.on("data", (chunk: Buffer) => {
-          armStallTimer();
           buffer += chunk.toString("utf8");
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";

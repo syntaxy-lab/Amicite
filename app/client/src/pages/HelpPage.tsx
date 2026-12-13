@@ -87,6 +87,17 @@ function formatTime(ts?: number): string {
   }
 }
 
+function formatElapsedDuration(startedAtMs?: number, nowMs = Date.now()): string {
+  if (!startedAtMs || startedAtMs <= 0) return "";
+  const totalSec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return hrs > 0
+    ? `已耗时 ${String(hrs).padStart(2, "0")}:${mins}:${secs}`
+    : `已耗时 ${mins}:${secs}`;
+}
+
 function ReleaseChangeList({ entry }: { entry: ReleaseNoteEntry }) {
   return (
     <ul className="space-y-2 text-sm">
@@ -114,6 +125,8 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
   const [updateState, setUpdateState] = useState<AppUpdateStatusResponse | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [waitingReconnect, setWaitingReconnect] = useState(false);
+  const [cancellingUpdate, setCancellingUpdate] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const pollTimerRef = useRef<number | null>(null);
 
@@ -179,6 +192,8 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
           } else if (st.phase === "error") {
             stopPolling();
             toast.error(st.error || st.message || "更新失败");
+          } else if (st.phase === "idle") {
+            stopPolling();
           }
         })
         .catch(() => {
@@ -193,6 +208,7 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
       .getUpdateStatus()
       .then((st) => {
         if (
+          (st.phase as string) === "checking" ||
           st.phase === "pulling" ||
           st.phase === "recreating" ||
           st.phase === "restarting"
@@ -232,11 +248,51 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
     }
   };
 
+  const handleCancelUpdate = async () => {
+    setCancellingUpdate(true);
+    try {
+      const res = await api.cancelUpdate();
+      stopPolling();
+      setWaitingReconnect(false);
+      const nextState: AppUpdateStatusResponse = res.state
+        ? { ...res, ...res.state }
+        : res;
+      setUpdateState({
+        ...nextState,
+        phase: nextState.phase ?? "idle",
+        progress: nextState.progress ?? 0,
+        message: nextState.message || "已取消更新",
+      });
+      toast.info(nextState.message || "已取消更新");
+    } catch (err) {
+      toast.error(`取消更新失败：${getErrorMessage(err, "请求异常")}`);
+    } finally {
+      setCancellingUpdate(false);
+    }
+  };
+
+  const updatePhase = updateState?.phase as string | undefined;
   const isUpdating =
     waitingReconnect ||
-    updateState?.phase === "pulling" ||
-    updateState?.phase === "recreating" ||
-    updateState?.phase === "restarting";
+    updatePhase === "checking" ||
+    updatePhase === "pulling" ||
+    updatePhase === "recreating" ||
+    updatePhase === "restarting";
+  const canCancelUpdate =
+    !waitingReconnect && (updatePhase === "checking" || updatePhase === "pulling");
+
+  useEffect(() => {
+    if (!isUpdating || !updateState?.started_at) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isUpdating, updateState?.started_at]);
+
+  const elapsedText = isUpdating
+    ? formatElapsedDuration(updateState?.started_at, nowMs)
+    : "";
   const displayVersion = checkInfo?.current.version || versionInfo?.version || "";
   const normalizedDisplayVersion = normalizeReleaseVersion(displayVersion);
   const { current: currentNotes, exactMatch } = useMemo(
@@ -322,17 +378,38 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
         </CardHeader>
         <CardContent className="space-y-4">
           {isUpdating && (
-            <div className="space-y-2 rounded-lg border border-border bg-muted/40 p-4">
-              <div className="flex items-center justify-between text-sm font-medium">
-                <span className="flex items-center gap-2">
-                  <Loader2 className="size-4 animate-spin text-primary" />
-                  {waitingReconnect
-                    ? "正在重启兰言服务，等待页面自动恢复..."
-                    : updateState?.message || "正在应用更新..."}
+            <div className="space-y-2.5 rounded-lg border border-border bg-muted/40 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-medium">
+                <span className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="size-4 animate-spin text-primary shrink-0" />
+                  <span className="break-words">
+                    {waitingReconnect
+                      ? "正在重启兰言服务，等待页面自动恢复..."
+                      : updateState?.message || "正在应用更新..."}
+                  </span>
                 </span>
-                <span className="font-mono text-xs text-muted-foreground">
-                  {waitingReconnect ? 95 : (updateState?.progress ?? 0)}%
-                </span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {elapsedText && (
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {elapsedText}
+                    </span>
+                  )}
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                    {waitingReconnect ? 95 : (updateState?.progress ?? 0)}%
+                  </span>
+                  {canCancelUpdate && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={cancellingUpdate}
+                      onClick={() => void handleCancelUpdate()}
+                    >
+                      {cancellingUpdate && <Loader2 className="size-3 animate-spin" />}
+                      取消更新
+                    </Button>
+                  )}
+                </div>
               </div>
               <Progress value={waitingReconnect ? 95 : (updateState?.progress ?? 10)} />
             </div>

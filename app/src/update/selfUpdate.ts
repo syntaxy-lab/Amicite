@@ -21,6 +21,7 @@ import {
   fetchRemoteRegistryInfo,
   isRemoteBuildOlder,
   parseImageRef,
+  probeFastestReachableMirror,
   RegistryAuthError,
   resolveCandidateRegistries,
   withRegistryHost,
@@ -93,6 +94,8 @@ export class SelfUpdateManager {
     registry: string;
     at: number;
   } | null = null;
+  private activeRunId = 0;
+  private activeAbortController: AbortController | null = null;
 
   constructor(
     private readonly appVersion: string,
@@ -144,6 +147,21 @@ export class SelfUpdateManager {
     };
   }
 
+  private isRunActive(runId: number, signal?: AbortSignal): boolean {
+    return this.activeRunId === runId && !signal?.aborted;
+  }
+
+  private throwIfRunAborted(runId: number, signal?: AbortSignal): void {
+    if (!this.isRunActive(runId, signal)) {
+      throw new DOMException("已取消更新", "AbortError");
+    }
+  }
+
+  private setRunState(runId: number, signal: AbortSignal | undefined, next: Partial<UpdateRunState>): void {
+    if (!this.isRunActive(runId, signal)) return;
+    this.setState(next);
+  }
+
   async checkForUpdates(): Promise<UpdateCheckResult> {
     const watchtowerUrl = this.getWatchtowerUrl();
     const selfInfo = await this.resolveSelfContainer();
@@ -193,7 +211,9 @@ export class SelfUpdateManager {
       const info = await fetchRemoteRegistryInfo(parsed, savedAuth, {
         preferredRegistry: this.getCachedPreferredRegistry(imageRef),
       });
-      this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
+      if (info.resolvedRegistry && info.resolvedRegistry !== "ghcr.io") {
+        this.setCachedPreferredRegistry(imageRef, info.resolvedRegistry);
+      }
       const baseVer = this.appVersion.split("+")[0] || "dev";
       const remoteVersion = info.version || baseVer;
       remote = {
@@ -262,6 +282,10 @@ export class SelfUpdateManager {
       }
     }
 
+    const runId = ++this.activeRunId;
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+
     this.setState({
       phase: "pulling",
       progress: 10,
@@ -270,44 +294,85 @@ export class SelfUpdateManager {
       started_at: Date.now(),
     });
 
-    void this.executeUpdate().catch((err) => {
-      this.setState({
-        phase: "error",
-        progress: 0,
-        message: "更新失败",
-        error: err instanceof Error ? err.message : String(err),
+    void this.executeUpdate(runId, controller.signal)
+      .catch((err) => {
+        if (
+          !this.isRunActive(runId, controller.signal) ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        this.setState({
+          phase: "error",
+          progress: 0,
+          message: "更新失败",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        if (this.activeRunId === runId && this.activeAbortController === controller) {
+          this.activeAbortController = null;
+        }
       });
-    });
 
     return { started: true, state: this.getStatus() };
   }
 
-  private async executeUpdate(): Promise<void> {
+  cancelUpdate(): { cancelled: boolean; state: UpdateRunState } {
+    if (
+      this.state.phase !== "pulling" &&
+      this.state.phase !== "recreating" &&
+      !this.activeAbortController
+    ) {
+      return { cancelled: false, state: this.getStatus() };
+    }
+    this.activeRunId += 1;
+    const ctrl = this.activeAbortController;
+    this.activeAbortController = null;
+    ctrl?.abort(new DOMException("已取消更新", "AbortError"));
+    this.setState({
+      phase: "idle",
+      progress: 0,
+      message: "已取消更新",
+      started_at: undefined,
+      error: undefined,
+    });
+    return { cancelled: true, state: this.getStatus() };
+  }
+
+  private async executeUpdate(runId: number, signal: AbortSignal): Promise<void> {
+    this.throwIfRunAborted(runId, signal);
     const watchtowerUrl = this.getWatchtowerUrl();
     const selfInfo = await this.resolveSelfContainer();
+    this.throwIfRunAborted(runId, signal);
     const method = resolveUpdateMethod({
       hasSelfContainer: Boolean(selfInfo),
       hasWatchtower: Boolean(watchtowerUrl),
     });
 
     if (method === "docker_socket" && selfInfo) {
-      await this.runDockerSocketUpdate(selfInfo);
+      await this.runDockerSocketUpdate(selfInfo, runId, signal);
       return;
     }
     if (method === "watchtower" && watchtowerUrl) {
-      await this.runWatchtowerUpdate(watchtowerUrl);
+      await this.runWatchtowerUpdate(watchtowerUrl, runId, signal);
       return;
     }
-    await this.runBundleUpdate();
+    await this.runBundleUpdate(undefined, runId, signal);
   }
 
-  private async runBundleUpdate(imageRefOverride?: string): Promise<void> {
+  private async runBundleUpdate(
+    imageRefOverride?: string,
+    runId = this.activeRunId,
+    signal?: AbortSignal
+  ): Promise<void> {
+    this.throwIfRunAborted(runId, signal);
     const imageRef =
       imageRefOverride?.trim() || process.env.AMICITE_IMAGE?.trim() || DEFAULT_IMAGE_REF;
     const parsed = parseImageRef(imageRef);
     const auth = this.getRegistryAuth();
 
-    this.setState({
+    this.setRunState(runId, signal, {
       phase: "pulling",
       progress: 15,
       message: "正在获取最新镜像清单...",
@@ -345,9 +410,10 @@ export class SelfUpdateManager {
       );
       let doneLayers = 0;
       for (const layer of candidateLayers) {
+        this.throwIfRunAborted(runId, signal);
         doneLayers += 1;
         const pct = 20 + Math.round((doneLayers / candidateLayers.length) * 55);
-        this.setState({
+        this.setRunState(runId, signal, {
           phase: "pulling",
           progress: pct,
           message: `正在下载并校验更新层 (${doneLayers}/${candidateLayers.length})...`,
@@ -361,6 +427,7 @@ export class SelfUpdateManager {
         let lastLayerErr: unknown = null;
         let downloaded = false;
         for (const reg of tryRegistries) {
+          this.throwIfRunAborted(runId, signal);
           const targetParsed = withRegistryHost(parsed, reg);
           const blobUrl = `${targetParsed.scheme}://${targetParsed.registry}/v2/${targetParsed.repository}/blobs/${encodeURIComponent(layer.digest)}`;
           try {
@@ -368,7 +435,8 @@ export class SelfUpdateManager {
               blobUrl,
               "application/octet-stream, */*",
               auth,
-              LAYER_DOWNLOAD_TIMEOUT_MS
+              LAYER_DOWNLOAD_TIMEOUT_MS,
+              signal
             );
             if (!blobRes.ok) {
               throw new Error(`下载镜像层失败 (HTTP ${blobRes.status})`);
@@ -397,7 +465,8 @@ export class SelfUpdateManager {
         throw new Error("更新包不完整：未找到 dist/index.js");
       }
 
-      this.setState({
+      this.throwIfRunAborted(runId, signal);
+      this.setRunState(runId, signal, {
         phase: "recreating",
         progress: 85,
         message: "正在应用新版本文件...",
@@ -443,7 +512,8 @@ export class SelfUpdateManager {
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
 
-    this.setState({
+    this.throwIfRunAborted(runId, signal);
+    this.setRunState(runId, signal, {
       phase: "restarting",
       progress: 95,
       message: "更新已完成，正在重启 Amicite · 兰言服务...",
@@ -458,8 +528,13 @@ export class SelfUpdateManager {
     }, 800);
   }
 
-  private async runWatchtowerUpdate(watchtowerUrl: string): Promise<void> {
-    this.setState({
+  private async runWatchtowerUpdate(
+    watchtowerUrl: string,
+    runId = this.activeRunId,
+    signal?: AbortSignal
+  ): Promise<void> {
+    this.throwIfRunAborted(runId, signal);
+    this.setRunState(runId, signal, {
       phase: "restarting",
       progress: 60,
       message: "已通知 Watchtower 拉取并更新容器...",
@@ -468,22 +543,30 @@ export class SelfUpdateManager {
     const token = process.env.WATCHTOWER_TOKEN?.trim();
     if (token) headers.Authorization = `Bearer ${token}`;
 
+    const fetchSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+      : AbortSignal.timeout(30_000);
     const res = await fetch(`${watchtowerUrl.replace(/\/+$/, "")}/v1/update`, {
       method: "POST",
       headers,
-      signal: AbortSignal.timeout(30_000),
+      signal: fetchSignal,
     });
     if (!res.ok) {
       throw new Error(`Watchtower 返回 HTTP ${res.status}`);
     }
-    this.setState({
+    this.setRunState(runId, signal, {
       phase: "done",
       progress: 100,
       message: "更新指令已发送，服务即将重启",
     });
   }
 
-  private async runDockerSocketUpdate(selfInfo: InspectedSelfContainer): Promise<void> {
+  private async runDockerSocketUpdate(
+    selfInfo: InspectedSelfContainer,
+    runId = this.activeRunId,
+    signal?: AbortSignal
+  ): Promise<void> {
+    this.throwIfRunAborted(runId, signal);
     const sockPath = this.getDockerSockPath();
     const { container } = selfInfo;
     const rawContainerImage = container.Config?.Image?.trim() || "";
@@ -501,34 +584,64 @@ export class SelfUpdateManager {
 
     let preferredRegistry = this.getCachedPreferredRegistry(imageRef);
     const initialCandidates = resolveCandidateRegistries(parsed, auth, preferredRegistry);
-    if (!preferredRegistry && initialCandidates.length > 1) {
-      this.setState({
+    const mirrors = initialCandidates.filter((r) => r !== "ghcr.io");
+
+    if (parsed.registry === "ghcr.io" && mirrors.length > 0 && (!preferredRegistry || preferredRegistry === "ghcr.io")) {
+      this.setRunState(runId, signal, {
+        phase: "pulling",
+        progress: 12,
+        message: "正在探测最快镜像加速节点...",
+      });
+      const fastestMirror = await probeFastestReachableMirror(
+        parsed,
+        mirrors,
+        auth,
+        3_000,
+        signal
+      );
+      this.throwIfRunAborted(runId, signal);
+      if (fastestMirror) {
+        preferredRegistry = fastestMirror;
+        this.setCachedPreferredRegistry(imageRef, fastestMirror);
+      }
+    } else if (!preferredRegistry && initialCandidates.length > 1) {
+      this.setRunState(runId, signal, {
         phase: "pulling",
         progress: 12,
         message: "正在探测可用镜像加速节点...",
       });
       try {
         const probeInfo = await fetchRemoteRegistryInfo(parsed, auth);
-        preferredRegistry = probeInfo.resolvedRegistry;
-        this.setCachedPreferredRegistry(imageRef, preferredRegistry);
+        if (probeInfo.resolvedRegistry !== "ghcr.io" || mirrors.length === 0) {
+          preferredRegistry = probeInfo.resolvedRegistry;
+          this.setCachedPreferredRegistry(imageRef, preferredRegistry);
+        }
       } catch {
         // fallback to sequential docker pull candidates
       }
     }
 
-    const candidateRegistries = resolveCandidateRegistries(
-      parsed,
-      auth,
-      preferredRegistry
-    );
-    const stallTimeoutMs = this.options.pullStallTimeoutMs;
+    const baseCandidates = resolveCandidateRegistries(parsed, auth, preferredRegistry);
+    // For public ghcr.io images with mirrors, order mirrors ahead of slow ghcr.io fallback
+    const candidateRegistries =
+      parsed.registry === "ghcr.io" && baseCandidates.some((r) => r !== "ghcr.io")
+        ? [
+            ...baseCandidates.filter((r) => r !== "ghcr.io"),
+            ...(baseCandidates.includes("ghcr.io") ? ["ghcr.io"] : []),
+          ]
+        : baseCandidates;
 
     let pulledRegistry = "";
     let lastPullErr: unknown = null;
 
     for (let i = 0; i < candidateRegistries.length; i += 1) {
+      this.throwIfRunAborted(runId, signal);
       const candidateReg = candidateRegistries[i]!;
       const isFinalCandidate = i === candidateRegistries.length - 1;
+      const hasFallbackRemaining = !isFinalCandidate;
+      const stallTimeoutMs =
+        this.options.pullStallTimeoutMs ?? (hasFallbackRemaining ? 25_000 : 45_000);
+      const minTrickleBps = hasFallbackRemaining ? 16 * 1024 : 0;
       const candidateParsed = withRegistryHost(parsed, candidateReg);
       const candidateFromImage =
         candidateParsed.registry === "registry-1.docker.io"
@@ -536,7 +649,7 @@ export class SelfUpdateManager {
           : `${candidateParsed.registry}/${candidateParsed.repository}`;
       const isMirror = candidateReg !== parsed.registry;
 
-      this.setState({
+      this.setRunState(runId, signal, {
         phase: "pulling",
         progress: 15,
         message: isMirror
@@ -551,7 +664,7 @@ export class SelfUpdateManager {
           auth,
           candidateParsed.registry,
           (progress, detail) => {
-            this.setState({
+            this.setRunState(runId, signal, {
               phase: "pulling",
               progress,
               message: detail,
@@ -559,7 +672,11 @@ export class SelfUpdateManager {
           },
           platform,
           sockPath,
-          stallTimeoutMs
+          stallTimeoutMs,
+          {
+            signal,
+            minTrickleBps,
+          }
         );
 
       try {
@@ -567,9 +684,13 @@ export class SelfUpdateManager {
         pulledRegistry = candidateReg;
         break;
       } catch (pullErr) {
+        this.throwIfRunAborted(runId, signal);
+        if (pullErr instanceof Error && pullErr.name === "AbortError") {
+          throw pullErr;
+        }
         const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
         if (/no matching manifest/i.test(msg)) {
-          this.setState({
+          this.setRunState(runId, signal, {
             phase: "pulling",
             progress: 15,
             message: "未找到当前架构镜像，尝试拉取 linux/amd64 版本...",
@@ -579,28 +700,32 @@ export class SelfUpdateManager {
             pulledRegistry = candidateReg;
             break;
           } catch (retryErr) {
+            this.throwIfRunAborted(runId, signal);
+            if (retryErr instanceof Error && retryErr.name === "AbortError") {
+              throw retryErr;
+            }
             const retryMsg =
               retryErr instanceof Error ? retryErr.message : String(retryErr);
             if (shouldFallbackToBundleOnPullError(retryMsg, candidateParsed.scheme, isFinalCandidate)) {
-              this.setState({
+              this.setRunState(runId, signal, {
                 phase: "pulling",
                 progress: 15,
                 message:
                   "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
               });
-              await this.runBundleUpdate(imageRef);
+              await this.runBundleUpdate(imageRef, runId, signal);
               return;
             }
             lastPullErr = retryErr;
           }
         } else if (shouldFallbackToBundleOnPullError(msg, candidateParsed.scheme, isFinalCandidate)) {
-          this.setState({
+          this.setRunState(runId, signal, {
             phase: "pulling",
             progress: 15,
             message:
               "宿主机 Docker 未配置 HTTP 镜像仓库白名单，自动切换为内置 HTTP 热更新通道...",
           });
-          await this.runBundleUpdate(imageRef);
+          await this.runBundleUpdate(imageRef, runId, signal);
           return;
         } else {
           lastPullErr = pullErr;
@@ -609,7 +734,7 @@ export class SelfUpdateManager {
 
       const nextReg = candidateRegistries[i + 1];
       if (nextReg) {
-        this.setState({
+        this.setRunState(runId, signal, {
           phase: "pulling",
           progress: 15,
           message: `镜像源 ${candidateReg} 拉取受阻，正在切换至 ${nextReg}...`,
@@ -617,6 +742,7 @@ export class SelfUpdateManager {
       }
     }
 
+    this.throwIfRunAborted(runId, signal);
     if (!pulledRegistry) {
       throw lastPullErr instanceof Error
         ? lastPullErr
@@ -631,7 +757,8 @@ export class SelfUpdateManager {
       }
     }
 
-    this.setState({
+    this.throwIfRunAborted(runId, signal);
+    this.setRunState(runId, signal, {
       phase: "recreating",
       progress: 82,
       message: "镜像拉取完成，正在清理历史热更缓存并准备重建容器...",
@@ -648,12 +775,13 @@ export class SelfUpdateManager {
         .catch(() => undefined);
     }
 
+    this.throwIfRunAborted(runId, signal);
     await recreateSelfContainerViaHelper({
       container,
       imageRef,
       sockPath,
       onBeforeStartHelper: () => {
-        this.setState({
+        this.setRunState(runId, signal, {
           phase: "restarting",
           progress: 92,
           message: "正在重启 Amicite · 兰言服务，页面将在恢复后自动刷新...",

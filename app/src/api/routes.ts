@@ -73,6 +73,7 @@ export const ROUTES: RouteDef[] = [
   { method: "GET", path: "/api/app/update/check", handler: "appUpdateCheckHandle" },
   { method: "GET", path: "/api/app/update/status", handler: "appUpdateStatusHandle" },
   { method: "POST", path: "/api/app/update/apply", handler: "appUpdateApplyHandle" },
+  { method: "POST", path: "/api/app/update/cancel", handler: "appUpdateCancelHandle" },
   { method: "GET", path: "/api/app/health", handler: "appHealthHandle" },
   { method: "GET", path: "/api/app/logs", handler: "appLogsHandle" },
   { method: "POST", path: "/api/app/logs", handler: "appLogsHandle" },
