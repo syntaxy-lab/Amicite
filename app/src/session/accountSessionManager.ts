@@ -1,7 +1,7 @@
-import type { AccountConnState, LoginQrState } from "../constants.js";
+import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { AppEventBus } from "../events/eventBus.js";
-import { appLogStore } from "../logger.js";
+import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 import { BridgeUnavailableError } from "../transport/resilientHttpClient.js";
 import type { RemoteAccountDescriptor, WeChatTransportDriver } from "../transport/types.js";
 

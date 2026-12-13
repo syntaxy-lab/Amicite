@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, pipeline as streamPipeline } from "node:stream";
 import zlib from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
-import type { AppConfig } from "../config.js";
+import type { AppConfig } from "../core/config.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { isCacheableMediaPath } from "../media/mediaServer.js";
 import {
@@ -64,6 +64,15 @@ export interface ImportArchiveResult {
   media_files_restored: number;
 }
 
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function inferAccountProfileFromDb(
   dbPath: string,
   fallbackWxid?: string
@@ -102,7 +111,6 @@ export function inferAccountProfileFromDb(
 
     let wxid = (fallbackWxid || meta.get("account_wxid") || meta.get("wxid") || "").trim();
     if (!wxid) {
-      // Fall back to the most frequent non-system sender across sampled single-chat messages
       const guessRow = db
         .prepare(`
           SELECT sub.speak AS wxid, COUNT(*) AS cnt
@@ -200,78 +208,78 @@ export async function exportAccountArchivePackage(
   const summary = db.getSummary();
   const includeMedia = opts.includeMedia !== false;
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-pack-"));
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "amicite-pack-"));
   const snapshotPath = path.join(tmpDir, "account.db");
 
+  let cleaned = false;
   const cleanup = () => {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup failure
-    }
+    if (cleaned) return;
+    cleaned = true;
+    void fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   };
 
   try {
-    db.checkpointWal("PASSIVE");
-    // 安全说明：SQLite 的 VACUUM INTO 不支持参数绑定（?）；此处 snapshotPath 只接受上方由
-    // fs.mkdtempSync 与固定文件名 "account.db" 组合生成的受控内部路径常量，严禁传入外部输入。
-    if (snapshotPath.includes("\0")) {
-      throw new Error("Invalid snapshot path");
-    }
-    const escapedSnap = snapshotPath.replace(/'/g, "''");
-    db.db.exec(`VACUUM INTO '${escapedSnap}'`);
+    await db.createVacuumSnapshotAsync(snapshotPath, {
+      account_wxid: wxid,
+      ...(user?.nickname ? { account_nickname: user.nickname } : {}),
+      ...(user?.alias ? { account_alias: user.alias } : {}),
+      ...(user?.head ? { account_head: user.head } : {}),
+      ...(summary.last_time > 0 ? { last_time: String(summary.last_time) } : {}),
+      ...(summary.last_size > 0 ? { last_size: String(summary.last_size) } : {}),
+    });
 
-    const snapDb = new DatabaseSync(snapshotPath);
-    try {
-      const setMeta = snapDb.prepare("INSERT OR REPLACE INTO account_meta (k, v) VALUES (?, ?)");
-      setMeta.run("account_wxid", wxid);
-      if (user?.nickname) setMeta.run("account_nickname", user.nickname);
-      if (user?.alias) setMeta.run("account_alias", user.alias);
-      if (user?.head) setMeta.run("account_head", user.head);
-      if (summary.last_time > 0) setMeta.run("last_time", String(summary.last_time));
-      if (summary.last_size > 0) setMeta.run("last_size", String(summary.last_size));
-    } finally {
-      snapDb.close();
-    }
-
-    const entries: Array<{ archivePath: string; sourcePath?: string; buffer?: Buffer; mtimeSec: number }> = [];
+    const entries: Array<{
+      archivePath: string;
+      sourcePath?: string;
+      buffer?: Buffer;
+      sizeBytes: number;
+      mtimeSec: number;
+    }> = [];
     const nowSec = Math.floor(Date.now() / 1000);
-    const snapStat = fs.statSync(snapshotPath);
+    const snapStat = await fs.promises.stat(snapshotPath);
     entries.push({
       archivePath: "account.db",
       sourcePath: snapshotPath,
+      sizeBytes: snapStat.size,
       mtimeSec: Math.floor(snapStat.mtimeMs / 1000),
     });
 
     let mediaFileCount = 0;
     const effectiveMediaCacheDir = store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
-    if (includeMedia && effectiveMediaCacheDir && fs.existsSync(effectiveMediaCacheDir)) {
-      const urls = db.collectReferencedMediaUrls();
+    if (includeMedia && effectiveMediaCacheDir && (await pathExistsAsync(effectiveMediaCacheDir))) {
       const seenKeys = new Set<string>();
-      for (const u of urls) {
-        if (!isCacheableMediaPath(u)) continue;
-        const hash = crypto.createHash("sha256").update(u).digest("hex");
-        if (seenKeys.has(hash)) continue;
-        seenKeys.add(hash);
+      for (const chunk of db.iterateReferencedMediaUrlChunks(10_000)) {
+        for (const u of chunk) {
+          if (!isCacheableMediaPath(u)) continue;
+          const hash = crypto.createHash("sha256").update(u).digest("hex");
+          if (seenKeys.has(hash)) continue;
+          seenKeys.add(hash);
 
-        const binAbs = path.join(effectiveMediaCacheDir, `${hash}.bin`);
-        const jsonAbs = path.join(effectiveMediaCacheDir, `${hash}.json`);
-        if (fs.existsSync(binAbs) && fs.statSync(binAbs).isFile()) {
-          entries.push({
-            archivePath: `media_cache/${hash}.bin`,
-            sourcePath: binAbs,
-            mtimeSec: Math.floor(fs.statSync(binAbs).mtimeMs / 1000),
-          });
-          mediaFileCount += 1;
-          if (fs.existsSync(jsonAbs) && fs.statSync(jsonAbs).isFile()) {
+          const binAbs = path.join(effectiveMediaCacheDir, `${hash}.bin`);
+          const jsonAbs = path.join(effectiveMediaCacheDir, `${hash}.json`);
+          const binStat = await fs.promises.stat(binAbs).catch(() => null);
+          if (binStat && binStat.isFile()) {
             entries.push({
-              archivePath: `media_cache/${hash}.json`,
-              sourcePath: jsonAbs,
-              mtimeSec: Math.floor(fs.statSync(jsonAbs).mtimeMs / 1000),
+              archivePath: `media_cache/${hash}.bin`,
+              sourcePath: binAbs,
+              sizeBytes: binStat.size,
+              mtimeSec: Math.floor(binStat.mtimeMs / 1000),
             });
+            mediaFileCount += 1;
+            const jsonStat = await fs.promises.stat(jsonAbs).catch(() => null);
+            if (jsonStat && jsonStat.isFile()) {
+              entries.push({
+                archivePath: `media_cache/${hash}.json`,
+                sourcePath: jsonAbs,
+                sizeBytes: jsonStat.size,
+                mtimeSec: Math.floor(jsonStat.mtimeMs / 1000),
+              });
+            }
+            if (mediaFileCount >= MAX_MEDIA_CACHE_EXPORT_FILES) break;
           }
-          if (mediaFileCount >= MAX_MEDIA_CACHE_EXPORT_FILES) break;
         }
+        if (mediaFileCount >= MAX_MEDIA_CACHE_EXPORT_FILES) break;
+        await yieldArchiveEventLoop();
       }
     }
 
@@ -299,13 +307,14 @@ export async function exportAccountArchivePackage(
     entries.unshift({
       archivePath: "manifest.json",
       buffer: manifestBuf,
+      sizeBytes: manifestBuf.length,
       mtimeSec: nowSec,
     });
 
     async function* generateTarStream(): AsyncGenerator<Buffer> {
       try {
         for (const item of entries) {
-          const size = item.buffer ? item.buffer.length : fs.statSync(item.sourcePath!).size;
+          const size = item.sizeBytes;
           yield createTarHeader(item.archivePath, size, item.mtimeSec, "0");
           if (item.buffer) {
             yield item.buffer;
@@ -325,18 +334,9 @@ export async function exportAccountArchivePackage(
 
     const gzip = zlib.createGzip({ level: 6 });
     const tarStream = Readable.from(generateTarStream());
-    tarStream.on("error", (err) => {
-      gzip.destroy(err);
-    });
-    const outStream = tarStream.pipe(gzip);
-    const tearDown = () => {
-      if (!tarStream.destroyed) {
-        tarStream.destroy();
-      }
+    const outStream = streamPipeline(tarStream, gzip, () => {
       cleanup();
-    };
-    outStream.on("error", tearDown);
-    outStream.on("close", tearDown);
+    });
 
     const safeName = (user?.nickname || wxid)
       .replace(/[^\w\u4e00-\u9fa5-]+/g, "_")
@@ -354,31 +354,46 @@ export async function exportAccountArchivePackage(
   }
 }
 
-function isGzipFile(filePath: string): boolean {
-  const fd = fs.openSync(filePath, "r");
+async function readHeaderBytesAsync(filePath: string, length: number): Promise<Buffer> {
+  const fh = await fs.promises.open(filePath, "r");
   try {
-    const hdr = Buffer.alloc(2);
-    const read = fs.readSync(fd, hdr, 0, 2, 0);
-    return read === 2 && hdr[0] === 0x1f && hdr[1] === 0x8b;
+    const hdr = Buffer.alloc(length);
+    const { bytesRead } = await fh.read(hdr, 0, length, 0);
+    return hdr.subarray(0, bytesRead);
   } finally {
-    fs.closeSync(fd);
+    await fh.close();
   }
 }
 
-function isSqliteFile(filePath: string): boolean {
-  const fd = fs.openSync(filePath, "r");
+async function isGzipFileAsync(filePath: string): Promise<boolean> {
+  const hdr = await readHeaderBytesAsync(filePath, 2);
+  return hdr.length === 2 && hdr[0] === 0x1f && hdr[1] === 0x8b;
+}
+
+async function isSqliteFileAsync(filePath: string): Promise<boolean> {
+  const hdr = await readHeaderBytesAsync(filePath, SQLITE_HEADER.length);
+  return hdr.length === SQLITE_HEADER.length && hdr.equals(SQLITE_HEADER);
+}
+
+export async function isArchiveHeaderValidAsync(filePath: string): Promise<boolean> {
   try {
-    const hdr = Buffer.alloc(SQLITE_HEADER.length);
-    const read = fs.readSync(fd, hdr, 0, SQLITE_HEADER.length, 0);
-    return read === SQLITE_HEADER.length && hdr.equals(SQLITE_HEADER);
-  } finally {
-    fs.closeSync(fd);
+    return (await isGzipFileAsync(filePath)) || (await isSqliteFileAsync(filePath));
+  } catch {
+    return false;
   }
 }
 
 export function isArchiveHeaderValid(filePath: string): boolean {
   try {
-    return isGzipFile(filePath) || isSqliteFile(filePath);
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const hdr = Buffer.alloc(SQLITE_HEADER.length);
+      const read = fs.readSync(fd, hdr, 0, SQLITE_HEADER.length, 0);
+      if (read >= 2 && hdr[0] === 0x1f && hdr[1] === 0x8b) return true;
+      return read === SQLITE_HEADER.length && hdr.equals(SQLITE_HEADER);
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -389,7 +404,7 @@ async function yieldArchiveEventLoop(): Promise<void> {
 }
 
 async function countFilesRecursiveAsync(dirPath: string): Promise<number> {
-  if (!fs.existsSync(dirPath)) return 0;
+  if (!(await pathExistsAsync(dirPath))) return 0;
   let count = 0;
   let walked = 0;
   const stack = [dirPath];
@@ -423,7 +438,7 @@ async function moveOrCopyDirContentsAsync(
   overwrite = true,
   onProgress?: (copied: number, total: number) => void
 ): Promise<number> {
-  if (!fs.existsSync(srcDir)) return 0;
+  if (!(await pathExistsAsync(srcDir))) return 0;
   const totalFiles = await countFilesRecursiveAsync(srcDir);
   if (totalFiles === 0) return 0;
 
@@ -451,7 +466,7 @@ async function moveOrCopyDirContentsAsync(
         }
         stack.push({ src, dst });
       } else if (entry.isFile()) {
-        if (overwrite || !fs.existsSync(dst)) {
+        if (overwrite || !(await pathExistsAsync(dst))) {
           const dstParent = path.dirname(dst);
           if (!createdDirs.has(dstParent)) {
             await fs.promises.mkdir(dstParent, { recursive: true });
@@ -494,13 +509,13 @@ export async function importAccountArchiveFile(
     onProgress?: (progress: ArchiveImportProgress) => void;
   } = {}
 ): Promise<ImportArchiveResult> {
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-import-"));
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "amicite-import-"));
   try {
     let manifest: ArchiveManifest | null = null;
     let sourceDbPath = "";
     let mediaDir = "";
 
-    if (isGzipFile(uploadedFilePath)) {
+    if (await isGzipFileAsync(uploadedFilePath)) {
       opts.onProgress?.({
         phase: "unpacking",
         proc: 0.05,
@@ -524,14 +539,15 @@ export async function importAccountArchiveFile(
         msg: "正在校验迁移包结构与数据库完整性...",
       });
       const manifestPath = path.join(workDir, "manifest.json");
-      if (fs.existsSync(manifestPath)) {
-        const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Partial<ArchiveManifest>;
+      if (await pathExistsAsync(manifestPath)) {
+        const rawManifest = await fs.promises.readFile(manifestPath, "utf8");
+        const parsed = JSON.parse(rawManifest) as Partial<ArchiveManifest>;
         if (parsed.format === "amicite-archive" && parsed.account?.wxid) {
           manifest = parsed as ArchiveManifest;
         }
       }
       sourceDbPath = path.join(workDir, "account.db");
-      if (!fs.existsSync(sourceDbPath)) {
+      if (!(await pathExistsAsync(sourceDbPath))) {
         const fallbackDb = listFilesRecursive(workDir).find((f) => f.rel.endsWith(".db"));
         if (!fallbackDb) {
           throw new Error("迁移包中未找到有效的账号数据库（account.db）");
@@ -539,7 +555,7 @@ export async function importAccountArchiveFile(
         sourceDbPath = fallbackDb.abs;
       }
       mediaDir = path.join(workDir, "media_cache");
-    } else if (isSqliteFile(uploadedFilePath)) {
+    } else if (await isSqliteFileAsync(uploadedFilePath)) {
       opts.onProgress?.({
         phase: "validating",
         proc: 0.25,
@@ -550,7 +566,7 @@ export async function importAccountArchiveFile(
       throw new Error("不支持的文件格式：请上传兰言迁移包（.tar.gz）或账号数据库（.db）");
     }
 
-    if (!isSqliteFile(sourceDbPath)) {
+    if (!(await isSqliteFileAsync(sourceDbPath))) {
       throw new Error("数据库文件格式损坏，非标准 SQLite 3 文件");
     }
 
@@ -581,10 +597,10 @@ export async function importAccountArchiveFile(
 
     store.closeAccountDbHandle(wxid);
     const targetDbPath = store.getAccountDbPath(wxid);
-    fs.mkdirSync(path.dirname(targetDbPath), { recursive: true });
+    await fs.promises.mkdir(path.dirname(targetDbPath), { recursive: true });
     for (const suffix of ["", "-wal", "-shm"]) {
       const f = `${targetDbPath}${suffix}`;
-      if (fs.existsSync(f)) fs.unlinkSync(f);
+      await fs.promises.unlink(f).catch(() => undefined);
     }
 
     const resolvedWorkDir = path.resolve(workDir);
@@ -636,7 +652,7 @@ export async function importAccountArchiveFile(
 
     let mediaFilesRestored = 0;
     const targetMediaCacheDir = store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
-    if (mediaDir && fs.existsSync(mediaDir) && targetMediaCacheDir) {
+    if (mediaDir && (await pathExistsAsync(mediaDir)) && targetMediaCacheDir) {
       opts.onProgress?.({
         phase: "restoring_media",
         proc: 0.78,
@@ -680,10 +696,6 @@ export async function importAccountArchiveFile(
       media_files_restored: mediaFilesRestored,
     };
   } finally {
-    try {
-      fs.rmSync(workDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

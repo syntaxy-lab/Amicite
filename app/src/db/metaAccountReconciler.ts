@@ -215,46 +215,12 @@ export function mergeAccountIntoImpl(
       }
       ctx.deleteBackup(src);
       const movedDb = ctx.openAccountDb(dst);
-      movedDb.db
-        .prepare("UPDATE messages SET speak = ?, is_sent = 1 WHERE speak = ?")
-        .run(dst, src);
+      movedDb.reassignMessageSpeaker(src, dst);
       movedDb.setMetaEntries({ account_wxid: dst });
     } else if (dstDb) {
-      const srcSessions = srcDb.db
-        .prepare(
-          "SELECT wxid, nickname, remark, small_head, alias, contact_type, isgroup, isquit, gender, region, gateway_total, gateway_member_count FROM sessions"
-        )
-        .all() as Array<{
-        wxid: string;
-        nickname: string;
-        remark: string;
-        small_head: string;
-        alias: string;
-        contact_type: number;
-        isgroup: number;
-        isquit: number;
-        gender: number;
-        region: string;
-        gateway_total: number;
-        gateway_member_count: number;
-      }>;
+      const srcSessions = srcDb.exportRawSessionsForMerge();
       if (srcSessions.length > 0) {
-        dstDb.upsertSessions(
-          srcSessions.map((s) => ({
-            wxid: s.wxid,
-            nickname: s.nickname,
-            remark: s.remark || undefined,
-            small_head: s.small_head || undefined,
-            alias: s.alias || undefined,
-            contact_type: Number(s.contact_type ?? 1),
-            isgroup: Boolean(s.isgroup),
-            isquit: Boolean(s.isquit),
-            gender: Number(s.gender ?? 0),
-            region: s.region || undefined,
-            gateway_total: Number(s.gateway_total ?? 0),
-            gateway_member_count: Number(s.gateway_member_count ?? 0),
-          }))
-        );
+        dstDb.upsertSessions(srcSessions);
       }
       for (const s of srcSessions) {
         if (s.isgroup) {

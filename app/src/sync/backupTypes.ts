@@ -1,4 +1,4 @@
-import type { TaskStatusCode } from "../constants.js";
+import type { TaskStatusCode } from "../shared/constants.js";
 import type { RemoteBackupPhase, RemoteSessionDescriptor } from "../transport/types.js";
 
 export interface BackupNotice {

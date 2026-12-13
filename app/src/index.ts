@@ -1,8 +1,8 @@
-import { loadConfig, probeAutoProtocolUrl } from "./config.js";
-import { SqliteStore } from "./db/sqliteStore.js";
 import { buildServer } from "./api/server.js";
-import { appLogStore, maskSensitiveLogText } from "./logger.js";
-import { assertSupportedNodeRuntime } from "./runtime.js";
+import { isAutoProtocolDisabled, loadConfig, probeAutoProtocolUrl } from "./core/config.js";
+import { appLogStore, maskSensitiveLogText } from "./core/logger.js";
+import { assertSupportedNodeRuntime } from "./core/runtime.js";
+import { SqliteStore } from "./db/sqliteStore.js";
 
 function formatSafeError(err: unknown): string {
   const raw = err instanceof Error ? err.stack || err.message : String(err);
@@ -12,7 +12,7 @@ function formatSafeError(err: unknown): string {
 async function main(): Promise<void> {
   assertSupportedNodeRuntime();
   const cfg = loadConfig();
-  if (!cfg.protocolUrl && process.env.WX_DISABLE_AUTO_PROTOCOL !== "1") {
+  if (!cfg.protocolUrl && !isAutoProtocolDisabled()) {
     const detected = await probeAutoProtocolUrl();
     if (detected) {
       cfg.protocolUrl = detected;

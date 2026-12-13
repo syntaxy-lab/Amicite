@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { linkOrCopyFile, yieldToEventLoop } from "../backup/wxBackupMediaCopy.js";
+import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { AppEventBus } from "../events/eventBus.js";
-import { appLogStore } from "../logger.js";
 import type { AccountSessionManager } from "../session/accountSessionManager.js";
 import { ProtocolNotLoggedInError } from "../transport/resilientHttpClient.js";
+import { linkOrCopyFile, yieldToEventLoop } from "../xb-parser/xbMediaCopy.js";
 import type {
   RemoteBackupPhase,
   RemoteBackupStatus,

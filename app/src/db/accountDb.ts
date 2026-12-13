@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { SQLITE_BUSY_TIMEOUT_MS } from "../constants.js";
+import { Worker } from "node:worker_threads";
+import { SQLITE_BUSY_TIMEOUT_MS } from "../shared/constants.js";
+import { getWeChatEmojiSearchVariants } from "../shared/wechatEmojiCatalog.js";
 import { queryAccountAnalytics, queryAccountYearlyInfo } from "./accountAnalytics.js";
 import {
   collectUnmirroredMediaUrlsRepo,
@@ -18,6 +20,8 @@ import {
 } from "./accountIngestRepo.js";
 import {
   addBackupHistoryRepo,
+  clearAllStarsRepo,
+  clearSessionStarsRepo,
   deleteMessageRepo,
   deleteSessionRepo,
   findFileMessageMetaRepo,
@@ -26,6 +30,7 @@ import {
   getBackupHistoryRepo,
   getStarredSetRepo,
   listVoiceCandidatesRepo,
+  reconcileStarsWithIndexRepo,
   restoreStarsBatchRepo,
   setMessageStarredRepo,
   updateMessageMediaUrlRepo,
@@ -65,14 +70,49 @@ import {
   withTransaction,
   type RawMessageRow,
 } from "./helpers.js";
-import { getWeChatEmojiSearchVariants } from "./wechatEmojiTable.js";
 import type {
   BackupHistoryItem,
   FileMessageMeta,
   StoredGroupMember,
   StoredMessage,
-  StoredSession,
+  UpsertSessionInput,
 } from "./types.js";
+
+export type { UpsertSessionInput };
+
+const WORKER_VACUUM_SCRIPT = `
+const { workerData, parentPort } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+try {
+  const { sourceDbPath, snapshotPath, metaEntries, busyTimeoutMs } = workerData;
+  if (typeof snapshotPath !== "string" || snapshotPath.includes("\\0")) {
+    throw new Error("Invalid snapshot path");
+  }
+  const srcDb = new DatabaseSync(sourceDbPath, { timeout: busyTimeoutMs });
+  try {
+    const escaped = snapshotPath.replace(/'/g, "''");
+    srcDb.exec("VACUUM INTO '" + escaped + "'");
+  } finally {
+    srcDb.close();
+  }
+  if (metaEntries && typeof metaEntries === "object") {
+    const snapDb = new DatabaseSync(snapshotPath, { timeout: busyTimeoutMs });
+    try {
+      const setMeta = snapDb.prepare("INSERT OR REPLACE INTO account_meta (k, v) VALUES (?, ?)");
+      for (const [k, v] of Object.entries(metaEntries)) {
+        if (typeof v === "string") {
+          setMeta.run(k, v);
+        }
+      }
+    } finally {
+      snapDb.close();
+    }
+  }
+  parentPort.postMessage({ ok: true });
+} catch (err) {
+  parentPort.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });
+}
+`;
 
 function buildKeywordSearchClause(
   rawKeyword: string,
@@ -173,18 +213,9 @@ function hydrateEnrichedMessageRow(
   return msg;
 }
 
-export interface UpsertSessionInput extends StoredSession {
-  gateway_total?: number;
-  gateway_size_bytes?: number;
-  gateway_last_time?: number;
-  gateway_first_time?: number;
-  gateway_display_content?: string;
-  gateway_last_msg_type?: number;
-  gateway_member_count?: number;
-}
-
 export class AccountDb {
   readonly filePath: string;
+  /** @internal Test-only inspection handle; production callers outside src/db/ are blocked by arch:check */
   readonly db: DatabaseSync;
   private readonly stmts = new Map<string, StatementSync>();
   private bulkIngestDepth = 0;
@@ -406,6 +437,103 @@ export class AccountDb {
       else if (r.k === "account_head") profile.head = r.v;
     }
     return profile;
+  }
+
+  /** Reassign sender wxid when merging an aliased account into its canonical wxid. */
+  reassignMessageSpeaker(fromWxid: string, toWxid: string): number {
+    if (!fromWxid || !toWxid || fromWxid === toWxid) return 0;
+    const res = this.stmt("UPDATE messages SET speak = ?, is_sent = 1 WHERE speak = ?").run(
+      toWxid,
+      fromWxid
+    );
+    const changed = Number(res.changes ?? 0);
+    if (changed > 0) {
+      this.bumpDataVersion();
+    }
+    return changed;
+  }
+
+  /** Export raw session directory rows for lossless cross-account merge. */
+  exportRawSessionsForMerge(): UpsertSessionInput[] {
+    const rows = this.stmt(
+      "SELECT wxid, nickname, remark, small_head, alias, contact_type, isgroup, isquit, gender, region, signature, company, pinned, gateway_total, member_count FROM sessions"
+    ).all() as Array<{
+      wxid: string;
+      nickname: string;
+      remark: string;
+      small_head: string;
+      alias: string;
+      contact_type: number;
+      isgroup: number;
+      isquit: number;
+      gender: number;
+      region: string;
+      signature: string;
+      company: string;
+      pinned: number;
+      gateway_total: number;
+      member_count: number;
+    }>;
+    return rows.map((s) => ({
+      wxid: s.wxid,
+      nickname: s.nickname,
+      remark: s.remark || undefined,
+      small_head: s.small_head || undefined,
+      alias: s.alias || undefined,
+      contact_type: Number(s.contact_type ?? 1),
+      isgroup: Boolean(s.isgroup),
+      isquit: Boolean(s.isquit),
+      gender: Number(s.gender ?? 0),
+      region: s.region || undefined,
+      signature: s.signature || undefined,
+      company: s.company || undefined,
+      pinned: Boolean(s.pinned),
+      gateway_total: Number(s.gateway_total ?? 0),
+      gateway_member_count: Number(s.member_count ?? 0),
+    }));
+  }
+
+  /**
+   * Offload `VACUUM INTO` snapshot creation to a dedicated worker thread so large multi-GB
+   * account databases never stall the Fastify HTTP event loop.
+   */
+  async createVacuumSnapshotAsync(
+    snapshotPath: string,
+    metaEntries?: Record<string, string | undefined>
+  ): Promise<void> {
+    if (!snapshotPath || snapshotPath.includes("\0")) {
+      throw new Error("Invalid snapshot path");
+    }
+    this.checkpointWal("PASSIVE");
+    await new Promise<void>((resolve, reject) => {
+      const worker = new Worker(WORKER_VACUUM_SCRIPT, {
+        eval: true,
+        workerData: {
+          sourceDbPath: this.filePath,
+          snapshotPath,
+          metaEntries,
+          busyTimeoutMs: SQLITE_BUSY_TIMEOUT_MS,
+        },
+      });
+      let settled = false;
+      worker.on("message", (msg: { ok?: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        if (msg?.ok) resolve();
+        else reject(new Error(msg?.error || "VACUUM snapshot failed"));
+      });
+      worker.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+      worker.on("exit", (code) => {
+        if (settled) return;
+        settled = true;
+        if (code === 0) resolve();
+        else reject(new Error(`VACUUM worker exited with code ${code}`));
+      });
+    });
   }
 
   collectReferencedMediaUrls(): string[] {
@@ -813,6 +941,18 @@ export class AccountDb {
 
   setMessageStarred(sessWxid: string, msgId: string, starred: boolean): boolean {
     return setMessageStarredRepo(this.getRepoContext(), sessWxid, msgId, starred);
+  }
+
+  clearSessionStars(sessWxid: string): void {
+    clearSessionStarsRepo(this.getRepoContext(), sessWxid);
+  }
+
+  clearAllStars(): void {
+    clearAllStarsRepo(this.getRepoContext());
+  }
+
+  reconcileStarsWithIndex(stars: Record<string, string[]>): number {
+    return reconcileStarsWithIndexRepo(this.getRepoContext(), stars);
   }
 
   /**

@@ -1,39 +1,32 @@
 import fs from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { throwIfImportAborted, yieldToEventLoop } from "../backup/wxBackupMediaCopy.js";
+import type { AccountDb } from "../db/accountDb.js";
+import {
+  computeDeterministicFallbackMsgId,
+  estimateMessageSize,
+} from "../db/helpers.js";
+import type { SqliteStore } from "../db/sqliteStore.js";
+import type { StoredMessage } from "../db/types.js";
+import { throwIfImportAborted, yieldToEventLoop } from "../xb-parser/xbMediaCopy.js";
+import { buildXbSessionInputs, loadXbContactsAndGroups } from "../xb-parser/xbMetadataLoader.js";
 import {
   buildXbEmojiMd5Map,
   extractWxBackupEmojiInfo,
   parseWxBackupChatRow,
-} from "../backup/wxBackupRowParser.js";
+} from "../xb-parser/xbRowParser.js";
 import {
   openWxBackupDbReadOnly,
   resolveWxBackupTargetWxid,
   scanWxBackupFolder,
-} from "../backup/wxBackupScanner.js";
+} from "../xb-parser/xbScanner.js";
 import {
   decodeWxBackupHex,
-  normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,
   sqliteCursorValue,
   toSafeNumber,
-  type WxBackupFriendRecord,
-  type WxBackupGroupMemberRecord,
   type WxBackupRawChatRow,
   type WxBackupScanAccount,
-} from "../backup/wxBackupTypes.js";
-import { CONTACT_TYPE } from "../constants.js";
-import type { AccountDb, UpsertSessionInput } from "../db/accountDb.js";
-import {
-  computeDeterministicFallbackMsgId,
-  estimateMessageSize,
-  formatSessionDisplayName,
-  isDefinitePersonalWxid,
-  isGroupWxid,
-  normalizeSessionClassification,
-} from "../db/helpers.js";
-import type { SqliteStore } from "../db/sqliteStore.js";
-import type { StoredGroupMember, StoredMessage } from "../db/types.js";
+} from "../xb-parser/xbTypes.js";
 
 const XB_FAST_CHUNK_SIZE = 5000;
 
@@ -379,11 +372,7 @@ export function backfillMissingEmojiUrlsFromSharedXb(opts: {
  * Direct shared-volume `.xb` fast-path merge:
  * When `amicite-protocol` and `amicite-app` share `/protocol-shares`, reads `<wxid>.xb`
  * directly via local SQLite B-tree cursor instead of thousands of HTTP `/api/msg/sess_chat`
- * offset pages:
- * - If `.xb` was appended in-place, resumes at `rowid > prev_max_rowid` (`O(Δ)`).
- * - If `.xb` was rebuilt/replaced by a fresh phone migration, merges all rows via
- *   `INSERT OR IGNORE` so 100% of existing archived messages in `AccountDb` are preserved
- *   alongside all newly migrated historical and recent messages.
+ * offset pages.
  */
 export async function trySyncFromSharedXb(opts: {
   store: SqliteStore;
@@ -536,156 +525,20 @@ export async function trySyncFromSharedXb(opts: {
       }
     }
 
-    const tableRows = xbDb
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: string }>;
-    const tables = new Set(tableRows.map((r) => r.name));
-
-    const friendsMap = new Map<string, WxBackupFriendRecord>();
-    if (tables.has("wx_friend")) {
-      const friendRows = xbDb
-        .prepare(
-          `SELECT friend_id, nickname, small_head, remark, contact_type, alias,
-                  country, provice, city, sex, status
-           FROM wx_friend`
-        )
-        .all() as unknown as WxBackupFriendRecord[];
-      for (const f of friendRows) {
-        if (!f.friend_id) continue;
-        friendsMap.set(f.friend_id, {
-          ...f,
-          contact_type: toSafeNumber(f.contact_type),
-          sex: toSafeNumber(f.sex),
-          status: toSafeNumber(f.status),
-        });
-      }
-    }
-
-    const groupsMap = new Map<
-      string,
-      {
-        groupid: string;
-        nickName: string;
-        remark: string;
-        memberCount: number;
-        smallHeadImgUrl: string;
-        chatroomStatus: number;
-        chatRoomOwner: string;
-      }
-    >();
-    if (tables.has("wx_group")) {
-      const gRows = xbDb
-        .prepare(
-          `SELECT groupid, nickName, remark, memberCount, smallHeadImgUrl, chatroomStatus, chatRoomOwner
-           FROM wx_group`
-        )
-        .all() as Array<{
-        groupid: string;
-        nickName: string;
-        remark: string;
-        memberCount: number | bigint;
-        smallHeadImgUrl: string;
-        chatroomStatus: number | bigint;
-        chatRoomOwner: string;
-      }>;
-      for (const g of gRows) {
-        if (g.groupid) {
-          groupsMap.set(g.groupid, {
-            ...g,
-            memberCount: toSafeNumber(g.memberCount),
-            chatroomStatus: toSafeNumber(g.chatroomStatus),
-          });
-        }
-      }
-    }
-
-    const groupMembersMap = new Map<string, Map<string, WxBackupGroupMemberRecord>>();
-    if (tables.has("wx_group_member")) {
-      const gmRows = xbDb
-        .prepare(
-          `SELECT groupid, member, nickname, displayName, smallHeadImgUrl, status, chatroomMemberFlag
-           FROM wx_group_member`
-        )
-        .all() as unknown as WxBackupGroupMemberRecord[];
-      for (const gm of gmRows) {
-        if (!gm.groupid || !gm.member) continue;
-        let byMember = groupMembersMap.get(gm.groupid);
-        if (!byMember) {
-          byMember = new Map<string, WxBackupGroupMemberRecord>();
-          groupMembersMap.set(gm.groupid, byMember);
-        }
-        byMember.set(gm.member, {
-          ...gm,
-          status: toSafeNumber(gm.status),
-          chatroomMemberFlag: toSafeNumber(gm.chatroomMemberFlag),
-        });
-      }
-    }
-
+    const { friendsMap, groupsMap, groupMembersMap } = loadXbContactsAndGroups(xbDb);
     const sessionRows = xbDb
       .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
       .all() as Array<{ session: string }>;
-    const sessionInputs: UpsertSessionInput[] = [];
-    for (const sr of sessionRows) {
-      const sessWxid = sr.session.trim();
-      if (!sessWxid || (filterSet && !filterSet.has(sessWxid))) continue;
-      const grp = groupsMap.get(sessWxid);
-      const fr = friendsMap.get(sessWxid);
-      const gmMap = groupMembersMap.get(sessWxid);
-      const hasGroupMeta = Boolean(grp) || Boolean(gmMap && gmMap.size > 0);
-      const classified = normalizeSessionClassification({
-        wxid: sessWxid,
-        isgroup: !isDefinitePersonalWxid(sessWxid) && (isGroupWxid(sessWxid) || hasGroupMeta),
-        contact_type: grp
-          ? grp.chatroomStatus === 1
-            ? CONTACT_TYPE.QUIT_GROUP
-            : CONTACT_TYPE.GROUP
-          : fr?.contact_type,
-        isquit: Boolean(grp?.chatroomStatus === 1),
-        alias: fr?.alias,
-        gender: fr?.sex || 0,
-        hasGroupMeta,
-      });
-      const isgroup = classified.isgroup;
-      const displayNick = formatSessionDisplayName({
-        talker: sessWxid,
-        rawNick: isgroup ? grp?.nickName || fr?.nickname : fr?.nickname,
-        matchedNickname: fr?.nickname,
-        matchedRemark: isgroup ? grp?.remark || fr?.remark : fr?.remark,
-        matchedWxid: sessWxid,
-        isgroup,
-      });
-      const members: StoredGroupMember[] | undefined =
-        isgroup && gmMap
-          ? [...gmMap.values()].map((gm) => ({
-            wxid: gm.member,
-            nickname: gm.nickname || gm.member,
-            display_name: gm.displayName || undefined,
-            head:
-              normalizeWxBackupMediaUrl(gm.smallHeadImgUrl, target.wxid) ||
-              gm.smallHeadImgUrl ||
-              undefined,
-            role: grp?.chatRoomOwner && grp.chatRoomOwner === gm.member ? "owner" : "member",
-          }))
-        : undefined;
-      const rawHead = isgroup ? grp?.smallHeadImgUrl || fr?.small_head : fr?.small_head;
-      const smallHead = normalizeWxBackupMediaUrl(rawHead, target.wxid) || (rawHead || "").trim();
-      const region = [fr?.country, fr?.provice, fr?.city].filter(Boolean).join(" ").trim();
-      sessionInputs.push({
-        wxid: sessWxid,
-        nickname: displayNick,
-        remark: (isgroup ? grp?.remark || fr?.remark : fr?.remark) || undefined,
-        small_head: smallHead || undefined,
-        alias: fr?.alias || undefined,
-        contact_type: classified.contact_type,
-        isgroup,
-        isquit: classified.isquit,
-        gender: fr?.sex || 0,
-        region: region || undefined,
-        gateway_member_count: isgroup ? grp?.memberCount || members?.length || 0 : 2,
-        members,
-      });
-    }
+    const distinctSessionIds = sessionRows.map((r) => r.session.trim()).filter(Boolean);
+    const sessionInputs = buildXbSessionInputs({
+      distinctChatSessions: distinctSessionIds,
+      targetWxid: target.wxid,
+      friendsMap,
+      groupsMap,
+      groupMembersMap,
+      filterSet,
+      includeDirectoryOnlyFriends: false,
+    });
     if (sessionInputs.length > 0) {
       accountDb.upsertSessions(sessionInputs);
     }
@@ -837,7 +690,7 @@ export async function trySyncFromSharedXb(opts: {
       addedBytes,
       estimatedSizeBytes: target.estimated_size_bytes,
       touchedSessionIds: [...touchedSessions],
-      xbSessionIds: sessionRows.map((r) => r.session.trim()).filter(Boolean),
+      xbSessionIds: distinctSessionIds,
       referencedMediaUrls,
     };
   } finally {

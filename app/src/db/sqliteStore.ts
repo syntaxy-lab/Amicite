@@ -2,12 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { SQLITE_BUSY_TIMEOUT_MS } from "../constants.js";
+import { readCookieSecretEnv } from "../core/config.js";
+import { SQLITE_BUSY_TIMEOUT_MS } from "../shared/constants.js";
 import { AccountDb, isSqliteBusyError } from "./accountDb.js";
 import {
   hashPassword,
+  hashPasswordAsync,
   safeAccountDbRelativePath,
   verifyPasswordHash,
+  verifyPasswordHashAsync,
   withTransaction,
 } from "./helpers.js";
 import {
@@ -330,6 +333,7 @@ export class SqliteStore {
     } else {
       accDb.setMetaEntries({ account_wxid: wxid });
     }
+    accDb.reconcileStarsWithIndex(this.getAllStarredByAccount(wxid));
     this.accountPool.set(wxid, accDb);
     return accDb;
   }
@@ -343,7 +347,7 @@ export class SqliteStore {
   }
 
   getCookieSecret(): string {
-    const envSecret = process.env.WX_COOKIE_SECRET?.trim();
+    const envSecret = readCookieSecretEnv();
     if (envSecret && envSecret.length >= 16) return envSecret;
 
     const existing = this.getKV("__cookie_secret__");
@@ -371,6 +375,15 @@ export class SqliteStore {
     return verifyPasswordHash(password, row.pwd_hash);
   }
 
+  async verifyPasswordAsync(wxid: string, password: string): Promise<boolean> {
+    if (!this.hasPassword(wxid)) return true;
+    const row = this.metaStmt("SELECT pwd_hash FROM account_passwords WHERE wxid = ?").get(wxid) as
+      | { pwd_hash: string }
+      | undefined;
+    if (!row) return true;
+    return verifyPasswordHashAsync(password, row.pwd_hash);
+  }
+
   setPassword(wxid: string, oldPassword: string, newPassword: string): void {
     if (!wxid) return;
     if (this.hasPassword(wxid) && !this.verifyPassword(wxid, oldPassword)) {
@@ -382,6 +395,21 @@ export class SqliteStore {
       this.metaStmt(
         "INSERT OR REPLACE INTO account_passwords (wxid, pwd_hash, updated_at) VALUES (?, ?, ?)"
       ).run(wxid, hashPassword(newPassword), Math.floor(Date.now() / 1000));
+    }
+  }
+
+  async setPasswordAsync(wxid: string, oldPassword: string, newPassword: string): Promise<void> {
+    if (!wxid) return;
+    if (this.hasPassword(wxid) && !(await this.verifyPasswordAsync(wxid, oldPassword))) {
+      throw new OldPasswordError();
+    }
+    if (newPassword === "") {
+      this.metaStmt("DELETE FROM account_passwords WHERE wxid = ?").run(wxid);
+    } else {
+      const hashed = await hashPasswordAsync(newPassword);
+      this.metaStmt(
+        "INSERT OR REPLACE INTO account_passwords (wxid, pwd_hash, updated_at) VALUES (?, ?, ?)"
+      ).run(wxid, hashed, Math.floor(Date.now() / 1000));
     }
   }
 
@@ -505,6 +533,13 @@ export class SqliteStore {
     accDb?.restoreStarsBatch(stars);
   }
 
+  reconcileAccountStars(wxid: string): number {
+    if (!wxid) return 0;
+    const accDb = this.findAccountDb(wxid);
+    if (!accDb) return 0;
+    return accDb.reconcileStarsWithIndex(this.getAllStarredByAccount(wxid));
+  }
+
   setUserStatus(wxid: string, status: number): boolean {
     const res = this.metaStmt("UPDATE accounts SET status = ? WHERE wxid = ?").run(status, wxid);
     return Number(res.changes) > 0;
@@ -612,16 +647,28 @@ export class SqliteStore {
     this.metaStmt(
       "DELETE FROM stars_index WHERE account_wxid = ? AND sess_wxid = ? AND msg_id = ?"
     ).run(wxid, sessWxid, msgId);
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      db.setMessageStarred(sessWxid, msgId, false);
+    }
   }
 
   clearSessionStars(wxid: string, sessWxid: string): void {
     this.metaStmt(
       "DELETE FROM stars_index WHERE account_wxid = ? AND sess_wxid = ?"
     ).run(wxid, sessWxid);
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      db.clearSessionStars(sessWxid);
+    }
   }
 
   clearAccountStars(wxid: string): void {
     this.metaStmt("DELETE FROM stars_index WHERE account_wxid = ?").run(wxid);
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      db.clearAllStars();
+    }
   }
 
   getHealthStats(mediaCacheDir?: string, knownMediaCacheBytes?: number): DbHealthInfo {

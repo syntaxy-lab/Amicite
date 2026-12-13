@@ -40,8 +40,12 @@ export interface StoredSession {
 }
 
 export interface UpsertSessionInput extends StoredSession {
-  gateway_msg_total?: number;
+  gateway_total?: number;
+  gateway_size_bytes?: number;
   gateway_last_time?: number;
+  gateway_first_time?: number;
+  gateway_display_content?: string;
+  gateway_last_msg_type?: number;
   gateway_member_count?: number;
 }
 

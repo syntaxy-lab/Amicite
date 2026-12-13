@@ -1,6 +1,6 @@
-import crypto from "node:crypto";
 import { Readable } from "node:stream";
-import type { AppConfig } from "../config.js";
+import type { AppConfig } from "../core/config.js";
+import type { AccountDb } from "../db/accountDb.js";
 import {
   formatDateTimeCN,
   formatDateYMD,
@@ -8,7 +8,6 @@ import {
   isGroupWxid,
   messageTypeLabel,
 } from "../db/helpers.js";
-import type { AccountDb } from "../db/accountDb.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type {
   BackupHistoryItem,
@@ -25,50 +24,13 @@ import {
 
 export type { ExportOptions };
 
-export interface SelectableSessionItem {
-  wxid: string;
-  nickname: string;
-  remark?: string;
-  small_head?: string;
-  alias?: string;
-  contact_type: number;
-  isgroup: boolean;
-  total: number;
-  size_bytes: number;
-  estimated_size: number;
-  last_time: number;
-  display_content: string;
-  already_backed_up: boolean;
-  backed_up_count: number;
-  pinned?: boolean;
-}
-
-export interface SelectiveBackupRequest {
-  wxid: string;
-  sessionIds?: string[];
-  mode?: "full" | "incremental" | "selective";
-  mediaTypes?: string[];
-  dateStart?: string;
-  dateEnd?: string;
-}
-
-export interface BackupJobState {
-  wxid: string;
-  status: number; // 0=idle/done, 1=running, 2=completed, 3=cancelled
-  proc: number;
-  msg: string;
-  session_count: number;
-  message_count: number;
-  added_messages: number;
-  size_bytes: number;
-  updated_at: number;
-}
-
-
+/**
+ * 归档查询与流式导出应用服务：
+ * 专注提供只读会话/消息/通讯录/多媒体/统计检索、消息删除/收藏切换与流式多格式导出（状态协调已统一收口至 BackupCoordinator）。
+ */
 export class BackupService {
   private readonly cfg: AppConfig;
   private readonly store: SqliteStore;
-  private readonly jobs = new Map<string, BackupJobState>();
 
   constructor(cfg: AppConfig, store: SqliteStore) {
     this.cfg = cfg;
@@ -91,7 +53,6 @@ export class BackupService {
   } {
     const db = this.store.findAccountDb(wxid);
     const summary = db?.getSummary();
-    const job = this.jobs.get(wxid);
     const sessCount = summary?.sessions_count ?? 0;
     const msgCount = summary?.messages_count ?? 0;
     return {
@@ -100,126 +61,10 @@ export class BackupService {
       last_size: summary?.last_size ?? 0,
       backup_sessions_count: sessCount,
       backup_messages_count: msgCount,
-      backup_status: job && job.status === 1 ? 1 : 0,
-      backup_proc: job?.proc ?? 0,
-      backup_msg: job?.msg ?? "",
+      backup_status: 0,
+      backup_proc: 0,
+      backup_msg: "",
     };
-  }
-
-  async listSelectableSessions(wxid: string): Promise<SelectableSessionItem[]> {
-    const db = this.store.findAccountDb(wxid);
-    if (!db) return [];
-    const { sess } = db.querySessionList({ page: 1, size: 1000, sort: "recent" });
-    return sess.map((s) => ({
-      wxid: s.wxid,
-      nickname: s.nickname,
-      remark: s.remark,
-      small_head: s.small_head,
-      alias: s.alias,
-      contact_type: s.contact_type,
-      isgroup: s.isgroup,
-      total: s.total,
-      size_bytes: s.size_bytes,
-      estimated_size: s.size_bytes,
-      last_time: s.end_time,
-      display_content: s.display_content,
-      already_backed_up: true,
-      backed_up_count: s.total,
-      pinned: s.pinned,
-    }));
-  }
-
-  async executeBackup(req: SelectiveBackupRequest): Promise<{
-    backup: BackupHistoryItem;
-    total_sessions: number;
-    total_messages: number;
-    total_size: number;
-  }> {
-    const { wxid } = req;
-    const mode = req.mode ?? (req.sessionIds && req.sessionIds.length > 0 ? "selective" : "full");
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    const db = this.store.openAccountDb(wxid);
-    const { sessionIds: backedSessionIds, totalMessages: matchedMessagesInRun } =
-      db.summarizeFilteredBackup({
-        sessionIds: req.sessionIds,
-        mediaTypes: req.mediaTypes,
-        dateStart: req.dateStart,
-        dateEnd: req.dateEnd,
-      });
-
-    const summary = db.getSummary();
-    const historyItem: BackupHistoryItem = {
-      id: `bak_${crypto.randomBytes(4).toString("hex")}`,
-      time: nowSec,
-      mode,
-      session_ids: backedSessionIds,
-      session_count: backedSessionIds.length,
-      message_count: matchedMessagesInRun,
-      added_messages: 0,
-      size_bytes: summary.last_size,
-      media_types: Array.isArray(req.mediaTypes)
-        ? req.mediaTypes
-        : ["text", "image", "video", "voice", "file", "link", "location", "other"],
-      date_start: req.dateStart || undefined,
-      date_end: req.dateEnd || undefined,
-      status: "completed",
-    };
-
-    db.addBackupHistory(historyItem);
-
-    this.jobs.set(wxid, {
-      wxid,
-      status: 2,
-      proc: 1,
-      msg: `已完成 ${backedSessionIds.length} 个会话整理`,
-      session_count: backedSessionIds.length,
-      message_count: matchedMessagesInRun,
-      added_messages: 0,
-      size_bytes: summary.last_size,
-      updated_at: nowSec,
-    });
-
-    return {
-      backup: historyItem,
-      total_sessions: summary.sessions_count,
-      total_messages: summary.messages_count,
-      total_size: summary.last_size,
-    };
-  }
-
-  getBackupStatus(wxid: string): BackupJobState {
-    const existing = this.jobs.get(wxid);
-    if (existing) return existing;
-    const summary = this.getAccountSummary(wxid);
-    return {
-      wxid,
-      status: 0,
-      proc: summary.have_chat ? 1 : 0,
-      msg: summary.have_chat ? "备份就绪" : "尚未执行备份",
-      session_count: summary.backup_sessions_count,
-      message_count: summary.backup_messages_count,
-      added_messages: 0,
-      size_bytes: summary.last_size,
-      updated_at: summary.last_time,
-    };
-  }
-
-  cancelBackup(wxid: string): BackupJobState {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const state: BackupJobState = {
-      wxid,
-      status: 3,
-      proc: 0,
-      msg: "备份任务已取消",
-      session_count: 0,
-      message_count: 0,
-      added_messages: 0,
-      size_bytes: 0,
-      updated_at: nowSec,
-    };
-    this.jobs.set(wxid, state);
-    return state;
   }
 
   getBackupHistory(wxid: string): BackupHistoryItem[] {
@@ -234,13 +79,12 @@ export class BackupService {
     if (!db) return { total: 0, sess: [] };
 
     const res = db.querySessionList(opts);
-    // 一次聚合查询合并 stars_index 中的实时收藏数，避免 N+1 查询
     const starredMap = this.store.getStarredCountsByAccount(wxid);
     return {
       total: res.total,
       sess: res.sess.map((s) => ({
         ...s,
-        starred_count: Math.max(s.starred_count, starredMap.get(s.wxid) ?? 0),
+        starred_count: starredMap.get(s.wxid) ?? s.starred_count,
       })),
     };
   }
@@ -318,9 +162,9 @@ export class BackupService {
 
     const res = db.queryMessages(sessWxid, opts);
     const starSet = this.store.getStarredSet(wxid, sessWxid);
-    if (starSet.size > 0) {
-      res.chats = res.chats.map((m) => (starSet.has(m.id) ? { ...m, starred: true } : m));
-    }
+    res.chats = res.chats.map((m) =>
+      starSet.has(m.id) ? { ...m, starred: true } : m.starred ? { ...m, starred: undefined } : m
+    );
     return {
       ...res,
       ...(dates !== undefined ? { dates } : {}),
@@ -574,20 +418,5 @@ export class BackupService {
       session_count: sessions.length,
       message_count: totalMessages,
     };
-  }
-
-  async generateExport(opts: ExportOptions): Promise<{
-    filename: string;
-    contentType: string;
-    content: string;
-    session_count: number;
-    message_count: number;
-  }> {
-    const { stream, ...meta } = await this.generateExportStream(opts);
-    const chunks: string[] = [];
-    for await (const chunk of stream) {
-      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
-    }
-    return { ...meta, content: chunks.join("") };
   }
 }

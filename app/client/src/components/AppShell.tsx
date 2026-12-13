@@ -137,7 +137,11 @@ export function AppShell({
   }, [activeTab, isInChat]);
 
   return (
-    <SidebarProvider defaultOpen disableMobileSheet>
+    <SidebarProvider
+      defaultOpen
+      disableMobileSheet
+      className="h-dvh min-h-0 overflow-hidden"
+    >
       <Sidebar variant="sidebar" collapsible="icon">
         <SidebarHeader className="h-14 shrink-0 justify-center border-b px-4 py-0 group-data-[collapsible=icon]:px-2">
           <div
@@ -251,8 +255,8 @@ export function AppShell({
         <SidebarRail />
       </Sidebar>
 
-      <SidebarInset className="h-dvh min-w-0 overflow-clip">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-4 sm:px-6 backdrop-blur-md">
+      <SidebarInset className="h-dvh min-h-0 min-w-0 overflow-hidden">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-4 sm:px-6 backdrop-blur-md">
           <div className="flex items-center gap-2.5 min-w-0">
             <SidebarTrigger className="-ml-1.5 hidden md:inline-flex" />
             <Separator orientation="vertical" className="hidden h-4 md:block" />
@@ -395,7 +399,7 @@ export function AppShell({
           <div
             className={
               isInChat
-                ? "flex flex-1 min-h-0 flex-col overflow-clip px-4 py-4 sm:px-6 sm:py-5"
+                ? "flex flex-1 min-h-0 flex-col overflow-hidden px-4 py-4 sm:px-6 sm:py-5"
                 : "hidden"
             }
           >

@@ -14,7 +14,7 @@ export interface AccountAliasDirectoryPort {
   resolveCanonicalWxid(wxid: string): string;
   findCanonicalByAlias(alias: string): User | null | undefined;
   getUser(wxid: string): User | null | undefined;
-  mergeAccountInto(sourceWxid: string, targetWxid: string): void;
+  mergeAccountInto(sourceWxid: string, targetWxid: string): boolean;
   linkAccountAlias(remoteWxid: string, canonicalWxid: string, alias?: string): void;
   getRemoteAliasesForCanonical(canonicalWxid: string): string[];
 }
@@ -55,7 +55,7 @@ export interface AccountIngestPort extends AccountSummaryPort {
     messages: StoredMessage[],
     opts?: { repairMediaAndMeta?: boolean | "media_only" }
   ): number;
-  setMetaEntries(entries: Record<string, string>): void;
+  setMetaEntries(entries: Record<string, string | undefined>): void;
   addBackupHistory(item: BackupHistoryItem): void;
 }
 

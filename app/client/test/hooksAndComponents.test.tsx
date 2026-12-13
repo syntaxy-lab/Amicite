@@ -791,6 +791,20 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       assert.ok(sidebarEl);
       assert.equal(sidebarEl.getAttribute("data-state"), "expanded");
 
+      const headerEl = document.querySelector("header");
+      assert.ok(headerEl);
+      assert.ok(headerEl.className.includes("sticky"));
+      assert.ok(headerEl.className.includes("top-0"));
+      const insetEl = document.querySelector('[data-slot="sidebar-inset"]');
+      assert.ok(insetEl);
+      assert.ok(insetEl.className.includes("min-h-0"));
+      assert.ok(insetEl.className.includes("h-dvh"));
+      assert.ok(insetEl.className.includes("overflow-hidden"));
+      const wrapperEl = document.querySelector('[data-slot="sidebar-wrapper"]');
+      assert.ok(wrapperEl);
+      assert.ok(wrapperEl.className.includes("h-dvh"));
+      assert.ok(wrapperEl.className.includes("overflow-hidden"));
+
       const desktopTrigger = document.querySelector('[data-sidebar="trigger"]') as HTMLElement | null;
       assert.ok(desktopTrigger);
       fireEvent.click(desktopTrigger);

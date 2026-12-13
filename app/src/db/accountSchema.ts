@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { CONTACT_TYPE, MSG_TYPE, RAW_XML_MESSAGE_RE } from "../constants.js";
+import { CONTACT_TYPE, MSG_TYPE, RAW_XML_MESSAGE_RE } from "../shared/constants.js";
 import {
   buildSearchText,
   definitePersonalWxidSql,

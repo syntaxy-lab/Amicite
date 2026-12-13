@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { formatDateYMD, isDefinitePersonalWxid, isGroupWxid } from "../db/helpers.js";
 import type { BackupHistoryItem } from "../db/types.js";
 import type { AppEventBus } from "../events/eventBus.js";
-import { appLogStore } from "../logger.js";
 import type { AccountSessionManager } from "../session/accountSessionManager.js";
 import { ProtocolNotLoggedInError } from "../transport/resilientHttpClient.js";
 import type {

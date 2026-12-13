@@ -1,4 +1,4 @@
-import { BJT_OFFSET_SECONDS, MSG_TYPE } from "../constants.js";
+import { BJT_OFFSET_SECONDS, MSG_TYPE } from "../shared/constants.js";
 import {
   buildStatsWhere,
   queryAccountAnalytics,

@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AppConfig } from "../config.js";
+import type { AppConfig } from "../core/config.js";
+import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
-import { appLogStore } from "../logger.js";
 import type { MediaServer } from "../media/mediaServer.js";
 import { openWxBackupDbReadOnly } from "../xb-parser/xbScanner.js";
 import { normalizeWxBackupTimestamp, sqliteCursorValue, toSafeNumber } from "../xb-parser/xbTypes.js";

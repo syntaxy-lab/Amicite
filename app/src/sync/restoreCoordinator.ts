@@ -1,9 +1,9 @@
-import type { TaskStatusCode } from "../constants.js";
+import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { StoredMessage } from "../db/types.js";
 import type { AppEventBus } from "../events/eventBus.js";
-import { appLogStore } from "../logger.js";
 import type { AccountSessionManager } from "../session/accountSessionManager.js";
+import type { TaskStatusCode } from "../shared/constants.js";
 import type { WeChatTransportDriver } from "../transport/types.js";
 import { EmaThroughputEstimator } from "./emaEstimator.js";
 
@@ -186,13 +186,19 @@ export class RestoreCoordinator {
         const flush = async () => {
           if (batch.length === 0) return;
           if (controller.signal.aborted) throw new DOMException("Restore cancelled", "AbortError");
+          const currentBatchLen = batch.length;
           const res = await this.driver.pushRestoreBatch(
             wxid,
             { wxid: s.wxid, nickname: s.remark || s.nickname, isgroup: s.isgroup },
             batch,
             controller.signal
           );
-          sentMsgs += res.accepted || batch.length;
+          if (!Number.isFinite(res.accepted) || res.accepted <= 0) {
+            throw new Error(
+              `协议端未能确认接收会话「${s.remark || s.nickname}」的回传消息分片 (${currentBatchLen} 条)`
+            );
+          }
+          sentMsgs += res.accepted;
           bytesSent += res.bytesSent;
           batch = [];
 

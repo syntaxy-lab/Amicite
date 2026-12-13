@@ -5,8 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
-import { BackupService } from "../src/backup/service.js";
-import type { AppConfig } from "../src/config.js";
+import { runLocalOrganize } from "../src/sync/backupSyncRunner.js";
 import { computeLongestStreak, extractKeywordsFromTexts } from "../src/db/accountAnalytics.js";
 import { isSqliteBusyError } from "../src/db/accountDb.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
@@ -257,22 +256,11 @@ describe("Analytics single-pass scanner, Min-Heap Top-K & streak calculation", (
   });
 });
 
-describe("AccountDb.summarizeFilteredBackup & BackupService.executeBackup", () => {
+describe("AccountDb.summarizeFilteredBackup & runLocalOrganize", () => {
   it("aggregates matching sessions and messages via SQL GROUP BY across filters", async () => {
     const root = makeTempDir("amicite-backup-sql-");
     const dataDir = path.join(root, "data");
     fs.mkdirSync(dataDir, { recursive: true });
-
-    const cfg: AppConfig = {
-      addr: "127.0.0.1:0",
-      host: "127.0.0.1",
-      port: 0,
-      webDir: path.join(root, "web"),
-      dataDir,
-      version: "1.0.0",
-      mediaCacheDir: path.join(dataDir, "media_cache"),
-      mediaCacheMaxMb: 64,
-    };
 
     const store = SqliteStore.open(dataDir);
     try {
@@ -339,13 +327,16 @@ describe("AccountDb.summarizeFilteredBackup & BackupService.executeBackup", () =
         totalMessages: 0,
       });
 
-      const backupSvc = new BackupService(cfg, store);
-      const runRes = await backupSvc.executeBackup({
-        wxid,
-        sessionIds: ["sess_a"],
-        mediaTypes: ["text"],
-        mode: "selective",
-      });
+      const runRes = await runLocalOrganize(
+        { store, emitProgress: () => undefined },
+        {
+          wxid,
+          sessionIds: ["sess_a"],
+          mediaTypes: ["text"],
+          mode: "selective",
+        },
+        "selective"
+      );
       assert.equal(runRes.backup.message_count, 1);
       assert.deepEqual(runRes.backup.session_ids, ["sess_a"]);
     } finally {

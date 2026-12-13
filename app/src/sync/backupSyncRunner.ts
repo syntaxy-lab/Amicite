@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
+import { appLogStore } from "../core/logger.js";
 import { estimateMessageSize, parseDateEnd, parseDateStart } from "../db/helpers.js";
 import type { BackupHistoryItem } from "../db/types.js";
-import { appLogStore } from "../logger.js";
 import { ProtocolNotLoggedInError } from "../transport/resilientHttpClient.js";
 import type {
   RemoteBackupStatus,

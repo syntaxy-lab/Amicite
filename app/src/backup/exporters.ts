@@ -1,5 +1,5 @@
-import { BRAND_EN, BRAND_LOGO_SVG, BRAND_NAME, getBrandLogoDataUri } from "../brand.js";
 import type { AccountDb } from "../db/accountDb.js";
+import { BRAND_EN, BRAND_LOGO_SVG, BRAND_NAME, getBrandLogoDataUri } from "../shared/brand.js";
 import {
   formatDateTimeCN,
   formatDateYMD,

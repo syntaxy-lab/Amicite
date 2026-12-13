@@ -1,4 +1,4 @@
-import { CONTACT_TYPE } from "../constants.js";
+import { CONTACT_TYPE } from "../shared/constants.js";
 import type { AccountRepoContext } from "./accountRepoContext.js";
 import { MSG_AFTER_INSERT_TRIGGER_SQL } from "./accountSchema.js";
 import {

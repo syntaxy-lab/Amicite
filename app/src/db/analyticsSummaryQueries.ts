@@ -1,5 +1,5 @@
 import type { SQLInputValue, StatementSync } from "node:sqlite";
-import { CONTACT_TYPE, MSG_TYPE } from "../constants.js";
+import { CONTACT_TYPE, MSG_TYPE } from "../shared/constants.js";
 import { computeLongestStreak, extractKeywordsFromTexts } from "./analyticsKeywords.js";
 import { isOfficialAccountSession, isWecomWxid, officialSessionSql } from "./helpers.js";
 import type { MediaCategory } from "./types.js";
