@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { api, formatBytes } from "@/lib/api";
-import { API_CODE } from "@/lib/constants";
+import { API_CODE, STORAGE_CACHE_CLEANED_EVENT } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
 import type { RedundantImportedDir, StorageTempCacheCleanupResponse } from "@/types/amicite";
 
@@ -63,6 +63,9 @@ export function RedundantDirsCleanupDialog({
         );
       }
       onOpenChange(false);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(STORAGE_CACHE_CLEANED_EVENT));
+      }
       await onCompleted?.(res);
     } catch (err) {
       toast.error(getErrorMessage(err, "清理已导入原目录失败"));

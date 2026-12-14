@@ -775,6 +775,26 @@ async function targetHasMatchingFile(
   return false;
 }
 
+async function isMediaRelReferenced(
+  refKeys: Set<string>,
+  rawWxid: string,
+  canonicalWxid: string,
+  relFromAccount: string
+): Promise<boolean> {
+  const cleanRel = relFromAccount.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (refKeys.has(cleanRel)) return true;
+  if (rawWxid && (refKeys.has(`${rawWxid}/${cleanRel}`) || refKeys.has(`WeChatFiles/${rawWxid}/${cleanRel}`))) {
+    return true;
+  }
+  if (
+    canonicalWxid &&
+    (refKeys.has(`${canonicalWxid}/${cleanRel}`) || refKeys.has(`WeChatFiles/${canonicalWxid}/${cleanRel}`))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function evaluateRedundantSourceDir(params: {
   cfg: AppConfig;
   store: SqliteStore;
@@ -783,6 +803,7 @@ async function evaluateRedundantSourceDir(params: {
   xbPath?: string | null;
   protectedRoots: Set<string>;
   liveAccountWeChatFilesDirs: Set<string>;
+  getReferencedKeys?: () => Promise<Set<string>>;
 }): Promise<{ status: "redundant"; item: RedundantImportedDir } | { status: "unsynced_xb"; wxid: string } | { status: "skip" }> {
   const realDir = safeRealpathSync(params.dirPath);
   if (params.protectedRoots.has(realDir) || params.liveAccountWeChatFilesDirs.has(realDir)) {
@@ -880,7 +901,7 @@ async function evaluateRedundantSourceDir(params: {
           }
         })
       );
-      const verifyTargetChecks: Array<Promise<boolean>> = [];
+      const verifyTargetChecks: Array<{ rel: string; promise: Promise<boolean> }> = [];
       for (let j = 0; j < batch.length; j += 1) {
         const st = stats[j];
         if (!st) continue;
@@ -900,13 +921,26 @@ async function evaluateRedundantSourceDir(params: {
           !isXbOrSidecar;
         if (isInBucketMedia) {
           mediaFilesChecked += 1;
-          verifyTargetChecks.push(targetHasMatchingFile(targetAccountDirs, item.rel, st.size));
+          verifyTargetChecks.push({
+            rel: item.rel,
+            promise: targetHasMatchingFile(targetAccountDirs, item.rel, st.size),
+          });
         }
       }
       if (verifyTargetChecks.length > 0) {
-        const results = await Promise.all(verifyTargetChecks);
-        if (results.some((ok) => !ok)) {
-          return { status: "skip" };
+        const results = await Promise.all(verifyTargetChecks.map((c) => c.promise));
+        for (let k = 0; k < results.length; k += 1) {
+          if (results[k]) continue;
+          const missingRel = verifyTargetChecks[k]!.rel;
+          // BackupFiles 与无 .xb 兜底副本严格要求目标文件完整存在；
+          // 已完整导入 .xb 的原目录若仅残留未被任何数据库消息引用的 MigrationFiles 碎片，仍允许整体标记清理。
+          if (!hasXb || !missingRel.startsWith("MigrationFiles/") || !params.getReferencedKeys) {
+            return { status: "skip" };
+          }
+          const refKeys = await params.getReferencedKeys();
+          if (await isMediaRelReferenced(refKeys, rawWxid, canonicalWxid, missingRel)) {
+            return { status: "skip" };
+          }
         }
       }
       if (fileCount % 512 < STAT_BATCH_SIZE) {
@@ -962,6 +996,13 @@ async function scanAllCleanupTargets(
     item: MigrationCandidate;
     safeToClean: boolean;
   }> = [];
+  let cachedRefKeysPromise: Promise<Set<string>> | null = null;
+  const getReferencedKeys = () => {
+    if (!cachedRefKeysPromise) {
+      cachedRefKeysPromise = collectAllReferencedMediaKeysAsync(store);
+    }
+    return cachedRefKeysPromise;
+  };
   const detectedByRoot = new Map<
     string,
     {
@@ -1009,6 +1050,7 @@ async function scanAllCleanupTargets(
         xbPath: direct.xbPath,
         protectedRoots,
         liveAccountWeChatFilesDirs,
+        getReferencedKeys,
       });
       if (evalRes.status === "unsynced_xb") {
         rootAcc.has_unsynced_xb = true;
@@ -1040,6 +1082,7 @@ async function scanAllCleanupTargets(
           xbPath: directXb,
           protectedRoots,
           liveAccountWeChatFilesDirs,
+          getReferencedKeys,
         });
         if (evalRes.status === "redundant") {
           seenRedundantPaths.add(evalRes.item.path);
@@ -1140,7 +1183,7 @@ async function scanAllCleanupTargets(
   }
 
   if (pendingMigrationCandidates.length > 0) {
-    const referencedKeys = await collectAllReferencedMediaKeysAsync(store);
+    const referencedKeys = await getReferencedKeys();
     for (let i = 0; i < pendingMigrationCandidates.length; i += 1) {
       const { root, item, safeToClean } = pendingMigrationCandidates[i]!;
       if (i > 0 && i % 5000 === 0) {
@@ -1207,6 +1250,7 @@ async function scanAllCleanupTargets(
       xbPath: rec.xb_path,
       protectedRoots,
       liveAccountWeChatFilesDirs,
+      getReferencedKeys,
     });
     if (evalRes.status === "redundant" && !seenRedundantPaths.has(evalRes.item.path)) {
       seenRedundantPaths.add(evalRes.item.path);

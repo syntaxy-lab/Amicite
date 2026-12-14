@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -79,6 +79,7 @@ interface WxBackupMigrateTabProps {
   migrateResult: WxBackupImportResponse | null;
   redundantSourceDirs?: RedundantImportedDir[];
   checkingRedundantSources?: boolean;
+  autoPromptCleanupNonce?: number;
   onFolderPathChange: (value: string) => void;
   onOpenFolderPicker: () => void;
   onScanFolder: () => void;
@@ -110,6 +111,7 @@ export function WxBackupMigrateTab({
   migrateResult,
   redundantSourceDirs = [],
   checkingRedundantSources = false,
+  autoPromptCleanupNonce = 0,
   onFolderPathChange,
   onOpenFolderPicker,
   onScanFolder,
@@ -119,6 +121,12 @@ export function WxBackupMigrateTab({
   onRedundantSourcesCleaned,
 }: WxBackupMigrateTabProps) {
   const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
+
+  useEffect(() => {
+    if (autoPromptCleanupNonce > 0 && redundantSourceDirs.length > 0) {
+      setCleanupDialogOpen(true);
+    }
+  }, [autoPromptCleanupNonce, redundantSourceDirs.length]);
 
   const redundantBanner =
     redundantSourceDirs.length > 0 ? (

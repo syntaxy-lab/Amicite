@@ -1225,12 +1225,46 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       });
       assert.equal(cachedBefore.has_unsynced_xb, false);
       assert.equal(cachedBefore.aborted_unreferenced_bytes, 2048);
-      assert.equal(
+      // Unreferenced MigrationFiles orphans must NOT block recognizing the verified .xb source dir as redundant
+      assert.ok(
         (cachedBefore.redundant_imported_dirs ?? []).some(
+          (d) => d.path === fs.realpathSync(orphanSrcDir)
+        )
+      );
+      // Conversely, a DB-referenced MigrationFiles file missing from target MUST still block redundant marking
+      const orphanMissingRefFile = path.join(
+        orphanSrcDir,
+        "MigrationFiles",
+        "android_o",
+        "media",
+        "h4",
+        "missing_ref.jpg"
+      );
+      fs.writeFileSync(orphanMissingRefFile, Buffer.alloc(1024, 6));
+      store.openAccountDb(orphanWxid).upsertMessagesBatch(orphanWxid, "peer_o", [
+        {
+          id: "m_orphan_ref",
+          msg_type: 3,
+          create_time: 1700000700,
+          speak: "peer_o",
+          content: "[图片]",
+          media_url: "MigrationFiles/android_o/media/h4/missing_ref.jpg",
+        },
+      ]);
+      const blockedReport = await inspectStorageTempCache({
+        cfg: localCfg,
+        store,
+        mediaServer,
+        force: true,
+      });
+      assert.equal(
+        (blockedReport.redundant_imported_dirs ?? []).some(
           (d) => d.path === fs.realpathSync(orphanSrcDir)
         ),
         false
       );
+      fs.rmSync(orphanMissingRefFile, { force: true });
+      await inspectStorageTempCache({ cfg: localCfg, store, mediaServer, force: true });
       const afterUnrefClean = await executeDeepTempCacheCleanup({
         cfg: localCfg,
         store,

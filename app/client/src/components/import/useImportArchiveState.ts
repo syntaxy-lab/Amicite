@@ -53,31 +53,38 @@ export function useImportArchiveState({
   const [cancellingWxids, setCancellingWxids] = useState<Record<string, boolean>>({});
   const [redundantSourceDirs, setRedundantSourceDirs] = useState<RedundantImportedDir[]>([]);
   const [checkingRedundantSources, setCheckingRedundantSources] = useState(false);
+  const [autoPromptCleanupNonce, setAutoPromptCleanupNonce] = useState(0);
   const notifiedWxBackupCompletionRef = useRef(false);
 
-  const refreshRedundantSourcesForPath = useCallback(async (basePath?: string) => {
-    const cleanBase = (basePath ?? "").trim().replace(/\/+$/, "");
-    setCheckingRedundantSources(true);
-    try {
-      const res = await api.getTempCacheStats({ force: true });
-      if (res.code === 1 && Array.isArray(res.redundant_imported_dirs)) {
-        const matched = res.redundant_imported_dirs.filter((d) => {
-          if (!cleanBase) return true;
-          const dp = d.path.replace(/\/+$/, "");
-          return (
-            dp === cleanBase ||
-            dp.startsWith(`${cleanBase}/`) ||
-            cleanBase.startsWith(`${dp}/`)
-          );
-        });
-        setRedundantSourceDirs(matched);
+  const refreshRedundantSourcesForPath = useCallback(
+    async (basePath?: string, opts?: { autoPrompt?: boolean }) => {
+      const cleanBase = (basePath ?? "").trim().replace(/\/+$/, "");
+      setCheckingRedundantSources(true);
+      try {
+        const res = await api.getTempCacheStats({ force: true });
+        if (res.code === 1 && Array.isArray(res.redundant_imported_dirs)) {
+          const matched = res.redundant_imported_dirs.filter((d) => {
+            if (!cleanBase) return true;
+            const dp = d.path.replace(/\/+$/, "");
+            return (
+              dp === cleanBase ||
+              dp.startsWith(`${cleanBase}/`) ||
+              cleanBase.startsWith(`${dp}/`)
+            );
+          });
+          setRedundantSourceDirs(matched);
+          if (opts?.autoPrompt && matched.length > 0) {
+            setAutoPromptCleanupNonce((n) => n + 1);
+          }
+        }
+      } catch {
+        // ignore if temp cache check is unavailable in isolated test mocks
+      } finally {
+        setCheckingRedundantSources(false);
       }
-    } catch {
-      // ignore if temp cache check is unavailable in isolated test mocks
-    } finally {
-      setCheckingRedundantSources(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   // ---- Tab 2: 兰言迁移包 / .db ----
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -253,7 +260,9 @@ export function useImportArchiveState({
     ) {
       notifiedWxBackupCompletionRef.current = true;
       if (mediaMode === "copy") {
-        void refreshRedundantSourcesForPath((scannedPath || folderPath).trim());
+        void refreshRedundantSourcesForPath((scannedPath || folderPath).trim(), {
+          autoPrompt: true,
+        });
       }
       void Promise.resolve(onImported());
     }
@@ -408,6 +417,7 @@ export function useImportArchiveState({
     setCancellingWxids({});
     setRedundantSourceDirs([]);
     setCheckingRedundantSources(false);
+    setAutoPromptCleanupNonce(0);
     notifiedWxBackupCompletionRef.current = false;
 
     setSelectedFile(null);
@@ -584,7 +594,7 @@ export function useImportArchiveState({
         `已迁移 ${migratedAccounts.length} 个账号，新增 ${(res.total_added_messages ?? 0).toLocaleString()} 条消息`
       );
       if (mediaMode === "copy") {
-        void refreshRedundantSourcesForPath(target);
+        void refreshRedundantSourcesForPath(target, { autoPrompt: true });
       }
       await Promise.resolve(onImported());
     } catch (err) {
@@ -734,6 +744,7 @@ export function useImportArchiveState({
     cancellingWxids,
     redundantSourceDirs,
     checkingRedundantSources,
+    autoPromptCleanupNonce,
     selectedFile,
     dragOver,
     setDragOver,

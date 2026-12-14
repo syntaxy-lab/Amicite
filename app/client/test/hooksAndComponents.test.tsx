@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { MessageBubble } from "@/components/MessageBubble";
 import { AppShell } from "@/components/AppShell";
+import { AppGlobalDialogs } from "@/components/AppGlobalDialogs";
 import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
 import { SelectiveBackupDialog } from "@/components/SelectiveBackupDialog";
 import { ChatDateCalendar } from "@/components/chat/ChatDatePicker";
@@ -31,6 +32,7 @@ import {
   MSG_TYPE,
   NEED_PWD_EVENT,
   TASK_STATUS,
+  WXBACKUP_IMPORT_COMPLETED_EVENT,
 } from "@/lib/constants";
 import { getPlayableVoiceUrl, stopVoicePlayback, toggleVoicePlayback } from "@/lib/voicePlayer";
 import type { ArchiveImportProgressEvent, ChatMessage, ChatSession, WxAccount } from "@/types/amicite";
@@ -2359,6 +2361,90 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       });
     } finally {
       api.scanWxBackupFolder = origScan;
+      api.getTempCacheStats = origGetTempCacheStats;
+    }
+  });
+
+  it("AppGlobalDialogs automatically opens RedundantDirsCleanupDialog when background wxbackup import completes", async () => {
+    const origGetTempCacheStats = api.getTempCacheStats;
+    api.getTempCacheStats = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      disk_free_bytes: 500 * 1024 ** 3,
+      disk_total_bytes: 1024 ** 4,
+      disk_low_space: false,
+      has_unsynced_xb: false,
+      cleanable_unreferenced_bytes: 0,
+      redundant_imported_bytes: 30 * 1024 ** 3,
+      redundant_disk_freeable_bytes: 30 * 1024 ** 3,
+      redundant_imported_dirs: [
+        {
+          path: "/protocol-shares/data/WeChatFiles/wxid_wpmp5zoekljn22",
+          wxid: "canon_1",
+          raw_wxid: "wxid_wpmp5zoekljn22",
+          kind: "imported_wxbackup",
+          logical_bytes: 30 * 1024 ** 3,
+          disk_freeable_bytes: 30 * 1024 ** 3,
+          file_count: 55628,
+          has_xb: true,
+          has_search_index: false,
+          all_hardlinked: false,
+        },
+      ],
+      encrypted_temp_bytes: 0,
+      encrypted_temp_files: 0,
+      aborted_unreferenced_bytes: 0,
+      aborted_unreferenced_files: 0,
+      update_staging_bytes: 0,
+      media_cache_bytes: 0,
+      reclaimable_bytes: 0,
+      scanned_roots: ["/protocol-shares"],
+      detected_dirs: [],
+    });
+
+    try {
+      const { getByText } = render(
+        <TooltipProvider>
+          <AppGlobalDialogs
+            accounts={[]}
+            deviceName="FNOS"
+            loginOpen={false}
+            loginTarget={null}
+            pwdDialog={{ open: false, account: null, purpose: "chat" }}
+            resolvedBackupTarget={null}
+            restoreTarget={null}
+            importDialogOpen={false}
+            resolvedDeleteTarget={null}
+            onLoginOpenChange={() => undefined}
+            onDeviceNameChange={() => undefined}
+            onOpenImportDialog={() => undefined}
+            onImportDialogOpenChange={() => undefined}
+            onPasswordOpenChange={() => undefined}
+            onPasswordVerified={() => undefined}
+            onClearBackupTarget={() => undefined}
+            onClearRestoreTarget={() => undefined}
+            onClearDeleteTarget={() => undefined}
+            onFetchAccounts={async () => undefined}
+            onBumpChatRefresh={() => undefined}
+            onOpenChat={() => undefined}
+            onReloginAccount={() => undefined}
+            onRequestBackup={() => undefined}
+            onAccountDeleted={async () => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(WXBACKUP_IMPORT_COMPLETED_EVENT, { detail: { wxid: "canon_1" } })
+        );
+      });
+
+      await waitFor(() => {
+        assert.ok(getByText("确认删除已归档的冗余目录？"));
+        assert.ok(getByText("/protocol-shares/data/WeChatFiles/wxid_wpmp5zoekljn22"));
+      });
+    } finally {
       api.getTempCacheStats = origGetTempCacheStats;
     }
   });

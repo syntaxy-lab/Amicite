@@ -114,6 +114,7 @@ export function ImportArchiveDialog({
                 migrateResult={s.migrateResult}
                 redundantSourceDirs={s.redundantSourceDirs}
                 checkingRedundantSources={s.checkingRedundantSources}
+                autoPromptCleanupNonce={s.autoPromptCleanupNonce}
                 onFolderPathChange={s.setFolderPath}
                 onOpenFolderPicker={() => s.setFolderPickerOpen(true)}
                 onScanFolder={() => void s.handleScanFolder()}

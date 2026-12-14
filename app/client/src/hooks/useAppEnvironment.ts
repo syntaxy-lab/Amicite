@@ -9,6 +9,7 @@ import {
   BRAND_NAME,
   TASK_STATUS,
   THEME_STORAGE_KEY,
+  WXBACKUP_IMPORT_COMPLETED_EVENT,
   type ThemeMode,
 } from "@/lib/constants";
 import type { AppRoute } from "@/lib/router";
@@ -361,6 +362,13 @@ export function useAccountBootstrapAndEvents({
             (evt.reason === "backup_completed" || evt.reason === "wxbackup_import_completed")
           ) {
             setChatRefreshSignal((n) => n + 1);
+            if (evt.reason === "wxbackup_import_completed" && typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent(WXBACKUP_IMPORT_COMPLETED_EVENT, {
+                  detail: { wxid: evt.wxid },
+                })
+              );
+            }
           }
         }
       } catch {

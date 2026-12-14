@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.31",
+    date: "2026-12-14",
+    summary: "微备份迁移完成后自动弹出原目录删除确认，支持含未引用碎片目录一键彻底清理",
+    changes: [
+      {
+        kind: "feat",
+        text: "微备份导入完成后（无论留在弹窗内还是转入后台执行）若原微备份目录已核验安全可删，将自动弹出「确认删除已归档的冗余目录」询问是否直接删除。",
+      },
+      {
+        kind: "fix",
+        text: "修复原微备份目录中若包含未被任何消息引用的中断传输碎片文件（MigrationFiles 残留），会导致整个原目录无法被识别为可一键清理冗余目录的问题（仍严格保护全部数据库引用媒体与 BackupFiles）。",
+      },
+    ],
+  },
+  {
     version: "1.1.30",
     date: "2026-12-14",
     summary: "扩充 GHCR 多镜像加速源、升级端到端 Blob 测速基准，并在全部源 502/超时时自动兜底热更新",

@@ -18,7 +18,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { api, formatBytes } from "@/lib/api";
-import { ACCOUNT_UNLOCKED_EVENT, API_CODE } from "@/lib/constants";
+import {
+  ACCOUNT_UNLOCKED_EVENT,
+  API_CODE,
+  STORAGE_CACHE_CLEANED_EVENT,
+  WXBACKUP_IMPORT_COMPLETED_EVENT,
+} from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
 import type { RedundantImportedDir, StorageTempCacheReport } from "@/types/amicite";
 
@@ -90,8 +95,17 @@ export function StorageCacheBanner({
     const onUnlocked = () => {
       void loadStats();
     };
+    const onRefreshForce = () => {
+      void loadStats(true);
+    };
     window.addEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
-    return () => window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+    window.addEventListener(WXBACKUP_IMPORT_COMPLETED_EVENT, onRefreshForce);
+    window.addEventListener(STORAGE_CACHE_CLEANED_EVENT, onRefreshForce);
+    return () => {
+      window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+      window.removeEventListener(WXBACKUP_IMPORT_COMPLETED_EVENT, onRefreshForce);
+      window.removeEventListener(STORAGE_CACHE_CLEANED_EVENT, onRefreshForce);
+    };
   }, [loadStats]);
 
   const handleCleanup = async (

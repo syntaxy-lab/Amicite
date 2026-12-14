@@ -1,10 +1,19 @@
+import { useEffect, useState } from "react";
 import { DeleteAccountDialog } from "@/components/DeleteAccountDialog";
 import { ImportArchiveDialog } from "@/components/ImportArchiveDialog";
 import { LoginDialog } from "@/components/LoginDialog";
 import { PasswordDialog } from "@/components/PasswordDialog";
+import { RedundantDirsCleanupDialog } from "@/components/RedundantDirsCleanupDialog";
 import { RestoreDialog } from "@/components/RestoreDialog";
 import { SelectiveBackupDialog } from "@/components/SelectiveBackupDialog";
-import type { LoginModalTarget, PasswordDialogState, WxAccount } from "@/types/amicite";
+import { api } from "@/lib/api";
+import { API_CODE, WXBACKUP_IMPORT_COMPLETED_EVENT } from "@/lib/constants";
+import type {
+  LoginModalTarget,
+  PasswordDialogState,
+  RedundantImportedDir,
+  WxAccount,
+} from "@/types/amicite";
 
 interface AppGlobalDialogsProps {
   accounts: WxAccount[];
@@ -63,6 +72,36 @@ export function AppGlobalDialogs({
   onRequestBackup,
   onAccountDeleted,
 }: AppGlobalDialogsProps) {
+  const [pendingPostImportDirs, setPendingPostImportDirs] = useState<RedundantImportedDir[]>([]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    const handleBackgroundImportDone = (ev: Event) => {
+      if (importDialogOpen) return;
+      const detailWxid = (ev as CustomEvent<{ wxid?: string }>).detail?.wxid?.trim() || "";
+      void api
+        .getTempCacheStats({ force: true })
+        .then((res) => {
+          if (cancelled || res.code !== API_CODE.OK) return;
+          const importedDirs = (res.redundant_imported_dirs ?? []).filter(
+            (d) => d.kind === "imported_wxbackup"
+          );
+          if (importedDirs.length === 0) return;
+          const matched = detailWxid
+            ? importedDirs.filter((d) => d.wxid === detailWxid || d.raw_wxid === detailWxid)
+            : importedDirs;
+          setPendingPostImportDirs(matched.length > 0 ? matched : importedDirs);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener(WXBACKUP_IMPORT_COMPLETED_EVENT, handleBackgroundImportDone);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(WXBACKUP_IMPORT_COMPLETED_EVENT, handleBackgroundImportDone);
+    };
+  }, [importDialogOpen]);
+
   return (
     <>
       <LoginDialog
@@ -143,6 +182,19 @@ export function AppGlobalDialogs({
           if (!open) onClearDeleteTarget();
         }}
         onDeleted={onAccountDeleted}
+      />
+
+      <RedundantDirsCleanupDialog
+        open={pendingPostImportDirs.length > 0}
+        dirs={pendingPostImportDirs}
+        onOpenChange={(open) => {
+          if (!open) setPendingPostImportDirs([]);
+        }}
+        onCompleted={async () => {
+          setPendingPostImportDirs([]);
+          await onFetchAccounts({ silent: true });
+          onBumpChatRefresh();
+        }}
       />
     </>
   );

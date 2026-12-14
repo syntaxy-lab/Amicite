@@ -30,6 +30,8 @@ export const ACCOUNT_COUNT_STORAGE_KEY = "amicite-account-count";
 export const NEED_PWD_EVENT = "amicite:need-pwd";
 export const ACCOUNT_UNLOCKED_EVENT = "amicite:account-unlocked";
 export const ARCHIVE_IMPORT_PROGRESS_EVENT = "amicite:archive-import-progress";
+export const WXBACKUP_IMPORT_COMPLETED_EVENT = "amicite:wxbackup-import-completed";
+export const STORAGE_CACHE_CLEANED_EVENT = "amicite:storage-cache-cleaned";
 export const BRAND_LOGO_PATH = "/logo.svg";
 
 export function isVisualMediaMsgType(msgType: number): boolean {
