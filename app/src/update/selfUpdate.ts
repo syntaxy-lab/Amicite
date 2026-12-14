@@ -89,13 +89,18 @@ export function shouldFallbackToBundleOnPullError(
   return scheme === "http" && /(?:x509:|tls:|certificate|https:\/\/)/i.test(errMsg);
 }
 
+export const UNSUPPORTED_SELF_UPDATE_REASON =
+  "当前容器未挂载 /var/run/docker.sock 且未配置 Watchtower，为保障容器运行环境一致性与代码签名安全，已禁用未签名应用层热覆盖。请在宿主机执行 docker compose pull && docker compose up -d 完成完整升级（或挂载 docker.sock 开启页面一键升级）。";
+
 export function resolveUpdateMethod(params: {
   hasSelfContainer: boolean;
   hasWatchtower: boolean;
-}): "docker_socket" | "watchtower" | "bundle" {
+  allowBundle?: boolean;
+}): "docker_socket" | "watchtower" | "bundle" | "none" {
   if (params.hasSelfContainer) return "docker_socket";
   if (params.hasWatchtower) return "watchtower";
-  return "bundle";
+  if (params.allowBundle) return "bundle";
+  return "none";
 }
 
 function resolveDefaultHostPackageJsonPath(): string {

@@ -245,13 +245,17 @@ export function createAliasedTransportDriver(
       }
     },
 
-    pushRestoreBatch: (wxid, sess, messages, signal) => {
-      const remote = toRemote(wxid);
-      const mappedMessages =
-        remote !== wxid
-          ? messages.map((m) => (m.speak === wxid ? { ...m, speak: remote } : m))
-          : messages;
-      return inner.pushRestoreBatch(remote, sess, mappedMessages, signal);
-    },
+    startRemoteRestore: (wxid, sessionIds, signal) =>
+      inner.startRemoteRestore(toRemote(wxid), sessionIds, signal),
+    pollRemoteRestore: (wxid, signal) =>
+      inner.pollRemoteRestore(toRemote(wxid), signal),
+    abortRemoteRestore: inner.abortRemoteRestore
+      ? async (wxid) => {
+          const candidates = getAllRemoteCandidates(wxid);
+          await Promise.all(
+            candidates.map((remote) => inner.abortRemoteRestore!(remote).catch(() => undefined))
+          );
+        }
+      : undefined,
   };
 }

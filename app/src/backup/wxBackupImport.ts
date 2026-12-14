@@ -1,13 +1,9 @@
 import path from "node:path";
 import type { AppConfig } from "../core/config.js";
 import { appLogStore } from "../core/logger.js";
-import {
-  estimateMessageSize,
-  isDefinitePersonalWxid,
-} from "../db/helpers.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
-import type { StoredMessage } from "../db/types.js";
 import type { MediaServer } from "../media/mediaServer.js";
+import { ingestOpenedXbDatabase } from "../sync/localXbFastSync.js";
 import {
   invalidateStorageTempCache,
   recordImportedWxBackupSource,
@@ -17,12 +13,8 @@ import {
   throwIfImportAborted,
   yieldToEventLoop,
 } from "../xb-parser/xbMediaCopy.js";
-import {
-  buildXbGroupMemberList,
-  buildXbSessionInputs,
-  loadXbContactsAndGroups,
-} from "../xb-parser/xbMetadataLoader.js";
-import { buildXbEmojiMd5Map, parseWxBackupChatRow } from "../xb-parser/xbRowParser.js";
+import { loadXbContactsAndGroups } from "../xb-parser/xbMetadataLoader.js";
+import { parseWxBackupChatRow } from "../xb-parser/xbRowParser.js";
 import {
   ensureWxBackupAccountShell,
   openWxBackupDbReadOnly,
@@ -35,7 +27,6 @@ import {
   decodeWxBackupHex,
   normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,
-  sqliteCursorValue,
   type WxBackupFriendRecord,
   type WxBackupGroupMemberRecord,
   type WxBackupImportAccountResult,
@@ -67,7 +58,8 @@ export {
 };
 
 /**
- * 执行微备份目录离线迁移：识别账号、写入通讯录/群成员/全量消息与 FTS5 索引，
+ * 执行微备份目录离线迁移：识别账号，复用单一权威 `ingestOpenedXbDatabase` 入库引擎
+ * 写入通讯录/群成员/全量消息/FTS5 索引/表情 CDN 与 `xb_fast_*` 水印，
  * 并按 `copy`（复制媒体到兰言目录）或 `reference`（零拷贝原地挂载）方式整理附件资源。
  */
 export async function importWxBackupFolder(
@@ -125,11 +117,9 @@ export async function importWxBackupFolder(
 
     const { db: xbDb, close } = openWxBackupDbReadOnly(target.xb_path);
     try {
-      // 1 & 2. Load friends, groups & group members via shared xbMetadataLoader
-      const { friendsMap, groupsMap, groupMembersMap } = loadXbContactsAndGroups(xbDb);
+      const metadata = loadXbContactsAndGroups(xbDb);
 
-      // 3. Upsert account profile in meta.db & open account DB
-      const selfFriend = friendsMap.get(target.wxid);
+      const selfFriend = metadata.friendsMap.get(target.wxid);
       const nickname = (selfFriend?.nickname || target.nickname || target.wxid).trim();
       const alias = (selfFriend?.alias || target.alias || "").trim();
       const head =
@@ -158,54 +148,9 @@ export async function importWxBackupFolder(
         account_head: head,
       });
 
-      // 4. Discover all distinct chat sessions and upsert sessions + group members
-      const sessionRows = xbDb
-        .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
-        .all() as Array<{ session: string }>;
-      const sessionInputs = buildXbSessionInputs({
-        distinctChatSessions: sessionRows.map((r) => r.session),
-        targetWxid: target.wxid,
-        friendsMap,
-        groupsMap,
-        groupMembersMap,
-        includeDirectoryOnlyFriends: true,
-      });
-
-      if (sessionInputs.length > 0) {
-        accountDb.upsertSessions(sessionInputs);
-      }
-
-      for (const [sessWxid, gmMap] of groupMembersMap.entries()) {
-        if (isDefinitePersonalWxid(sessWxid)) continue;
-        const grp = groupsMap.get(sessWxid);
-        accountDb.upsertGroupMembers(sessWxid, buildXbGroupMemberList(gmMap, grp, target.wxid));
-      }
-
-      const emojiMd5CdnMap = buildXbEmojiMd5Map(xbDb, target.wxid);
-
-      // 5. Stream wx_chat in bounded chunks ordered by rowid (BigInt-safe for 64-bit IDs)
-      let lastRowid: bigint | number | null = null;
-      let accountAdded = 0;
-      let messagesProcessed = 0;
+      const msgPhaseStartAt = Date.now();
       let lastMsgProgressAt = 0;
-      const sessionsCountActual = Math.max(totalSessionsEstimate, sessionInputs.length);
-      const chatColumns = `
-        rowid AS _cursor_rowid, id, session, speak, msg_type, content, xml, type, status, create_time,
-        msg_source, push_content, new_msgid, msg_seq, mutable_media_id_list, ex
-      `;
-      const selectFirstChunk = xbDb.prepare(`
-        SELECT ${chatColumns}
-        FROM wx_chat
-        ORDER BY rowid ASC
-        LIMIT ?
-      `);
-      const selectNextChunk = xbDb.prepare(`
-        SELECT ${chatColumns}
-        FROM wx_chat
-        WHERE rowid > ?
-        ORDER BY rowid ASC
-        LIMIT ?
-      `);
+      let indexStartAt = Date.now();
 
       opts.onProgress?.({
         wxid: destWxid,
@@ -215,8 +160,8 @@ export async function importWxBackupFolder(
           totalMessagesEstimate > 0
             ? `微备份迁移：正在写入消息数据 (0 / ${totalMessagesEstimate.toLocaleString()} 条)`
             : "微备份迁移：正在写入消息数据...",
-        sessionsTotal: sessionsCountActual,
-        sessionsDone: sessionsCountActual,
+        sessionsTotal: totalSessionsEstimate,
+        sessionsDone: totalSessionsEstimate,
         messagesTotal: totalMessagesEstimate,
         messagesProcessed: 0,
         addedMessages: 0,
@@ -226,162 +171,129 @@ export async function importWxBackupFolder(
         etaMs: 0,
       });
 
-      const msgPhaseStartAt = Date.now();
-      let processedBytes = 0;
-
-      accountDb.beginBulkIngest();
-      try {
-        while (true) {
-          throwIfImportAborted(opts.signal);
-          const rows = (
-            lastRowid === null
-              ? selectFirstChunk.all(BATCH_CHUNK_SIZE)
-              : selectNextChunk.all(lastRowid, BATCH_CHUNK_SIZE)
-          ) as unknown as Array<
-            WxBackupRawChatRow & { _cursor_rowid: bigint | number | string }
-          >;
-          if (rows.length === 0) break;
-
-          const bySession = new Map<string, StoredMessage[]>();
-          for (const r of rows) {
-            const cursor = sqliteCursorValue(r._cursor_rowid);
-            if (cursor !== null) {
-              lastRowid = cursor;
-            }
-            const sessWxid = (r.session || "").trim();
-            if (!sessWxid) continue;
-            const rowForParse: WxBackupRawChatRow =
-              r.id === null || r.id === undefined ? { ...r, id: r._cursor_rowid } : r;
-            const parsed = parseWxBackupChatRow(
-              rowForParse,
-              destWxid,
-              friendsMap,
-              groupMembersMap,
-              target.wxid,
-              emojiMd5CdnMap
-            );
-            processedBytes += estimateMessageSize(parsed);
-            let list = bySession.get(sessWxid);
-            if (!list) {
-              list = [];
-              bySession.set(sessWxid, list);
-            }
-            list.push(parsed);
-          }
-
-          accountAdded += accountDb.upsertMessagesMultiSessionBatch(destWxid, bySession, {
-            repairMediaAndMeta: true,
-          });
-          messagesProcessed += rows.length;
-
+      const ingested = await ingestOpenedXbDatabase({
+        xbDb,
+        xbPath: target.xb_path,
+        targetWxid: target.wxid,
+        canonicalWxid: destWxid,
+        accountDb,
+        mode: "full",
+        preloadedMetadata: metadata,
+        includeDirectoryOnlyFriends: true,
+        chunkSize: BATCH_CHUNK_SIZE,
+        signal: opts.signal,
+        onMessageProgress: ({
+          processedMessages,
+          totalMessages,
+          addedMessages,
+          processedBytes,
+          sessionsCount,
+        }) => {
           const now = Date.now();
-          if (now - lastMsgProgressAt >= 250 || rows.length < BATCH_CHUNK_SIZE) {
-            lastMsgProgressAt = now;
-            const elapsedMs = Math.max(1, now - msgPhaseStartAt);
-            const msgsPerSec = Math.round((messagesProcessed * 1000) / elapsedMs);
-            const speedBps =
-              processedBytes > 0 ? Math.round((processedBytes * 1000) / elapsedMs) : 0;
-            const etaMs =
-              totalMessagesEstimate > messagesProcessed && messagesProcessed > 0
-                ? Math.max(
-                    0,
-                    Math.round(
-                      ((totalMessagesEstimate - messagesProcessed) / messagesProcessed) * elapsedMs
-                    )
+          const effectiveTotal = Math.max(totalMessagesEstimate, totalMessages, processedMessages);
+          const sessionsActual = Math.max(totalSessionsEstimate, sessionsCount);
+          if (now - lastMsgProgressAt < 250 && processedMessages < effectiveTotal) {
+            return;
+          }
+          lastMsgProgressAt = now;
+          const elapsedMs = Math.max(1, now - msgPhaseStartAt);
+          const msgsPerSec = Math.round((processedMessages * 1000) / elapsedMs);
+          const speedBps =
+            processedBytes > 0 ? Math.round((processedBytes * 1000) / elapsedMs) : 0;
+          const etaMs =
+            effectiveTotal > processedMessages && processedMessages > 0
+              ? Math.max(
+                  0,
+                  Math.round(
+                    ((effectiveTotal - processedMessages) / processedMessages) * elapsedMs
                   )
-                : 0;
-            const ratio =
-              totalMessagesEstimate > 0
-                ? Math.min(1, messagesProcessed / totalMessagesEstimate)
-                : 0.5;
-            const proc = 0.05 + ratio * (msgPhaseEnd - 0.05);
-            opts.onProgress?.({
-              wxid: destWxid,
-              phase: "messages",
-              proc,
-              msg:
-                totalMessagesEstimate > 0
-                  ? `微备份迁移：正在写入消息数据 (${Math.min(messagesProcessed, totalMessagesEstimate).toLocaleString()} / ${totalMessagesEstimate.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`
-                  : `微备份迁移：正在写入消息数据 (${messagesProcessed.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`,
-              sessionsTotal: sessionsCountActual,
-              sessionsDone: sessionsCountActual,
-              messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
-              messagesProcessed,
-              addedMessages: accountAdded,
-              mediaFilesTotal: 0,
-              mediaFilesCopied: 0,
-              speedBps,
-              etaMs,
-            });
-          }
-
-          if (rows.length === BATCH_CHUNK_SIZE) {
-            await yieldToEventLoop();
-          }
-        }
-
-        const pendingFtsRows = Math.max(
-          0,
-          accountDb.getMaxMessageRowid() - accountDb.getBulkFtsFlushedUpToRowid()
-        );
-        if (pendingFtsRows > 0) {
+                )
+              : 0;
+          const ratio =
+            effectiveTotal > 0 ? Math.min(1, processedMessages / effectiveTotal) : 0.5;
+          const proc = 0.05 + ratio * (msgPhaseEnd - 0.05);
+          opts.onProgress?.({
+            wxid: destWxid,
+            phase: "messages",
+            proc,
+            msg:
+              effectiveTotal > 0
+                ? `微备份迁移：正在写入消息数据 (${Math.min(processedMessages, effectiveTotal).toLocaleString()} / ${effectiveTotal.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`
+                : `微备份迁移：正在写入消息数据 (${processedMessages.toLocaleString()} 条 · ${msgsPerSec.toLocaleString()} 条/秒)`,
+            sessionsTotal: sessionsActual,
+            sessionsDone: sessionsActual,
+            messagesTotal: effectiveTotal,
+            messagesProcessed: processedMessages,
+            addedMessages,
+            mediaFilesTotal: 0,
+            mediaFilesCopied: 0,
+            speedBps,
+            etaMs,
+          });
+        },
+        onIndexingStart: (pendingFtsRows, sessionsCount, processedMessages, addedMessages) => {
+          indexStartAt = Date.now();
+          const sessionsActual = Math.max(totalSessionsEstimate, sessionsCount);
           appLogStore.info(
             "backup",
-            `微备份迁移 [${destWxid}] 消息写入完成 (${messagesProcessed.toLocaleString()} 条，新增 ${accountAdded.toLocaleString()} 条)，开始分片构建全文索引`
+            `微备份迁移 [${destWxid}] 消息写入完成 (${processedMessages.toLocaleString()} 条，新增 ${addedMessages.toLocaleString()} 条)，开始分片构建全文索引`
           );
-          const indexStartAt = Date.now();
           opts.onProgress?.({
             wxid: destWxid,
             phase: "indexing",
             proc: msgPhaseEnd,
             msg: `微备份迁移：正在构建全文搜索索引 (0 / ${pendingFtsRows.toLocaleString()} 条)`,
-            sessionsTotal: sessionsCountActual,
-            sessionsDone: sessionsCountActual,
-            messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
-            messagesProcessed,
-            addedMessages: accountAdded,
+            sessionsTotal: sessionsActual,
+            sessionsDone: sessionsActual,
+            messagesTotal: Math.max(totalMessagesEstimate, processedMessages),
+            messagesProcessed: processedMessages,
+            addedMessages,
             mediaFilesTotal: 0,
             mediaFilesCopied: 0,
             speedBps: 0,
             etaMs: 0,
           });
-          await accountDb.flushBulkFtsChunked({
-            chunkSize: 15_000,
-            signal: opts.signal,
-            onProgress: ({ processedRows, totalRows }) => {
-              const ratio = totalRows > 0 ? Math.min(1, processedRows / totalRows) : 1;
-              const proc = msgPhaseEnd + ratio * (indexPhaseEnd - msgPhaseEnd);
-              const elapsedMs = Math.max(1, Date.now() - indexStartAt);
-              const etaMs =
-                totalRows > processedRows && processedRows > 0
-                  ? Math.max(
-                      0,
-                      Math.round(((totalRows - processedRows) / processedRows) * elapsedMs)
-                    )
-                  : 0;
-              opts.onProgress?.({
-                wxid: destWxid,
-                phase: "indexing",
-                proc,
-                msg: `微备份迁移：正在构建全文搜索索引 (${processedRows.toLocaleString()} / ${totalRows.toLocaleString()} 条)`,
-                sessionsTotal: sessionsCountActual,
-                sessionsDone: sessionsCountActual,
-                messagesTotal: Math.max(totalMessagesEstimate, messagesProcessed),
-                messagesProcessed,
-                addedMessages: accountAdded,
-                mediaFilesTotal: 0,
-                mediaFilesCopied: 0,
-                speedBps: 0,
-                etaMs,
-              });
-            },
+        },
+        onIndexingProgress: ({
+          processedRows,
+          totalRows,
+          sessionsCount,
+          processedMessages,
+          addedMessages,
+        }) => {
+          const sessionsActual = Math.max(totalSessionsEstimate, sessionsCount);
+          const ratio = totalRows > 0 ? Math.min(1, processedRows / totalRows) : 1;
+          const proc = msgPhaseEnd + ratio * (indexPhaseEnd - msgPhaseEnd);
+          const elapsedMs = Math.max(1, Date.now() - indexStartAt);
+          const etaMs =
+            totalRows > processedRows && processedRows > 0
+              ? Math.max(
+                  0,
+                  Math.round(((totalRows - processedRows) / processedRows) * elapsedMs)
+                )
+              : 0;
+          opts.onProgress?.({
+            wxid: destWxid,
+            phase: "indexing",
+            proc,
+            msg: `微备份迁移：正在构建全文搜索索引 (${processedRows.toLocaleString()} / ${totalRows.toLocaleString()} 条)`,
+            sessionsTotal: sessionsActual,
+            sessionsDone: sessionsActual,
+            messagesTotal: Math.max(totalMessagesEstimate, processedMessages),
+            messagesProcessed: processedMessages,
+            addedMessages,
+            mediaFilesTotal: 0,
+            mediaFilesCopied: 0,
+            speedBps: 0,
+            etaMs,
           });
-        }
-      } finally {
-        accountDb.endBulkIngest();
-      }
+        },
+      });
 
-      // 6. Media files handling
+      const sessionsCountActual = Math.max(totalSessionsEstimate, ingested.sessionsCount);
+      const messagesProcessed = ingested.processedMessages;
+      const accountAdded = ingested.addedMessages;
+
       let mediaCopied = 0;
       let effectiveMediaRoot = target.media_root_dir;
       if (mediaMode === "copy") {
@@ -489,8 +401,6 @@ export async function importWxBackupFolder(
         etaMs: 0,
       });
 
-      // 7. Finalize metadata, history, and stats
-      accountDb.reconcileSessionTypes();
       const summary = accountDb.getSummary();
       const lastTime =
         summary.last_time || target.last_msg_time || Math.floor(Date.now() / 1000);
@@ -508,7 +418,7 @@ export async function importWxBackupFolder(
         id: `wxbackup_${Date.now()}_${destWxid.slice(0, 8)}`,
         time: Math.floor(Date.now() / 1000),
         mode: "full",
-        session_ids: sessionRows.map((r) => r.session).filter(Boolean),
+        session_ids: ingested.xbSessionIds,
         session_count: summary.sessions_count,
         message_count: summary.messages_count,
         added_messages: accountAdded,

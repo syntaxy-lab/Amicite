@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.32",
+    date: "2026-12-15",
+    summary: "协议端真实状态机回传手机、.xb 权威入库内核统一与同盘双挂载路径去重修复",
+    changes: [
+      {
+        kind: "improve",
+        text: "传回手机升级为协议网关真实状态机对接：上线实时校验协议端可回传会话，发起回传后轮询真实传输进度、支持中止与手机确认超时保护；同时统一 .xb 离线导入与实时增量入库引擎。",
+      },
+      {
+        kind: "fix",
+        text: "修复 Docker 容器内外双重挂载（/protocol-shares 与宿主机映射路径）因 dev 号不同被重复扫描、导致误判存在未入库 .xb 的问题，并修复同文件体积异常时硬链接静默跳过未覆盖的边界情况。",
+      },
+    ],
+  },
+  {
     version: "1.1.31",
     date: "2026-12-14",
     summary: "微备份迁移完成后自动弹出原目录删除确认，支持含未引用碎片目录一键彻底清理",

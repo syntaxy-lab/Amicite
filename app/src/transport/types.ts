@@ -60,15 +60,22 @@ export interface StreamMessagesChunk {
   done: boolean;
 }
 
-export interface RestoreSessionPayload {
-  wxid: string;
-  nickname: string;
-  isgroup: boolean;
-}
+export type RemoteRestorePhase =
+  | "idle"
+  | "waiting"
+  | "transferring"
+  | "completed"
+  | "cancelled"
+  | "error";
 
-export interface RestoreBatchResult {
-  accepted: number;
-  bytesSent: number;
+export interface RemoteRestoreStatus {
+  phase: RemoteRestorePhase;
+  proc: number;
+  speedBps: number;
+  etaMs: number;
+  transferredCount: number;
+  totalCount: number;
+  msg: string;
 }
 
 export type RemoteBackupPhase =
@@ -144,10 +151,11 @@ export interface WeChatTransportDriver {
     signal?: AbortSignal
   ): AsyncGenerator<StreamMessagesChunk>;
 
-  pushRestoreBatch(
+  startRemoteRestore(
     wxid: string,
-    sess: RestoreSessionPayload,
-    messages: StoredMessage[],
+    sessionIds: string[],
     signal?: AbortSignal
-  ): Promise<RestoreBatchResult>;
+  ): Promise<RemoteRestoreStatus>;
+  pollRemoteRestore(wxid: string, signal?: AbortSignal): Promise<RemoteRestoreStatus>;
+  abortRemoteRestore?(wxid: string): Promise<void>;
 }

@@ -347,6 +347,34 @@ export class BackupService {
     return localUser?.nickname || wxid;
   }
 
+  summarizeExport(opts: ExportOptions): {
+    filename: string;
+    session_count: number;
+    message_count: number;
+    sessions: ReturnType<AccountDb["countExportMessages"]>["sessions"];
+  } {
+    const db = this.resolveAccountDb(opts.wxid);
+    const { sessions, totalMessages } = db
+      ? db.countExportMessages(opts)
+      : { sessions: [], totalMessages: 0 };
+    const format = opts.format;
+    const stamp = formatDateYMD(Math.floor(Date.now() / 1000)).replace(/-/g, "");
+    const rawSafeScope =
+      sessions.length === 1 && sessions[0]
+        ? sessions[0].name
+            .replace(/[^\w\u4e00-\u9fa5-]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .slice(0, 24)
+        : `${sessions.length}个会话`;
+    const safeScope = rawSafeScope || "chat";
+    return {
+      filename: `amicite_${safeScope}_${stamp}.${format}`,
+      session_count: sessions.length,
+      message_count: totalMessages,
+      sessions,
+    };
+  }
+
   /**
    * 游标流式导出（HTML / TXT / CSV / JSON）：
    * 使用 SQLite iterate() 分块写入 Readable 流，导出百万级消息时内存始终维持在常数级别。
@@ -359,22 +387,15 @@ export class BackupService {
     message_count: number;
   }> {
     const db = this.resolveAccountDb(opts.wxid);
-
-    const { sessions, totalMessages } = db
-      ? db.countExportMessages(opts)
-      : { sessions: [], totalMessages: 0 };
+    const {
+      filename,
+      session_count,
+      message_count: totalMessages,
+      sessions,
+    } = this.summarizeExport(opts);
     const accountName = this.resolveAccountName(opts.wxid);
     const includeWxid = Boolean(opts.includeWxid);
     const format = opts.format;
-    const stamp = formatDateYMD(Math.floor(Date.now() / 1000)).replace(/-/g, "");
-    const rawSafeScope =
-      sessions.length === 1 && sessions[0]
-        ? sessions[0].name
-            .replace(/[^\w\u4e00-\u9fa5-]+/g, "_")
-            .replace(/^_+|_+$/g, "")
-            .slice(0, 24)
-        : `${sessions.length}个会话`;
-    const safeScope = rawSafeScope || "chat";
 
     const mediaCacheDir = this.store.getAccountMediaCacheDir(opts.wxid, this.cfg.mediaCacheDir);
     async function* generateChunks(): AsyncGenerator<string> {
@@ -412,10 +433,10 @@ export class BackupService {
     };
 
     return {
-      filename: `amicite_${safeScope}_${stamp}.${format}`,
+      filename,
       contentType: contentTypeMap[format],
       stream: Readable.from(generateChunks()),
-      session_count: sessions.length,
+      session_count,
       message_count: totalMessages,
     };
   }

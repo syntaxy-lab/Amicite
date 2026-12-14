@@ -1,14 +1,21 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { AccountDb } from "../db/accountDb.js";
 import {
   computeDeterministicFallbackMsgId,
   estimateMessageSize,
+  isDefinitePersonalWxid,
 } from "../db/helpers.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { StoredMessage } from "../db/types.js";
 import { throwIfImportAborted, yieldToEventLoop } from "../xb-parser/xbMediaCopy.js";
-import { buildXbSessionInputs, loadXbContactsAndGroups } from "../xb-parser/xbMetadataLoader.js";
+import {
+  buildXbGroupMemberList,
+  buildXbSessionInputs,
+  loadXbContactsAndGroups,
+  type LoadedXbDirectoryMetadata,
+} from "../xb-parser/xbMetadataLoader.js";
 import {
   buildXbEmojiMd5Map,
   extractWxBackupEmojiInfo,
@@ -20,6 +27,7 @@ import {
   scanWxBackupFolder,
 } from "../xb-parser/xbScanner.js";
 import {
+  BATCH_CHUNK_SIZE,
   decodeWxBackupHex,
   normalizeWxBackupTimestamp,
   sqliteCursorValue,
@@ -40,6 +48,24 @@ export interface SharedXbFastSyncResult {
   touchedSessionIds: string[];
   xbSessionIds: string[];
   referencedMediaUrls: Set<string>;
+}
+
+export interface XbBoundsInspection {
+  statKey: string;
+  totalInXb: number;
+  minRid: bigint | number | null;
+  maxRid: bigint | number | null;
+  firstFp: string;
+  lastFp: string;
+}
+
+function safeRealpath(targetPath: string): string {
+  if (!targetPath) return "";
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
 }
 
 function readXbRowFingerprint(db: DatabaseSync, rowid: bigint | number): string {
@@ -107,17 +133,7 @@ const xbTargetPathCache = new Map<
   string,
   { checkedAt: number; target: WxBackupScanAccount | null }
 >();
-const xbInspectStatCache = new Map<
-  string,
-  {
-    statKey: string;
-    totalInXb: number;
-    minRid: bigint | number | null;
-    maxRid: bigint | number | null;
-    firstFp: string;
-    lastFp: string;
-  }
->();
+const xbInspectStatCache = new Map<string, XbBoundsInspection>();
 
 function readFileStatStamp(filePath: string): string {
   try {
@@ -128,9 +144,124 @@ function readFileStatStamp(filePath: string): string {
   }
 }
 
+export function inspectXbBoundsCached(
+  xbPath: string,
+  useCache = true
+): XbBoundsInspection | null {
+  const realXbPath = safeRealpath(xbPath);
+  const statKey = `${readFileStatStamp(realXbPath)}|${readFileStatStamp(`${realXbPath}-wal`)}`;
+  if (statKey.startsWith("missing|")) return null;
+
+  const cached = useCache ? xbInspectStatCache.get(realXbPath) : undefined;
+  if (cached && cached.statKey === statKey) {
+    return cached;
+  }
+
+  try {
+    const { db: xbDb, close } = openWxBackupDbReadOnly(realXbPath);
+    try {
+      const hasChatTable = xbDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1"
+        )
+        .get() as { name?: string } | undefined;
+      let inspected: XbBoundsInspection;
+      if (!hasChatTable?.name) {
+        inspected = {
+          statKey,
+          totalInXb: 0,
+          minRid: null,
+          maxRid: null,
+          firstFp: "",
+          lastFp: "",
+        };
+      } else {
+        const bounds = xbDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat"
+          )
+          .get() as {
+          cnt: number | bigint;
+          min_rid: number | bigint | null;
+          max_rid: number | bigint | null;
+        };
+        const totalInXb = toSafeNumber(bounds?.cnt);
+        const minRid = sqliteCursorValue(bounds?.min_rid);
+        const maxRid = sqliteCursorValue(bounds?.max_rid);
+        const firstFp = minRid !== null ? readXbRowFingerprint(xbDb, minRid) : "";
+        const lastFp = maxRid !== null ? readXbRowFingerprint(xbDb, maxRid) : "";
+        inspected = { statKey, totalInXb, minRid, maxRid, firstFp, lastFp };
+      }
+      xbInspectStatCache.set(realXbPath, inspected);
+      return inspected;
+    } finally {
+      close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 单一权威 `.xb` 同步完成判定（SSOT）：
+ * 统一供 `BackupCoordinator` 自动入库探测、`protocolTempCleanup` 加密分片清理与 `storageCacheRelief` 冗余原目录检测共同调用。
+ * 基于 `xb_fast_*`（总行数 + 最大 rowid + 首尾行指纹 + 非入库进行中 + 本地消息总数不低于 `.xb` 行数）精确判定，
+ * 兼容软硬链接或不同宿主机/容器挂载路径别名，无需脆弱的时间戳抽样猜测。
+ */
+export function evaluateXbSyncCoverage(opts: {
+  accountDb: AccountDb | undefined;
+  inspected: XbBoundsInspection;
+}): boolean {
+  const { accountDb, inspected } = opts;
+  if (inspected.totalInXb <= 0 || inspected.minRid === null || inspected.maxRid === null) {
+    return true;
+  }
+  if (!accountDb) return false;
+  if (accountDb.getMetaString("xb_fast_in_progress") === "1") return false;
+
+  const prevCount = accountDb.getMetaNumber("xb_fast_count");
+  const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
+  const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
+  const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
+
+  if (
+    prevCount === inspected.totalInXb &&
+    prevMaxRidStr === String(inspected.maxRid) &&
+    Boolean(inspected.firstFp) &&
+    inspected.firstFp === prevFirstFp &&
+    Boolean(inspected.lastFp) &&
+    inspected.lastFp === prevLastFp
+  ) {
+    return accountDb.getSummary().messages_count >= inspected.totalInXb;
+  }
+  return false;
+}
+
+export function isXbFileSyncedToAccountDb(opts: {
+  store: SqliteStore;
+  xbPath: string;
+  canonicalWxid: string;
+  useCache?: boolean;
+}): { synced: boolean; hasRows: boolean; totalMessages: number } {
+  const inspected = inspectXbBoundsCached(opts.xbPath, opts.useCache ?? false);
+  if (!inspected) {
+    return { synced: false, hasRows: false, totalMessages: 0 };
+  }
+  if (inspected.totalInXb <= 0 || inspected.minRid === null || inspected.maxRid === null) {
+    return { synced: true, hasRows: false, totalMessages: 0 };
+  }
+  const accountDb = opts.store.findAccountDb(opts.canonicalWxid);
+  const synced = evaluateXbSyncCoverage({ accountDb, inspected });
+  return {
+    synced,
+    hasRows: true,
+    totalMessages: inspected.totalInXb,
+  };
+}
+
 /**
  * Inspect whether a shared `.xb` backup file for `wxid` exists, contains parsed `wx_chat`
- * rows, and differs from the last completed `xb_fast_*` watermark stored in `AccountDb`.
+ * rows, and differs from the authoritative `xb_fast_*` watermark stored in `AccountDb`.
  */
 export function inspectSharedXbSyncState(opts: {
   store: SqliteStore;
@@ -165,55 +296,10 @@ export function inspectSharedXbSyncState(opts: {
   }
   if (!target) return empty;
 
-  const statKey = `${readFileStatStamp(target.xb_path)}|${readFileStatStamp(`${target.xb_path}-wal`)}`;
-  if (statKey.startsWith("missing|")) return empty;
+  const inspected = inspectXbBoundsCached(target.xb_path, useCache);
+  if (!inspected) return empty;
 
-  let inspected = useCache ? xbInspectStatCache.get(target.xb_path) : undefined;
-  if (!inspected || inspected.statKey !== statKey) {
-    try {
-      const { db: xbDb, close } = openWxBackupDbReadOnly(target.xb_path);
-      try {
-        const hasChatTable = xbDb
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1"
-          )
-          .get() as { name?: string } | undefined;
-        if (!hasChatTable?.name) {
-          inspected = {
-            statKey,
-            totalInXb: 0,
-            minRid: null,
-            maxRid: null,
-            firstFp: "",
-            lastFp: "",
-          };
-        } else {
-          const bounds = xbDb
-            .prepare(
-              "SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat"
-            )
-            .get() as {
-            cnt: number | bigint;
-            min_rid: number | bigint | null;
-            max_rid: number | bigint | null;
-          };
-          const totalInXb = toSafeNumber(bounds?.cnt);
-          const minRid = sqliteCursorValue(bounds?.min_rid);
-          const maxRid = sqliteCursorValue(bounds?.max_rid);
-          const firstFp = minRid !== null ? readXbRowFingerprint(xbDb, minRid) : "";
-          const lastFp = maxRid !== null ? readXbRowFingerprint(xbDb, maxRid) : "";
-          inspected = { statKey, totalInXb, minRid, maxRid, firstFp, lastFp };
-        }
-        xbInspectStatCache.set(target.xb_path, inspected);
-      } finally {
-        close();
-      }
-    } catch {
-      return empty;
-    }
-  }
-
-  const { totalInXb, minRid, maxRid, firstFp, lastFp } = inspected;
+  const { totalInXb, minRid, maxRid, lastFp } = inspected;
   if (totalInXb <= 0 || minRid === null || maxRid === null) {
     return {
       matched: true,
@@ -227,24 +313,7 @@ export function inspectSharedXbSyncState(opts: {
   }
 
   const accountDb = store.findAccountDb(wxid);
-  let alreadySynced = false;
-  if (accountDb) {
-    const prevPath = accountDb.getMetaString("xb_fast_path");
-    const prevCount = accountDb.getMetaNumber("xb_fast_count");
-    const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
-    const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
-    const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
-    const inProgress = accountDb.getMetaString("xb_fast_in_progress") === "1";
-    alreadySynced =
-      !inProgress &&
-      prevPath === target.xb_path &&
-      prevMaxRidStr === String(maxRid) &&
-      totalInXb === prevCount &&
-      Boolean(firstFp) &&
-      firstFp === prevFirstFp &&
-      Boolean(lastFp) &&
-      lastFp === prevLastFp;
-  }
+  const alreadySynced = evaluateXbSyncCoverage({ accountDb, inspected });
 
   return {
     matched: true,
@@ -368,6 +437,414 @@ export function backfillMissingEmojiUrlsFromSharedXb(opts: {
   }
 }
 
+function upsertAllMatchingXbGroupMembers(
+  accountDb: AccountDb,
+  metadata: LoadedXbDirectoryMetadata,
+  targetWxid: string,
+  filterSet: Set<string> | null
+): void {
+  for (const [sessWxid, gmMap] of metadata.groupMembersMap.entries()) {
+    if (!sessWxid || isDefinitePersonalWxid(sessWxid)) continue;
+    if (filterSet && !filterSet.has(sessWxid)) continue;
+    const grp = metadata.groupsMap.get(sessWxid);
+    accountDb.upsertGroupMembers(sessWxid, buildXbGroupMemberList(gmMap, grp, targetWxid));
+  }
+}
+
+export interface UnifiedXbIngestOptions {
+  xbDb: DatabaseSync;
+  xbPath: string;
+  targetWxid: string;
+  canonicalWxid: string;
+  accountDb: AccountDb;
+  mode: "full" | "incremental" | "selective";
+  preloadedMetadata?: LoadedXbDirectoryMetadata;
+  includeDirectoryOnlyFriends?: boolean;
+  chunkSize?: number;
+  filterSet?: Set<string> | null;
+  minTimeSec?: number | null;
+  maxTimeSec?: number | null;
+  signal?: AbortSignal;
+  onMessageProgress?: (info: {
+    processedMessages: number;
+    totalMessages: number;
+    addedMessages: number;
+    addedBytes: number;
+    processedBytes: number;
+    sessionsCount: number;
+  }) => void;
+  onIndexingStart?: (pendingFtsRows: number, sessionsCount: number, processedMessages: number, addedMessages: number) => void;
+  onIndexingProgress?: (info: {
+    processedRows: number;
+    totalRows: number;
+    indexedRows: number;
+    sessionsCount: number;
+    processedMessages: number;
+    addedMessages: number;
+  }) => void;
+}
+
+export interface UnifiedXbIngestResult {
+  hasRows: boolean;
+  totalInXb: number;
+  processedMessages: number;
+  addedMessages: number;
+  addedBytes: number;
+  sessionsCount: number;
+  touchedSessionIds: string[];
+  xbSessionIds: string[];
+  referencedMediaUrls: Set<string>;
+}
+
+/**
+ * 统一 `.xb` 数据库入库核心引擎（SSOT）：
+ * 被离线微备份目录迁移（`importWxBackupFolder`）与共享卷实时快速合并（`trySyncFromSharedXb`）共同调用，
+ * 保证通讯录、会话分类、群成员与群主名册、消息幂等去重、分片 FTS5 全文索引、动画表情 CDN 补全、会话水位线与 `xb_fast_*` 五元组水印完全一致。
+ */
+export async function ingestOpenedXbDatabase(
+  opts: UnifiedXbIngestOptions
+): Promise<UnifiedXbIngestResult> {
+  const {
+    xbDb,
+    xbPath,
+    targetWxid,
+    canonicalWxid,
+    accountDb,
+    mode,
+    filterSet = null,
+    minTimeSec = null,
+    maxTimeSec = null,
+    signal,
+    chunkSize = BATCH_CHUNK_SIZE,
+    onMessageProgress,
+    onIndexingStart,
+    onIndexingProgress,
+  } = opts;
+
+  const hasDateFilter =
+    (minTimeSec !== null && minTimeSec !== undefined) ||
+    (maxTimeSec !== null && maxTimeSec !== undefined);
+  const isUnfiltered = !filterSet && !hasDateFilter;
+  const includeDirectoryOnlyFriends = opts.includeDirectoryOnlyFriends ?? isUnfiltered;
+  const realXbPath = safeRealpath(xbPath);
+
+  const hasChatTable = xbDb
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1")
+    .get() as { name?: string } | undefined;
+
+  const metadata = opts.preloadedMetadata ?? loadXbContactsAndGroups(xbDb);
+  const distinctSessionIds = hasChatTable?.name
+    ? (
+        xbDb
+          .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
+          .all() as Array<{ session: string }>
+      )
+        .map((r) => r.session.trim())
+        .filter(Boolean)
+    : [];
+
+  const sessionInputs = buildXbSessionInputs({
+    distinctChatSessions: distinctSessionIds,
+    targetWxid,
+    friendsMap: metadata.friendsMap,
+    groupsMap: metadata.groupsMap,
+    groupMembersMap: metadata.groupMembersMap,
+    filterSet,
+    includeDirectoryOnlyFriends,
+  });
+  if (sessionInputs.length > 0) {
+    accountDb.upsertSessions(sessionInputs);
+  }
+  upsertAllMatchingXbGroupMembers(accountDb, metadata, targetWxid, filterSet);
+
+  if (!hasChatTable?.name) {
+    accountDb.reconcileSessionTypes();
+    return {
+      hasRows: false,
+      totalInXb: 0,
+      processedMessages: 0,
+      addedMessages: 0,
+      addedBytes: 0,
+      sessionsCount: sessionInputs.length,
+      touchedSessionIds: [],
+      xbSessionIds: distinctSessionIds,
+      referencedMediaUrls: new Set(),
+    };
+  }
+
+  const bounds = xbDb
+    .prepare("SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat")
+    .get() as {
+    cnt: number | bigint;
+    min_rid: number | bigint | null;
+    max_rid: number | bigint | null;
+  };
+  const totalInXb = toSafeNumber(bounds?.cnt);
+  const minRid = sqliteCursorValue(bounds?.min_rid);
+  const maxRid = sqliteCursorValue(bounds?.max_rid);
+
+  if (totalInXb <= 0 || minRid === null || maxRid === null) {
+    accountDb.reconcileSessionTypes();
+    return {
+      hasRows: false,
+      totalInXb: 0,
+      processedMessages: 0,
+      addedMessages: 0,
+      addedBytes: 0,
+      sessionsCount: sessionInputs.length,
+      touchedSessionIds: [],
+      xbSessionIds: distinctSessionIds,
+      referencedMediaUrls: new Set(),
+    };
+  }
+
+  const firstFp = readXbRowFingerprint(xbDb, minRid);
+  const lastFp = readXbRowFingerprint(xbDb, maxRid);
+  let lastRowid: bigint | number | null = null;
+  let remainingEstimate = totalInXb;
+
+  if (isUnfiltered && mode !== "full") {
+    const prevPath = accountDb.getMetaString("xb_fast_path");
+    const prevCount = accountDb.getMetaNumber("xb_fast_count");
+    const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
+    const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
+    const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
+    const inProgress = accountDb.getMetaString("xb_fast_in_progress") === "1";
+    const sameOrigin =
+      Boolean(firstFp) &&
+      firstFp === prevFirstFp &&
+      (!prevPath || safeRealpath(prevPath) === realXbPath || firstFp === prevFirstFp);
+
+    if (!inProgress && sameOrigin && prevMaxRidStr) {
+      try {
+        const prevMaxRid = BigInt(prevMaxRidStr);
+        const curMaxBig = BigInt(String(maxRid));
+        const anchorFp = readXbRowFingerprint(xbDb, prevMaxRid);
+        if (anchorFp && anchorFp === prevLastFp) {
+          if (
+            curMaxBig === prevMaxRid &&
+            totalInXb === prevCount &&
+            accountDb.getSummary().messages_count >= totalInXb
+          ) {
+            backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, canonicalWxid, targetWxid);
+            accountDb.reconcileSessionTypes();
+            return {
+              hasRows: true,
+              totalInXb,
+              processedMessages: 0,
+              addedMessages: 0,
+              addedBytes: 0,
+              sessionsCount: sessionInputs.length,
+              touchedSessionIds: [],
+              xbSessionIds: distinctSessionIds,
+              referencedMediaUrls: new Set(),
+            };
+          }
+          if (curMaxBig > prevMaxRid) {
+            lastRowid = prevMaxRid;
+            remainingEstimate = Math.max(1, totalInXb - prevCount);
+          }
+        }
+      } catch {
+        lastRowid = null;
+      }
+    } else if (inProgress && sameOrigin) {
+      const cursorRowidStr = accountDb.getMetaString("xb_fast_cursor_rowid");
+      const cursorFp = accountDb.getMetaString("xb_fast_cursor_fp");
+      if (cursorRowidStr && cursorFp) {
+        try {
+          const cursorRowid = BigInt(cursorRowidStr);
+          if (readXbRowFingerprint(xbDb, cursorRowid) === cursorFp) {
+            lastRowid = cursorRowid;
+            const remRow = xbDb
+              .prepare("SELECT COUNT(*) AS cnt FROM wx_chat WHERE rowid > ?")
+              .get(cursorRowid) as { cnt?: number | bigint } | undefined;
+            remainingEstimate = toSafeNumber(remRow?.cnt);
+          }
+        } catch {
+          lastRowid = null;
+        }
+      }
+    }
+  }
+
+  const chatColumns = `
+    rowid AS _cursor_rowid, id, session, speak, msg_type, content, xml, type, status, create_time,
+    msg_source, push_content, new_msgid, msg_seq, mutable_media_id_list, ex
+  `;
+  const selectFirstChunk = xbDb.prepare(
+    `SELECT ${chatColumns} FROM wx_chat ORDER BY rowid ASC LIMIT ?`
+  );
+  const selectNextChunk = xbDb.prepare(
+    `SELECT ${chatColumns} FROM wx_chat WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`
+  );
+  const emojiMd5CdnMap = buildXbEmojiMd5Map(xbDb, targetWxid);
+
+  const touchedSessions = new Set<string>();
+  const referencedMediaUrls = new Set<string>();
+  let processedMessages = 0;
+  let processedBytes = 0;
+  let addedMessages = 0;
+  let addedBytes = 0;
+  let chunksProcessed = 0;
+
+  accountDb.beginBulkIngest();
+  try {
+    while (true) {
+      throwIfImportAborted(signal);
+      const rows = (
+        lastRowid === null
+          ? selectFirstChunk.all(chunkSize)
+          : selectNextChunk.all(lastRowid, chunkSize)
+      ) as unknown as Array<WxBackupRawChatRow & { _cursor_rowid: bigint | number | string }>;
+      if (rows.length === 0) break;
+
+      const bySession = new Map<string, StoredMessage[]>();
+      let chunkEstBytes = 0;
+      let candidateRowsInChunk = 0;
+      for (const r of rows) {
+        const cursor = sqliteCursorValue(r._cursor_rowid);
+        if (cursor !== null) lastRowid = cursor;
+        const sessWxid = (r.session || "").trim();
+        if (!sessWxid || (filterSet && !filterSet.has(sessWxid))) continue;
+        const rowForParse: WxBackupRawChatRow =
+          r.id === null || r.id === undefined ? { ...r, id: r._cursor_rowid } : r;
+        const parsed = parseWxBackupChatRow(
+          rowForParse,
+          canonicalWxid,
+          metadata.friendsMap,
+          metadata.groupMembersMap,
+          targetWxid,
+          emojiMd5CdnMap
+        );
+        if (
+          (minTimeSec !== null && minTimeSec !== undefined && parsed.create_time < minTimeSec) ||
+          (maxTimeSec !== null && maxTimeSec !== undefined && parsed.create_time > maxTimeSec)
+        ) {
+          continue;
+        }
+        const msgSize = estimateMessageSize(parsed);
+        processedBytes += msgSize;
+        chunkEstBytes += msgSize;
+        candidateRowsInChunk += 1;
+        touchedSessions.add(sessWxid);
+        if (parsed.media_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(parsed.media_url);
+        if (parsed.thumb_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(parsed.thumb_url);
+
+        let list = bySession.get(sessWxid);
+        if (!list) {
+          list = [];
+          bySession.set(sessWxid, list);
+        }
+        list.push(parsed);
+      }
+
+      if (bySession.size > 0) {
+        const added = accountDb.upsertMessagesMultiSessionBatch(canonicalWxid, bySession, {
+          repairMediaAndMeta: mode === "full" ? true : "media_only",
+        });
+        if (added > 0) {
+          addedMessages += added;
+          const avgRowBytes =
+            candidateRowsInChunk > 0 ? chunkEstBytes / candidateRowsInChunk : 256;
+          addedBytes += Math.round(avgRowBytes * added);
+        }
+      }
+
+      chunksProcessed += 1;
+      if (isUnfiltered && lastRowid !== null) {
+        accountDb.setMetaEntries({
+          xb_fast_path: realXbPath,
+          xb_fast_first_fp: firstFp,
+          xb_fast_cursor_rowid: String(lastRowid),
+          xb_fast_cursor_fp: readXbRowFingerprint(xbDb, lastRowid),
+          xb_fast_in_progress: "1",
+        });
+      }
+      if (!hasDateFilter && chunksProcessed % 4 === 0 && touchedSessions.size > 0) {
+        accountDb.syncWatermarksFromStoredSessions(touchedSessions);
+      }
+
+      processedMessages += rows.length;
+      const sessionsCount = Math.max(sessionInputs.length, touchedSessions.size);
+      onMessageProgress?.({
+        processedMessages,
+        totalMessages: Math.max(remainingEstimate, processedMessages),
+        addedMessages,
+        addedBytes,
+        processedBytes,
+        sessionsCount,
+      });
+
+      if (rows.length === chunkSize) {
+        await yieldToEventLoop();
+      }
+    }
+
+    const pendingFtsRows = Math.max(
+      0,
+      accountDb.getMaxMessageRowid() - accountDb.getBulkFtsFlushedUpToRowid()
+    );
+    const sessionsCount = Math.max(sessionInputs.length, touchedSessions.size);
+    if (pendingFtsRows > 0) {
+      onIndexingStart?.(pendingFtsRows, sessionsCount, processedMessages, addedMessages);
+      await accountDb.flushBulkFtsChunked({
+        chunkSize: 15_000,
+        signal,
+        onProgress: ({ processedRows, totalRows, indexedRows }) => {
+          onIndexingProgress?.({
+            processedRows,
+            totalRows,
+            indexedRows,
+            sessionsCount,
+            processedMessages,
+            addedMessages,
+          });
+        },
+      });
+    }
+  } finally {
+    accountDb.endBulkIngest();
+    if (touchedSessions.size > 0) {
+      for (const sessWxid of touchedSessions) {
+        accountDb.syncGatewayTotalToStoredCount(sessWxid);
+      }
+      if (!hasDateFilter) {
+        accountDb.syncWatermarksFromStoredSessions(touchedSessions);
+      }
+    }
+  }
+
+  accountDb.reconcileSessionTypes();
+
+  if (isUnfiltered) {
+    backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, canonicalWxid, targetWxid, emojiMd5CdnMap);
+    accountDb.setMetaEntries({
+      xb_fast_path: realXbPath,
+      xb_fast_count: String(totalInXb),
+      xb_fast_max_rowid: String(maxRid),
+      xb_fast_first_fp: firstFp,
+      xb_fast_last_fp: lastFp,
+      xb_fast_in_progress: "0",
+      xb_fast_cursor_rowid: "",
+      xb_fast_cursor_fp: "",
+      emoji_md5_backfill_v1: "1",
+    });
+  }
+
+  return {
+    hasRows: true,
+    totalInXb,
+    processedMessages,
+    addedMessages,
+    addedBytes,
+    sessionsCount: Math.max(sessionInputs.length, touchedSessions.size),
+    touchedSessionIds: [...touchedSessions],
+    xbSessionIds: distinctSessionIds,
+    referencedMediaUrls,
+  };
+}
+
 /**
  * Direct shared-volume `.xb` fast-path merge:
  * When `amicite-protocol` and `amicite-app` share `/protocol-shares`, reads `<wxid>.xb`
@@ -404,9 +881,7 @@ export async function trySyncFromSharedXb(opts: {
     signal,
     onProgress,
   } = opts;
-  const hasDateFilter =
-    (minTimeSec !== null && minTimeSec !== undefined) ||
-    (maxTimeSec !== null && maxTimeSec !== undefined);
+
   const target = findMatchingSharedXbAccount(store, localMediaDir, wxid);
   if (!target) {
     return {
@@ -421,21 +896,40 @@ export async function trySyncFromSharedXb(opts: {
     };
   }
 
+  if (target.wxid !== wxid) {
+    store.linkAccountAlias(target.wxid, wxid, target.alias || "");
+  }
+  if (!store.getKV(`media_root:${wxid}`)) {
+    store.setKV(`media_root:${wxid}`, target.media_root_dir);
+  }
+
   const { db: xbDb, close } = openWxBackupDbReadOnly(target.xb_path);
   try {
-    const bounds = xbDb
-      .prepare(
-        "SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat"
-      )
-      .get() as {
-      cnt: number | bigint;
-      min_rid: number | bigint | null;
-      max_rid: number | bigint | null;
-    };
-    const totalInXb = toSafeNumber(bounds?.cnt);
-    const minRid = sqliteCursorValue(bounds?.min_rid);
-    const maxRid = sqliteCursorValue(bounds?.max_rid);
-    if (totalInXb <= 0 || minRid === null || maxRid === null) {
+    const ingested = await ingestOpenedXbDatabase({
+      xbDb,
+      xbPath: target.xb_path,
+      targetWxid: target.wxid,
+      canonicalWxid: wxid,
+      accountDb,
+      mode,
+      chunkSize: XB_FAST_CHUNK_SIZE,
+      filterSet,
+      minTimeSec,
+      maxTimeSec,
+      signal,
+      onMessageProgress: onProgress
+        ? ({ processedMessages, totalMessages, addedMessages, addedBytes, sessionsCount }) =>
+            onProgress({
+              processedMessages,
+              totalMessages,
+              addedMessages,
+              addedBytes,
+              sessionsCount,
+            })
+        : undefined,
+    });
+
+    if (!ingested.hasRows) {
       return {
         matched: false,
         processedMessages: 0,
@@ -443,255 +937,21 @@ export async function trySyncFromSharedXb(opts: {
         addedBytes: 0,
         estimatedSizeBytes: target.estimated_size_bytes,
         touchedSessionIds: [],
-        xbSessionIds: [],
+        xbSessionIds: ingested.xbSessionIds,
         referencedMediaUrls: new Set(),
       };
-    }
-
-    if (target.wxid !== wxid) {
-      store.linkAccountAlias(target.wxid, wxid, target.alias || "");
-    }
-    if (!store.getKV(`media_root:${wxid}`)) {
-      store.setKV(`media_root:${wxid}`, target.media_root_dir);
-    }
-
-    const firstFp = readXbRowFingerprint(xbDb, minRid);
-    const lastFp = readXbRowFingerprint(xbDb, maxRid);
-    const readDistinctXbSessionIds = () =>
-      (
-        xbDb
-          .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
-          .all() as Array<{ session: string }>
-      )
-        .map((r) => r.session.trim())
-        .filter(Boolean);
-
-    let lastRowid: bigint | number | null = null;
-    let remainingEstimate = totalInXb;
-
-    if (!filterSet && !hasDateFilter && mode !== "full") {
-      const prevPath = accountDb.getMetaString("xb_fast_path");
-      const prevCount = accountDb.getMetaNumber("xb_fast_count");
-      const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
-      const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
-      const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
-      const inProgress = accountDb.getMetaString("xb_fast_in_progress") === "1";
-
-      if (!inProgress && prevPath === target.xb_path && prevMaxRidStr && firstFp && firstFp === prevFirstFp) {
-        try {
-          const prevMaxRid = BigInt(prevMaxRidStr);
-          const curMaxBig = BigInt(String(maxRid));
-          const anchorFp = readXbRowFingerprint(xbDb, prevMaxRid);
-          if (anchorFp && anchorFp === prevLastFp) {
-            if (curMaxBig === prevMaxRid && totalInXb === prevCount) {
-              backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, wxid, target.wxid);
-              return {
-                matched: true,
-                xbAccountWxid: target.wxid,
-                processedMessages: 0,
-                addedMessages: 0,
-                addedBytes: 0,
-                estimatedSizeBytes: target.estimated_size_bytes,
-                touchedSessionIds: [],
-                xbSessionIds: readDistinctXbSessionIds(),
-                referencedMediaUrls: new Set(),
-              };
-            }
-            if (curMaxBig > prevMaxRid) {
-              lastRowid = prevMaxRid;
-              remainingEstimate = Math.max(1, totalInXb - prevCount);
-            }
-          }
-        } catch {
-          lastRowid = null;
-        }
-      } else if (prevPath === target.xb_path && firstFp && firstFp === prevFirstFp && inProgress) {
-        const cursorRowidStr = accountDb.getMetaString("xb_fast_cursor_rowid");
-        const cursorFp = accountDb.getMetaString("xb_fast_cursor_fp");
-        if (cursorRowidStr && cursorFp) {
-          try {
-            const cursorRowid = BigInt(cursorRowidStr);
-            if (readXbRowFingerprint(xbDb, cursorRowid) === cursorFp) {
-              lastRowid = cursorRowid;
-              const remRow = xbDb
-                .prepare("SELECT COUNT(*) AS cnt FROM wx_chat WHERE rowid > ?")
-                .get(cursorRowid) as { cnt?: number | bigint } | undefined;
-              remainingEstimate = toSafeNumber(remRow?.cnt);
-            }
-          } catch {
-            lastRowid = null;
-          }
-        }
-      }
-    }
-
-    const { friendsMap, groupsMap, groupMembersMap } = loadXbContactsAndGroups(xbDb);
-    const sessionRows = xbDb
-      .prepare("SELECT DISTINCT session FROM wx_chat WHERE session != ''")
-      .all() as Array<{ session: string }>;
-    const distinctSessionIds = sessionRows.map((r) => r.session.trim()).filter(Boolean);
-    const sessionInputs = buildXbSessionInputs({
-      distinctChatSessions: distinctSessionIds,
-      targetWxid: target.wxid,
-      friendsMap,
-      groupsMap,
-      groupMembersMap,
-      filterSet,
-      includeDirectoryOnlyFriends: false,
-    });
-    if (sessionInputs.length > 0) {
-      accountDb.upsertSessions(sessionInputs);
-    }
-
-    const chatColumns = `
-      rowid AS _cursor_rowid, id, session, speak, msg_type, content, xml, type, status, create_time,
-      msg_source, push_content, new_msgid, msg_seq, mutable_media_id_list, ex
-    `;
-    const selectFirstChunk = xbDb.prepare(
-      `SELECT ${chatColumns} FROM wx_chat ORDER BY rowid ASC LIMIT ?`
-    );
-    const selectNextChunk = xbDb.prepare(
-      `SELECT ${chatColumns} FROM wx_chat WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`
-    );
-
-    const emojiMd5CdnMap = buildXbEmojiMd5Map(xbDb, target.wxid);
-
-    const touchedSessions = new Set<string>();
-    const referencedMediaUrls = new Set<string>();
-    let processedMessages = 0;
-    let addedMessages = 0;
-    let addedBytes = 0;
-    let chunksProcessed = 0;
-
-    accountDb.beginBulkIngest();
-    try {
-      while (true) {
-        throwIfImportAborted(signal);
-        const rows = (
-          lastRowid === null
-            ? selectFirstChunk.all(XB_FAST_CHUNK_SIZE)
-            : selectNextChunk.all(lastRowid, XB_FAST_CHUNK_SIZE)
-        ) as unknown as Array<WxBackupRawChatRow & { _cursor_rowid: bigint | number | string }>;
-        if (rows.length === 0) break;
-
-        const bySession = new Map<string, StoredMessage[]>();
-        for (const r of rows) {
-          const cursor = sqliteCursorValue(r._cursor_rowid);
-          if (cursor !== null) lastRowid = cursor;
-          const sessWxid = (r.session || "").trim();
-          if (!sessWxid || (filterSet && !filterSet.has(sessWxid))) continue;
-          const rowForParse: WxBackupRawChatRow =
-            r.id === null || r.id === undefined ? { ...r, id: r._cursor_rowid } : r;
-          const parsed = parseWxBackupChatRow(
-            rowForParse,
-            wxid,
-            friendsMap,
-            groupMembersMap,
-            target.wxid,
-            emojiMd5CdnMap
-          );
-          if (
-            (minTimeSec !== null && minTimeSec !== undefined && parsed.create_time < minTimeSec) ||
-            (maxTimeSec !== null && maxTimeSec !== undefined && parsed.create_time > maxTimeSec)
-          ) {
-            continue;
-          }
-          let list = bySession.get(sessWxid);
-          if (!list) {
-            list = [];
-            bySession.set(sessWxid, list);
-          }
-          list.push(parsed);
-        }
-
-        let sliceStartMs = Date.now();
-        for (const [sessWxid, batch] of bySession.entries()) {
-          for (let offset = 0; offset < batch.length; offset += 250) {
-            const subBatch = batch.length > 250 ? batch.slice(offset, offset + 250) : batch;
-            const added = accountDb.upsertMessagesBatch(wxid, sessWxid, subBatch, {
-              repairMediaAndMeta: mode === "full" ? true : "media_only",
-            });
-            touchedSessions.add(sessWxid);
-            if (added > 0) {
-              addedMessages += added;
-              for (const m of subBatch) {
-                addedBytes += estimateMessageSize(m);
-                if (m.media_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.media_url);
-                if (m.thumb_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(m.thumb_url);
-              }
-            }
-            if (Date.now() - sliceStartMs >= 25) {
-              await yieldToEventLoop();
-              sliceStartMs = Date.now();
-            }
-          }
-        }
-
-        chunksProcessed += 1;
-        if (!filterSet && !hasDateFilter && lastRowid !== null) {
-          accountDb.setMetaEntries({
-            xb_fast_path: target.xb_path,
-            xb_fast_first_fp: firstFp,
-            xb_fast_cursor_rowid: String(lastRowid),
-            xb_fast_cursor_fp: readXbRowFingerprint(xbDb, lastRowid),
-            xb_fast_in_progress: "1",
-          });
-        }
-        if (!hasDateFilter && chunksProcessed % 4 === 0 && touchedSessions.size > 0) {
-          accountDb.syncWatermarksFromStoredSessions(touchedSessions);
-        }
-
-        processedMessages += rows.length;
-        onProgress?.({
-          processedMessages,
-          totalMessages: Math.max(remainingEstimate, processedMessages),
-          addedMessages,
-          addedBytes,
-          sessionsCount: Math.max(sessionInputs.length, touchedSessions.size),
-        });
-
-        if (rows.length === XB_FAST_CHUNK_SIZE) {
-          await yieldToEventLoop();
-        }
-      }
-    } finally {
-      accountDb.endBulkIngest();
-      if (touchedSessions.size > 0) {
-        for (const sessWxid of touchedSessions) {
-          accountDb.syncGatewayTotalToStoredCount(sessWxid);
-        }
-        if (!hasDateFilter) {
-          accountDb.syncWatermarksFromStoredSessions(touchedSessions);
-        }
-      }
-    }
-
-    accountDb.reconcileSessionTypes();
-
-    if (!filterSet && !hasDateFilter) {
-      backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, wxid, target.wxid, emojiMd5CdnMap);
-      accountDb.setMetaEntries({
-        xb_fast_path: target.xb_path,
-        xb_fast_count: String(totalInXb),
-        xb_fast_max_rowid: String(maxRid),
-        xb_fast_first_fp: firstFp,
-        xb_fast_last_fp: lastFp,
-        xb_fast_in_progress: "0",
-        xb_fast_cursor_rowid: "",
-        xb_fast_cursor_fp: "",
-      });
     }
 
     return {
       matched: true,
       xbAccountWxid: target.wxid,
-      processedMessages,
-      addedMessages,
-      addedBytes,
+      processedMessages: ingested.processedMessages,
+      addedMessages: ingested.addedMessages,
+      addedBytes: ingested.addedBytes,
       estimatedSizeBytes: target.estimated_size_bytes,
-      touchedSessionIds: [...touchedSessions],
-      xbSessionIds: distinctSessionIds,
-      referencedMediaUrls,
+      touchedSessionIds: ingested.touchedSessionIds,
+      xbSessionIds: ingested.xbSessionIds,
+      referencedMediaUrls: ingested.referencedMediaUrls,
     };
   } finally {
     close();

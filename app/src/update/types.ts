@@ -94,6 +94,7 @@ export interface SelfUpdateOptions {
   hostPackageJsonPath?: string;
   bundlePublicKeyPem?: string;
   requireBundleSignature?: boolean;
+  allowBundleUpdate?: boolean;
   canStartUpdate?: () =>
     | Promise<{ allowed: boolean; reason?: string }>
     | { allowed: boolean; reason?: string };

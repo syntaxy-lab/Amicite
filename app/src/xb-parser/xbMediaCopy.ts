@@ -31,7 +31,19 @@ export async function linkOrCopyFile(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === "EEXIST") {
-      return "exists";
+      try {
+        const [srcSt, dstSt] = await Promise.all([
+          fs.promises.stat(src),
+          fs.promises.stat(dst),
+        ]);
+        if (srcSt.size === dstSt.size) {
+          return "exists";
+        }
+        await fs.promises.unlink(dst);
+        return await linkOrCopyFile(src, dst);
+      } catch {
+        return "exists";
+      }
     }
     if (code && HARDLINK_FALLBACK_ERRNOS.has(code)) {
       await fs.promises.copyFile(src, dst);

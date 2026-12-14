@@ -1,9 +1,9 @@
 import type { StoredMessage } from "../domain/entities.js";
-import { estimateMessageSize } from "../domain/messagePrimitives.js";
 import {
   extractRawMsgMeta,
   isAfterCursor,
   mapProtocolBackupPhase,
+  mapProtocolRestorePhase,
   normalizeProgressRatio,
   normalizeProtocolMessage,
   normalizeProtocolSession,
@@ -11,6 +11,7 @@ import {
   type ProtocolBackupStatusResponse,
   type ProtocolBackupVersionResponse,
   type ProtocolListResponse,
+  type ProtocolRestoreStatusResponse,
   type ProtocolSessChatResponse,
   type ProtocolSessListResponse,
 } from "./protocolNormalizers.js";
@@ -23,25 +24,11 @@ import {
 import type {
   RemoteBackupPrepareResult,
   RemoteBackupStatus,
+  RemoteRestoreStatus,
   RemoteSessionDescriptor,
-  RestoreBatchResult,
-  RestoreSessionPayload,
   StreamMessagesChunk,
   SyncMessageCursor,
 } from "./types.js";
-
-const MAX_RESTORE_COOLDOWN = 1024;
-const RESTORE_COOLDOWN_MS = 60_000;
-
-function pruneRestoreCooldown(restoreCooldown: Map<string, number>, now = Date.now()): void {
-  if (restoreCooldown.size < MAX_RESTORE_COOLDOWN) return;
-  for (const [k, ts] of restoreCooldown) {
-    if (now - ts > RESTORE_COOLDOWN_MS || restoreCooldown.size >= MAX_RESTORE_COOLDOWN) {
-      restoreCooldown.delete(k);
-      if (restoreCooldown.size < MAX_RESTORE_COOLDOWN * 0.75) break;
-    }
-  }
-}
 
 const PORT_OCCUPIED_MSG =
   "备份端口 8015 被占用，请检查飞牛是否同时开启了原生「微备份」或存在重复的协议容器";
@@ -447,69 +434,163 @@ export async function* streamProtocolSessionMessages(
 export interface ProtocolRestoreResponse {
   code?: number;
   msg?: string;
-  accepted?: number;
+  restore_status?: number | string;
+  restore_msg?: string;
+  restore_proc?: number | string;
 }
 
-export async function pushProtocolRestoreBatch(
+export async function pollProtocolRemoteRestore(
   http: ResilientHttpClient,
-  restoreCooldown: Map<string, number>,
   wxid: string,
-  sess: RestoreSessionPayload,
-  messages: StoredMessage[],
   signal?: AbortSignal
-): Promise<RestoreBatchResult> {
+): Promise<RemoteRestoreStatus> {
+  const cleanWxid = wxid.trim();
+  if (!cleanWxid) {
+    throw new BridgeClientError("回传手机参数缺失：账号标识为空", 400);
+  }
+  if (!http.isConfigured()) {
+    throw new BridgeClientError("未配置本地协议服务地址 (WX_PROTOCOL_URL)，无法查询传回手机状态", 503);
+  }
+  const data = await http.requestJson<ProtocolRestoreStatusResponse>(
+    `/api/wx/restore_status?w=${encodeURIComponent(cleanWxid)}`,
+    { method: "GET", signal, timeoutMs: 20_000 }
+  );
+  if (isProtocolNotLoggedIn(data?.code)) {
+    throw new ProtocolNotLoggedInError(data?.msg || "请先扫码登录微信后再执行回传手机");
+  }
+  if (data?.code === 1104) {
+    throw new BridgeRateLimitError(data?.msg || "协议端回传通道繁忙，正在自动重试", 2);
+  }
+  if (data?.code === 1118) {
+    return {
+      phase: "error",
+      proc: 0,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 0,
+      totalCount: 0,
+      msg: PORT_OCCUPIED_MSG,
+    };
+  }
+  const rawStatus = data?.restore_status ?? data?.backup_status;
+  const rawProc = data?.restore_proc ?? data?.backup_proc;
+  const rawRestoreMsg = String(data?.restore_msg ?? data?.backup_msg ?? "").trim();
+  const fallbackMsg =
+    data?.msg && String(data.msg).trim().toLowerCase() !== "ok" ? String(data.msg).trim() : "";
+
+  if (data?.code === 1105) {
+    const mapped = mapProtocolRestorePhase(rawStatus);
+    return {
+      phase: mapped === "waiting" ? "waiting" : "transferring",
+      proc: normalizeProgressRatio(rawProc),
+      speedBps: Math.max(0, Number(data.speed || 0) || 0),
+      etaMs: Math.max(0, Number(data.remaining_time || 0) || 0),
+      transferredCount: Math.max(0, Number(data.index || 0) || 0),
+      totalCount: Math.max(0, Number(data.total || 0) || 0),
+      msg: rawRestoreMsg || fallbackMsg || "正在向手机微信端回传聊天记录...",
+    };
+  }
+
+  if (data?.code !== undefined && data.code !== 1) {
+    return {
+      phase: "error",
+      proc: 0,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 0,
+      totalCount: 0,
+      msg: rawRestoreMsg || fallbackMsg || `协议端返回回传异常状态 (${data.code})`,
+    };
+  }
+
+  const phase = mapProtocolRestorePhase(rawStatus);
+  return {
+    phase,
+    proc: phase === "completed" ? 1 : normalizeProgressRatio(rawProc),
+    speedBps: Math.max(0, Number(data?.speed || 0) || 0),
+    etaMs: Math.max(0, Number(data?.remaining_time || 0) || 0),
+    transferredCount: Math.max(0, Number(data?.index || 0) || 0),
+    totalCount: Math.max(0, Number(data?.total || 0) || 0),
+    msg: rawRestoreMsg || fallbackMsg,
+  };
+}
+
+export async function startProtocolRemoteRestore(
+  http: ResilientHttpClient,
+  wxid: string,
+  sessionIds: string[],
+  signal?: AbortSignal
+): Promise<RemoteRestoreStatus> {
   if (signal?.aborted) {
     throw new DOMException("Restore aborted", "AbortError");
   }
   const cleanWxid = wxid.trim();
-  const cleanSess = sess.wxid.trim();
-  if (!cleanWxid || !cleanSess) {
-    throw new BridgeClientError("回传手机参数缺失：账号或会话标识为空", 400);
+  const cleanSessions = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
+  if (!cleanWxid || cleanSessions.length === 0) {
+    throw new BridgeClientError("回传手机参数缺失：账号或选定会话列表为空", 400);
   }
   if (!http.isConfigured()) {
     throw new BridgeClientError("未配置本地协议服务地址 (WX_PROTOCOL_URL)，无法执行传回手机", 503);
   }
 
-  const dedupeKey = `${cleanWxid}::${cleanSess}`;
-  const now = Date.now();
-  pruneRestoreCooldown(restoreCooldown, now);
-  const lastTriggered = restoreCooldown.get(dedupeKey) ?? 0;
-
-  let acceptedCount = messages.length;
-  if (now - lastTriggered > RESTORE_COOLDOWN_MS) {
-    const sp = new URLSearchParams({ w: cleanWxid, sessions: cleanSess });
-    const data = await http.requestJson<ProtocolRestoreResponse>(
-      `/api/wx/restore?${sp.toString()}`,
-      {
-        method: "GET",
-        signal,
-        timeoutMs: 15_000,
-      }
+  const sp = new URLSearchParams({
+    w: cleanWxid,
+    sessions: cleanSessions.join(","),
+  });
+  const data = await http.requestJson<ProtocolRestoreResponse>(
+    `/api/wx/restore?${sp.toString()}`,
+    {
+      method: "GET",
+      signal,
+      timeoutMs: 15_000,
+    }
+  );
+  if (isProtocolNotLoggedIn(data?.code)) {
+    throw new ProtocolNotLoggedInError(data?.msg || "请先扫码登录微信后再执行回传手机");
+  }
+  if (data?.code === 1104) {
+    throw new BridgeRateLimitError(data?.msg || "协议端回传通道繁忙，请稍后重试", 2);
+  }
+  if (data?.code === 1118) {
+    throw new BridgeClientError(PORT_OCCUPIED_MSG, 409);
+  }
+  if (!data || typeof data.code !== "number" || data.code !== 1) {
+    throw new BridgeClientError(
+      data?.restore_msg || data?.msg || `协议端拒绝回传请求 (code=${String(data?.code ?? "invalid")})`,
+      502
     );
-    if (isProtocolNotLoggedIn(data?.code)) {
-      throw new ProtocolNotLoggedInError(data?.msg || "请先扫码登录微信后再执行回传手机");
-    }
-    if (data?.code === 1104) {
-      throw new BridgeRateLimitError(data?.msg || "协议端回传通道繁忙，请稍后重试", 2);
-    }
-    if (!data || typeof data.code !== "number" || data.code !== 1) {
-      throw new BridgeClientError(
-        data?.msg || `协议端拒绝回传请求 (code=${String(data?.code ?? "invalid")})`,
-        502
-      );
-    }
-    restoreCooldown.set(dedupeKey, now);
-    if (typeof data.accepted === "number" && Number.isFinite(data.accepted) && data.accepted >= 0) {
-      acceptedCount = Math.min(messages.length, data.accepted);
-    }
   }
 
-  let bytesSent = 0;
-  for (const m of messages) {
-    bytesSent += estimateMessageSize(m);
+  const polled = await pollProtocolRemoteRestore(http, cleanWxid, signal).catch(() => null);
+  if (polled && polled.phase !== "idle") {
+    return polled;
   }
+
+  const initialPhase = mapProtocolRestorePhase(data.restore_status);
   return {
-    accepted: acceptedCount,
-    bytesSent,
+    phase: initialPhase !== "idle" ? initialPhase : "waiting",
+    proc: initialPhase === "completed" ? 1 : Math.max(0.02, normalizeProgressRatio(data.restore_proc)),
+    speedBps: 0,
+    etaMs: 0,
+    transferredCount: 0,
+    totalCount: cleanSessions.length,
+    msg:
+      String(data.restore_msg || "").trim() ||
+      (data.msg && String(data.msg).trim().toLowerCase() !== "ok" ? String(data.msg).trim() : "") ||
+      `已在协议端发起 ${cleanSessions.length} 个会话回传，请在手机微信端确认接收`,
   };
+}
+
+export async function abortProtocolRemoteRestore(
+  http: ResilientHttpClient,
+  wxid: string
+): Promise<void> {
+  const cleanWxid = wxid.trim();
+  if (!http.isConfigured() || !cleanWxid) return;
+  await http
+    .requestJson(`/api/wx/restore_break?w=${encodeURIComponent(cleanWxid)}`, {
+      method: "GET",
+      timeoutMs: 8000,
+    })
+    .catch(() => null);
 }

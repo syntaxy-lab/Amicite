@@ -7,7 +7,7 @@ import type {
   HttpByteStreamRequest,
   HttpByteStreamResponder,
 } from "../domain/httpStream.js";
-import type { MediaStoragePort } from "../domain/ports.js";
+import type { MediaResolveOptions, MediaStoragePort } from "../domain/ports.js";
 import { MEDIA_CACHE_CONTROL } from "../shared/constants.js";
 import {
   ACCOUNT_BUCKET_REL_RE,
@@ -33,6 +33,74 @@ export {
   sendFileWithRange,
   sniffImageMimeFromBuffer,
 };
+
+export async function resolveLocalMediaFileInRoots(
+  rawPathname: string,
+  roots: string[]
+): Promise<{ fullPath: string; stat: fs.Stats } | null> {
+  if (roots.length === 0) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPathname.split("?")[0] ?? "");
+  } catch {
+    return null;
+  }
+
+  const isWeChatFiles = decoded.startsWith("/WeChatFiles/");
+  const isAccountBucketRel = ACCOUNT_BUCKET_REL_RE.test(decoded);
+  if (!isWeChatFiles && !isAccountBucketRel) {
+    return null;
+  }
+
+  const relPath = isWeChatFiles ? decoded.slice(1) : `WeChatFiles${decoded}`;
+  const directRelPath = decoded.slice(1);
+  for (const rawRoot of roots) {
+    if (!rawRoot) continue;
+    const root = path.resolve(rawRoot);
+    const candidates = [
+      path.resolve(root, "data", relPath),
+      path.resolve(root, relPath),
+      ...(isAccountBucketRel
+        ? [path.resolve(root, "data", directRelPath), path.resolve(root, directRelPath)]
+        : []),
+    ];
+    for (const fullPath of candidates) {
+      if (fullPath !== root && !fullPath.startsWith(root + path.sep)) {
+        continue;
+      }
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.isFile()) return { fullPath, stat };
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+export async function resolveCachedMediaBinInDirs(
+  rawUrl: string,
+  cacheDirs: string[]
+): Promise<string | null> {
+  if (!isCacheableMediaPath(rawUrl) || cacheDirs.length === 0) return null;
+  const key = crypto.createHash("sha256").update(rawUrl).digest("hex");
+  const seen = new Set<string>();
+  for (const dir of cacheDirs) {
+    if (!dir) continue;
+    const resolvedDir = path.resolve(dir);
+    if (seen.has(resolvedDir)) continue;
+    seen.add(resolvedDir);
+    const binPath = path.join(resolvedDir, `${key}.bin`);
+    try {
+      const st = await fs.promises.stat(binPath);
+      if (st.isFile() && st.size > 0) return binPath;
+    } catch {
+      // cache miss
+    }
+  }
+  return null;
+}
 
 /**
  * 纯本地媒体服务：
@@ -97,56 +165,41 @@ export class MediaServer implements MediaStoragePort {
     return trimmed;
   }
 
-  private getMediaRoots(): string[] {
-    return [...(this.localMediaRoot ? [this.localMediaRoot] : []), ...this.extraStorageDirs];
+  private getMediaRoots(preferredDirs?: string[]): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushDir = (dir?: string) => {
+      const trimmed = dir?.trim();
+      if (!trimmed) return;
+      const resolved = path.resolve(trimmed);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+    };
+    for (const d of preferredDirs ?? []) {
+      pushDir(d);
+    }
+    pushDir(this.localMediaRoot);
+    for (const d of this.extraStorageDirs) {
+      pushDir(d);
+    }
+    return out;
   }
 
   private async findLocalMediaFile(
-    rawPathname: string
+    rawPathname: string,
+    preferredDirs?: string[]
   ): Promise<{ fullPath: string; stat: fs.Stats } | null> {
-    const roots = this.getMediaRoots();
-    if (roots.length === 0) return null;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(rawPathname.split("?")[0] ?? "");
-    } catch {
-      return null;
-    }
-
-    const isWeChatFiles = decoded.startsWith("/WeChatFiles/");
-    const isAccountBucketRel = ACCOUNT_BUCKET_REL_RE.test(decoded);
-    if (!isWeChatFiles && !isAccountBucketRel) {
-      return null;
-    }
-
-    const relPath = isWeChatFiles ? decoded.slice(1) : `WeChatFiles${decoded}`;
-    const directRelPath = decoded.slice(1);
-    for (const root of roots) {
-      const candidates = [
-        path.resolve(root, "data", relPath),
-        path.resolve(root, relPath),
-        ...(isAccountBucketRel
-          ? [path.resolve(root, "data", directRelPath), path.resolve(root, directRelPath)]
-          : []),
-      ];
-      for (const fullPath of candidates) {
-        if (fullPath !== root && !fullPath.startsWith(root + path.sep)) {
-          continue;
-        }
-        try {
-          const stat = await fs.promises.stat(fullPath);
-          if (stat.isFile()) return { fullPath, stat };
-        } catch {
-          continue;
-        }
-      }
-    }
-    return null;
+    return resolveLocalMediaFileInRoots(rawPathname, this.getMediaRoots(preferredDirs));
   }
 
-  private async materializeLocalWxenToCache(rawUrl: string): Promise<string | null> {
+  private async materializeLocalWxenToCache(
+    rawUrl: string,
+    preferredDirs?: string[]
+  ): Promise<string | null> {
     if (!this.cacheDir || this.maxCacheBytes <= 0) return null;
-    const localHit = await this.findLocalMediaFile(rawUrl);
+    const localHit = await this.findLocalMediaFile(rawUrl, preferredDirs);
     if (!localHit) return null;
     if (!(await isWxenFileAsync(localHit.fullPath))) return null;
 
@@ -197,30 +250,18 @@ export class MediaServer implements MediaStoragePort {
     }
   }
 
-  async ensureCachedFilePath(rawUrl: string): Promise<string | null> {
+  async ensureCachedFilePath(rawUrl: string, opts?: MediaResolveOptions): Promise<string | null> {
     if (!isCacheableMediaPath(rawUrl)) return null;
-    const key = crypto.createHash("sha256").update(rawUrl).digest("hex");
-    if (this.cacheDir && this.maxCacheBytes > 0) {
-      const binPath = path.join(this.cacheDir, `${key}.bin`);
-      try {
-        const st = await fs.promises.stat(binPath);
-        if (st.isFile() && st.size > 0) return binPath;
-      } catch {
-        // cache miss
-      }
-    }
-    for (const dir of this.extraStorageDirs) {
-      const binPath = path.join(dir, "media_cache", `${key}.bin`);
-      try {
-        const st = await fs.promises.stat(binPath);
-        if (st.isFile() && st.size > 0) return binPath;
-      } catch {
-        // continue searching
-      }
-    }
+    const candidateCacheDirs = [
+      ...(opts?.preferredCacheDir ? [opts.preferredCacheDir] : []),
+      ...(this.cacheDir && this.maxCacheBytes > 0 ? [this.cacheDir] : []),
+      ...this.extraStorageDirs.map((dir) => path.join(dir, "media_cache")),
+    ];
+    const cachedHit = await resolveCachedMediaBinInDirs(rawUrl, candidateCacheDirs);
+    if (cachedHit) return cachedHit;
     const fetched = await this.fetchAndCacheFromUpstream(rawUrl);
     if (fetched?.binPath) return fetched.binPath;
-    return this.materializeLocalWxenToCache(rawUrl);
+    return this.materializeLocalWxenToCache(rawUrl, opts?.preferredDirs);
   }
 
   private async fetchUpstreamRelativeBinaryToCache(
@@ -375,13 +416,16 @@ export class MediaServer implements MediaStoragePort {
     return null;
   }
 
-  async resolveReadableLocalOrCachedFilePath(rawUrl: string): Promise<string | null> {
+  async resolveReadableLocalOrCachedFilePath(
+    rawUrl: string,
+    opts?: MediaResolveOptions
+  ): Promise<string | null> {
     if (!isCacheableMediaPath(rawUrl)) return null;
-    const localHit = await this.findLocalMediaFile(rawUrl);
+    const localHit = await this.findLocalMediaFile(rawUrl, opts?.preferredDirs);
     if (localHit && localHit.stat.size > 0 && !(await isWxenFileAsync(localHit.fullPath))) {
       return localHit.fullPath;
     }
-    return this.ensureCachedFilePath(rawUrl);
+    return this.ensureCachedFilePath(rawUrl, opts);
   }
 
   async fetchAndCacheFromUpstream(

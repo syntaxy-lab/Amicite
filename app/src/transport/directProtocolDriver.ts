@@ -1,6 +1,5 @@
 import { appLogStore } from "../core/logger.js";
 import { restartProtocolContainerIfPresent } from "../docker/dockerEngineClient.js";
-import type { StoredMessage } from "../domain/entities.js";
 import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 import {
   mapProtocolBackupPhase,
@@ -16,10 +15,12 @@ import {
 } from "./protocolNormalizers.js";
 import {
   abortProtocolRemoteBackup,
+  abortProtocolRemoteRestore,
   listProtocolRemoteSessions,
   pollProtocolRemoteBackup,
+  pollProtocolRemoteRestore,
   prepareProtocolRemoteBackup,
-  pushProtocolRestoreBatch,
+  startProtocolRemoteRestore,
   streamProtocolSessionMessages,
 } from "./protocolStreamAndBackup.js";
 import {
@@ -34,9 +35,8 @@ import type {
   RemoteAccountDescriptor,
   RemoteBackupPrepareResult,
   RemoteBackupStatus,
+  RemoteRestoreStatus,
   RemoteSessionDescriptor,
-  RestoreBatchResult,
-  RestoreSessionPayload,
   StreamMessagesChunk,
   SyncMessageCursor,
   WeChatTransportDriver,
@@ -46,6 +46,7 @@ export {
   isAfterCursor,
   mapProtocolBackupPhase,
   mapProtocolQrState,
+  mapProtocolRestorePhase,
   normalizeProtocolMessage,
   normalizeProtocolSession,
   stripCommercialFields,
@@ -71,7 +72,6 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   readonly driverName: string;
   private readonly http: ResilientHttpClient;
   private readonly sessions = new Map<string, ProtocolQrMeta>();
-  private readonly restoreCooldown = new Map<string, number>();
   private readonly localFreqSettleMs: number;
   private readonly protocolResetCooldownMs: number;
   private readonly customResetProtocol?: () => Promise<boolean>;
@@ -635,19 +635,19 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     yield* streamProtocolSessionMessages(this.http, wxid, sessWxid, cursor, signal);
   }
 
-  async pushRestoreBatch(
+  async startRemoteRestore(
     wxid: string,
-    sess: RestoreSessionPayload,
-    messages: StoredMessage[],
+    sessionIds: string[],
     signal?: AbortSignal
-  ): Promise<RestoreBatchResult> {
-    return pushProtocolRestoreBatch(
-      this.http,
-      this.restoreCooldown,
-      wxid,
-      sess,
-      messages,
-      signal
-    );
+  ): Promise<RemoteRestoreStatus> {
+    return startProtocolRemoteRestore(this.http, wxid, sessionIds, signal);
+  }
+
+  async pollRemoteRestore(wxid: string, signal?: AbortSignal): Promise<RemoteRestoreStatus> {
+    return pollProtocolRemoteRestore(this.http, wxid, signal);
+  }
+
+  async abortRemoteRestore(wxid: string): Promise<void> {
+    return abortProtocolRemoteRestore(this.http, wxid);
   }
 }

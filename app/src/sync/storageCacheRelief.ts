@@ -6,7 +6,7 @@ import type { SqliteStore } from "../db/sqliteStore.js";
 import type { MediaServer } from "../media/mediaServer.js";
 import { openWxBackupDbReadOnly } from "../xb-parser/xbScanner.js";
 import { normalizeWxBackupTimestamp, sqliteCursorValue, toSafeNumber } from "../xb-parser/xbTypes.js";
-import { inspectSharedXbSyncState } from "./localXbFastSync.js";
+import { inspectSharedXbSyncState, isXbFileSyncedToAccountDb } from "./localXbFastSync.js";
 
 const ENCRYPTED_OR_TEMP_FILE_RE =
   /^(?:Backup\.db(?:-(?:shm|wal|journal))?|BAK_\d+(?:_.*)?|.*\.(?:tmp|temp|part|enc_tmp))$/i;
@@ -357,7 +357,17 @@ async function resolveUniqueRoots(cfg: AppConfig, store: SqliteStore): Promise<s
           () => true,
           () => false
         );
-      const key = st.dev || st.ino ? `${st.dev}:${st.ino}` : real;
+      let key = st.dev || st.ino ? `${st.dev}:${st.ino}` : real;
+      if (st.ino) {
+        try {
+          const fsSt = await fs.promises.statfs(real);
+          if (fsSt.blocks > 0 && fsSt.bsize > 0) {
+            key = `ino:${st.ino}:fs:${fsSt.blocks}:${fsSt.bsize}`;
+          }
+        } catch {
+          // keep dev:ino fallback
+        }
+      }
       const prev = byInode.get(key);
       if (!prev || (!prev.writable && writable)) {
         byInode.set(key, { path: real, writable });
@@ -674,16 +684,27 @@ function verifyXbCoverageAgainstDb(
     return { synced: false, hasRows: false };
   }
 
-  // 1. 若有记录显式写入的 copy 迁移凭证且时间戳匹配，直接认为 .xb 已完整导入
+  // 1. 若有记录显式写入的 copy 迁移凭证且时间戳匹配，或符合 SSOT xb_fast_* 权威水位，直接认为 .xb 已完整导入
+  const dirBase = path.basename(realSourceDir);
   const recorded = loadImportedWxBackupSources(store).find(
     (r) =>
-      safeRealpathSync(r.source_dir) === realSourceDir &&
       r.wxid === canonicalWxid &&
       r.media_mode === "copy" &&
-      r.xb_stamp === statStamp
+      r.xb_stamp === statStamp &&
+      (safeRealpathSync(r.source_dir) === realSourceDir ||
+        (dirBase.length > 0 && path.basename(safeRealpathSync(r.source_dir)) === dirBase))
   );
   if (recorded) {
     return { synced: true, hasRows: accountDb.getSummary().messages_count > 0 };
+  }
+  const fastSynced = isXbFileSyncedToAccountDb({
+    store,
+    xbPath,
+    canonicalWxid,
+    useCache: false,
+  });
+  if (fastSynced.synced) {
+    return { synced: true, hasRows: fastSynced.hasRows };
   }
 
   // 2. 回退校验：读取 .xb 头部计数与首/中/末样本消息是否存在于当前 AccountDb

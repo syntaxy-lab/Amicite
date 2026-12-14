@@ -54,6 +54,7 @@ export interface UpdateRuntimeEnv {
   buildDate: string;
   updatePublicKeyPem: string;
   requireBundleSignature: boolean;
+  allowBundleUpdate: boolean;
 }
 
 function defaultDataDir(): string {
@@ -395,6 +396,7 @@ export function readUpdateRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Upda
     updatePublicKeyPem:
       (env.AMICITE_UPDATE_PUBLIC_KEY?.trim() || DEFAULT_UPDATE_PUBLIC_KEY_PEM).replace(/\\n/g, "\n"),
     requireBundleSignature: env.AMICITE_REQUIRE_BUNDLE_SIGNATURE === "true",
+    allowBundleUpdate: env.AMICITE_ALLOW_BUNDLE_UPDATE === "true",
   };
 }
 

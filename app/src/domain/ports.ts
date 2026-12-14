@@ -59,9 +59,18 @@ export interface AccountIngestPort extends AccountSummaryPort {
   addBackupHistory(item: BackupHistoryItem): void;
 }
 
+export interface MediaResolveOptions {
+  preferredDirs?: string[];
+  preferredCacheDir?: string;
+}
+
 export interface MediaStoragePort {
   setExtraStorageDirs(dirs: string[]): void;
-  resolveReadableLocalOrCachedFilePath(rawUrl: string): Promise<string | null>;
+  ensureCachedFilePath(rawUrl: string, opts?: MediaResolveOptions): Promise<string | null>;
+  resolveReadableLocalOrCachedFilePath(
+    rawUrl: string,
+    opts?: MediaResolveOptions
+  ): Promise<string | null>;
   clearCache(): Promise<number>;
   getCacheBytes(): number;
 }

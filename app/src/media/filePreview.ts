@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { FileMessageMeta } from "../domain/entities.js";
@@ -6,8 +5,12 @@ import type {
   HttpByteStreamRequest,
   HttpByteStreamResponder,
 } from "../domain/httpStream.js";
-import { isCacheableMediaPath, sendFileWithRange } from "./mediaServer.js";
-import { isWxenFileAsync, isWxenFileSync } from "./wxenFormat.js";
+import {
+  resolveCachedMediaBinInDirs,
+  resolveLocalMediaFileInRoots,
+  sendFileWithRange,
+} from "./mediaServer.js";
+import { isWxenFileAsync } from "./wxenFormat.js";
 import {
   decodeTextSmart,
   decodeXmlEntities,
@@ -266,95 +269,6 @@ export function buildContentDisposition(
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
-function resolveLocalShareFilePath(localMediaDir: string | undefined, mediaUrl: string): string | null {
-  if (!localMediaDir || !mediaUrl) return null;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(mediaUrl.split("?")[0] ?? "");
-  } catch {
-    return null;
-  }
-  if (!decoded.startsWith("/WeChatFiles/")) return null;
-  const mediaRoot = path.resolve(localMediaDir);
-  const candidates = [
-    path.resolve(mediaRoot, "data", decoded.slice(1)),
-    path.resolve(mediaRoot, decoded.slice(1)),
-  ];
-
-  for (const fullPath of candidates) {
-    if (fullPath !== mediaRoot && !fullPath.startsWith(mediaRoot + path.sep)) {
-      continue;
-    }
-    try {
-      const st = fs.statSync(fullPath);
-      if (st.isFile() && st.size > 0 && !isWxenFileSync(fullPath)) return fullPath;
-    } catch {
-      // ignore missing path
-    }
-  }
-  return null;
-}
-
-function resolveCachedFilePath(mediaCacheDir: string | undefined, mediaUrl: string): string | null {
-  if (!mediaCacheDir || !isCacheableMediaPath(mediaUrl)) return null;
-  const resolvedDir = path.resolve(mediaCacheDir);
-  const key = crypto.createHash("sha256").update(mediaUrl).digest("hex");
-  const binPath = path.join(resolvedDir, `${key}.bin`);
-  try {
-    const st = fs.statSync(binPath);
-    if (st.isFile() && st.size > 0) return binPath;
-  } catch {
-    // ignore missing cache file
-  }
-  return null;
-}
-
-async function resolveLocalShareFilePathAsync(
-  localMediaDir: string | undefined,
-  mediaUrl: string
-): Promise<string | null> {
-  if (!localMediaDir || !mediaUrl) return null;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(mediaUrl.split("?")[0] ?? "");
-  } catch {
-    return null;
-  }
-  if (!decoded.startsWith("/WeChatFiles/")) return null;
-  const mediaRoot = path.resolve(localMediaDir);
-  const candidates = [
-    path.resolve(mediaRoot, "data", decoded.slice(1)),
-    path.resolve(mediaRoot, decoded.slice(1)),
-  ];
-  for (const fullPath of candidates) {
-    if (fullPath !== mediaRoot && !fullPath.startsWith(mediaRoot + path.sep)) continue;
-    try {
-      const st = await fs.promises.stat(fullPath);
-      if (st.isFile() && st.size > 0 && !(await isWxenFileAsync(fullPath))) return fullPath;
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
-async function resolveCachedFilePathAsync(
-  mediaCacheDir: string | undefined,
-  mediaUrl: string
-): Promise<string | null> {
-  if (!mediaCacheDir || !isCacheableMediaPath(mediaUrl)) return null;
-  const resolvedDir = path.resolve(mediaCacheDir);
-  const key = crypto.createHash("sha256").update(mediaUrl).digest("hex");
-  const binPath = path.join(resolvedDir, `${key}.bin`);
-  try {
-    const st = await fs.promises.stat(binPath);
-    if (st.isFile() && st.size > 0) return binPath;
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 async function readLocalFileSliceAsync(
   filePath: string,
   maxBytes: number
@@ -388,6 +302,7 @@ export interface FileResolutionContext {
   meta: FileMessageMeta | null;
   localMediaDir?: string;
   mediaCacheDir?: string;
+  resolveReadableMedia?: (mediaUrl: string) => Promise<string | null>;
   ensureMediaCached?: (mediaUrl: string) => Promise<string | null>;
 }
 
@@ -399,24 +314,22 @@ function buildRawUrls(wxid: string, sess: string, id: string): { rawUrl: string;
   };
 }
 
-export function resolveLocalOrCachedFilePath(ctx: FileResolutionContext): string | null {
-  const mediaUrl = ctx.meta?.media_url ?? "";
-  if (!mediaUrl) return null;
-  return (
-    resolveLocalShareFilePath(ctx.localMediaDir, mediaUrl) ??
-    resolveCachedFilePath(ctx.mediaCacheDir, mediaUrl)
-  );
-}
-
 export async function resolveLocalOrCachedFilePathAsync(
   ctx: FileResolutionContext
 ): Promise<string | null> {
   const mediaUrl = ctx.meta?.media_url ?? "";
   if (!mediaUrl) return null;
-  const local =
-    (await resolveLocalShareFilePathAsync(ctx.localMediaDir, mediaUrl)) ??
-    (await resolveCachedFilePathAsync(ctx.mediaCacheDir, mediaUrl));
-  if (local) return local;
+  if (ctx.resolveReadableMedia) {
+    return ctx.resolveReadableMedia(mediaUrl);
+  }
+  const roots = ctx.localMediaDir ? [path.resolve(ctx.localMediaDir)] : [];
+  const localHit = await resolveLocalMediaFileInRoots(mediaUrl, roots);
+  if (localHit && localHit.stat.size > 0 && !(await isWxenFileAsync(localHit.fullPath))) {
+    return localHit.fullPath;
+  }
+  const cacheDirs = ctx.mediaCacheDir ? [path.resolve(ctx.mediaCacheDir)] : [];
+  const cached = await resolveCachedMediaBinInDirs(mediaUrl, cacheDirs);
+  if (cached) return cached;
   if (!ctx.ensureMediaCached) return null;
   return ctx.ensureMediaCached(mediaUrl);
 }

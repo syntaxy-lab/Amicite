@@ -155,8 +155,11 @@ export interface BackupProgressState {
 export interface RestoreReadinessResponse extends ApiBaseResponse {
   bridge_configured: boolean;
   account_online: boolean;
+  remote_data_ready?: boolean;
+  remote_sessions_count?: number;
   local_sessions_count: number;
   local_messages_count: number;
+  unavailable_reason?: string;
 }
 
 export interface RestoreStatusResponse extends ApiBaseResponse {
@@ -170,8 +173,11 @@ export interface RestoreStatusResponse extends ApiBaseResponse {
   updated_at: number;
   bridge_configured?: boolean;
   account_online?: boolean;
+  remote_data_ready?: boolean;
+  remote_sessions_count?: number;
   local_sessions_count?: number;
   local_messages_count?: number;
+  unavailable_reason?: string;
   total?: number;
   sessions?: ChatSession[];
 }

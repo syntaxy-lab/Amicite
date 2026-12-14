@@ -3,7 +3,11 @@ import { computeDeterministicFallbackMsgId } from "../domain/messagePrimitives.j
 import type { LoginQrState } from "../shared/constants.js";
 import { normalizeWxBackupMediaUrl } from "../shared/mediaPath.js";
 import { normalizeSessionClassification } from "../shared/wxidClassifier.js";
-import type { RemoteBackupPhase, RemoteSessionDescriptor } from "./types.js";
+import type {
+  RemoteBackupPhase,
+  RemoteRestorePhase,
+  RemoteSessionDescriptor,
+} from "./types.js";
 
 export const PROTOCOL_PAGE_SIZE = 200;
 
@@ -117,6 +121,21 @@ export interface ProtocolBackupVersionResponse {
   isHm?: boolean;
 }
 
+export interface ProtocolRestoreStatusResponse {
+  code?: number;
+  msg?: string;
+  restore_status?: number | string;
+  restore_msg?: string;
+  restore_proc?: number | string;
+  backup_status?: number | string;
+  backup_msg?: string;
+  backup_proc?: number | string;
+  remaining_time?: number | string;
+  index?: number | string;
+  total?: number | string;
+  speed?: number | string;
+}
+
 export function normalizeProgressRatio(raw: unknown): number {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return 0;
@@ -132,6 +151,17 @@ export function mapProtocolBackupPhase(statusNum: unknown): RemoteBackupPhase {
   if (s >= 9 && s <= 19) return "parsing";
   if (s >= 20 && s <= 99) return "finalizing";
   if (s === 100) return "ready";
+  if (s === 101) return "cancelled";
+  if (s >= 102) return "error";
+  return "idle";
+}
+
+export function mapProtocolRestorePhase(statusNum: unknown): RemoteRestorePhase {
+  const s = Number(statusNum);
+  if (!Number.isFinite(s) || s <= 0) return "idle";
+  if (s >= 1 && s <= 4) return "waiting";
+  if (s >= 5 && s <= 99) return "transferring";
+  if (s === 100) return "completed";
   if (s === 101) return "cancelled";
   if (s >= 102) return "error";
   return "idle";

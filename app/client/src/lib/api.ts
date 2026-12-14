@@ -747,8 +747,11 @@ export function extractRestoreReadiness(res: RestoreStatusResponse): RestoreRead
     msg: res.msg,
     bridge_configured: Boolean(res.bridge_configured),
     account_online: Boolean(res.account_online),
+    remote_data_ready: res.remote_data_ready,
+    remote_sessions_count: res.remote_sessions_count ?? 0,
     local_sessions_count: res.local_sessions_count ?? 0,
     local_messages_count: res.local_messages_count ?? 0,
+    unavailable_reason: res.unavailable_reason,
   };
 }
 

@@ -570,7 +570,24 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
         async *streamSessionMessages() {
           // empty
         },
-        pushRestoreBatch: async () => ({ accepted: 0, bytesSent: 0 }),
+        startRemoteRestore: async () => ({
+          phase: "completed",
+          proc: 1,
+          speedBps: 0,
+          etaMs: 0,
+          transferredCount: 0,
+          totalCount: 0,
+          msg: "done",
+        }),
+        pollRemoteRestore: async () => ({
+          phase: "completed",
+          proc: 1,
+          speedBps: 0,
+          etaMs: 0,
+          transferredCount: 0,
+          totalCount: 0,
+          msg: "done",
+        }),
       };
 
       const aliased = createAliasedTransportDriver(mockInner, store);

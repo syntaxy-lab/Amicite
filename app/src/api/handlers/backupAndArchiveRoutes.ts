@@ -177,7 +177,9 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
 
     const st = restoreCoordinator.getStatus(w);
     const readiness = includeReadiness ? await restoreCoordinator.refreshReadiness(w) : undefined;
-    const sessions = includeSessions ? restoreCoordinator.listRestorableSessions(w) : undefined;
+    const sessions = includeSessions
+      ? await restoreCoordinator.listRestorableSessions(w)
+      : undefined;
 
     return reply.send({
       code: API_CODE.OK,

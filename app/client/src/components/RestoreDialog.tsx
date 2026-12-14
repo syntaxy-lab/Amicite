@@ -147,6 +147,7 @@ export function RestoreDialog({
   const canStart =
     Boolean(readiness?.bridge_configured) &&
     Boolean(readiness?.account_online) &&
+    readiness?.remote_data_ready !== false &&
     selectedIds.size > 0;
 
   const handleStart = async () => {
@@ -194,14 +195,14 @@ export function RestoreDialog({
             传回手机 · {account.nickname || account.wxid}
           </DialogTitle>
           <DialogDescription>
-            从本地数据库流式读取选定会话消息，按批次传回手机微信端恢复历史记录。
+            通过本地协议网关将选定会话历史记录传回手机微信端（需手机微信在线确认接收）。
           </DialogDescription>
         </DialogHeader>
 
         {loading ? (
           <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="size-4 animate-spin text-primary" />
-            正在检查本地存档与连接状态...
+            正在检查协议网关存档与连接状态...
           </div>
         ) : status ? (
           <div className="space-y-4 py-2">
@@ -210,7 +211,7 @@ export function RestoreDialog({
                 <div className="min-w-0">
                   <p className="text-sm font-semibold truncate">{status.restore_msg}</p>
                   <p className="text-xs text-muted-foreground mt-0.5 tabular-nums">
-                    已发送 {status.sent_messages.toLocaleString()} /{" "}
+                    进度估算 {status.sent_messages.toLocaleString()} /{" "}
                     {status.total_messages.toLocaleString()} 条消息
                   </p>
                 </div>
@@ -249,15 +250,31 @@ export function RestoreDialog({
             {readiness && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/25 px-3.5 py-2.5 text-xs">
                 <span className="tabular-nums text-muted-foreground">
-                  本地可用{" "}
-                  <strong className="text-foreground">
-                    {readiness.local_sessions_count.toLocaleString()}
-                  </strong>{" "}
-                  个会话 ·{" "}
-                  <strong className="text-foreground">
-                    {readiness.local_messages_count.toLocaleString()}
-                  </strong>{" "}
-                  条消息
+                  {readiness.account_online && readiness.remote_sessions_count !== undefined ? (
+                    <>
+                      协议端可回传{" "}
+                      <strong className="text-foreground">
+                        {readiness.remote_sessions_count.toLocaleString()}
+                      </strong>{" "}
+                      个会话 · 本地已归档{" "}
+                      <strong className="text-foreground">
+                        {readiness.local_messages_count.toLocaleString()}
+                      </strong>{" "}
+                      条消息
+                    </>
+                  ) : (
+                    <>
+                      本地已归档{" "}
+                      <strong className="text-foreground">
+                        {readiness.local_sessions_count.toLocaleString()}
+                      </strong>{" "}
+                      个会话 ·{" "}
+                      <strong className="text-foreground">
+                        {readiness.local_messages_count.toLocaleString()}
+                      </strong>{" "}
+                      条消息
+                    </>
+                  )}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Badge variant={readiness.bridge_configured ? "success" : "warning"}>
@@ -286,7 +303,7 @@ export function RestoreDialog({
                 <div>
                   <AlertTitle>当前账号已离线</AlertTitle>
                   <AlertDescription className="text-xs">
-                    请先扫码重新登录后，再将本地记录传回手机。
+                    请先扫码重新登录后，再校验协议端可回传会话并传回手机。
                   </AlertDescription>
                 </div>
                 <Button size="xs" onClick={() => onRequestLogin(account)}>
@@ -295,6 +312,20 @@ export function RestoreDialog({
                 </Button>
               </Alert>
             )}
+
+            {readiness &&
+              readiness.bridge_configured &&
+              readiness.account_online &&
+              readiness.remote_data_ready === false && (
+                <Alert variant="warning">
+                  <AlertCircle className="size-4" />
+                  <AlertTitle>协议网关侧暂无微备份原库（.xb）</AlertTitle>
+                  <AlertDescription className="text-xs">
+                    {readiness.unavailable_reason ||
+                      "当前账号为离线导入归档或已清理协议端原备份目录，暂无法直接推回手机微信；可在工作台使用「导出记录」导出 HTML / CSV / JSON 离线存档。"}
+                  </AlertDescription>
+                </Alert>
+              )}
 
             {sessions.length === 0 ? (
               <Empty className="border bg-muted/20 py-8">

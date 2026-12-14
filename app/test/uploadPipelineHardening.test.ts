@@ -280,8 +280,28 @@ class HardeningMockDriver implements WeChatTransportDriver {
     yield { messages: list, done: true };
   }
 
-  async pushRestoreBatch() {
-    return { accepted: 0, bytesSent: 0 };
+  async startRemoteRestore() {
+    return {
+      phase: "completed" as const,
+      proc: 1,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 0,
+      totalCount: 0,
+      msg: "done",
+    };
+  }
+
+  async pollRemoteRestore() {
+    return {
+      phase: "completed" as const,
+      proc: 1,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 0,
+      totalCount: 0,
+      msg: "done",
+    };
   }
 }
 

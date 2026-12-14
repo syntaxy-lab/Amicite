@@ -20,9 +20,8 @@ import type {
   QrLoginStartResult,
   RemoteBackupPrepareResult,
   RemoteBackupStatus,
+  RemoteRestoreStatus,
   RemoteSessionDescriptor,
-  RestoreBatchResult,
-  RestoreSessionPayload,
   StreamMessagesChunk,
   SyncMessageCursor,
   WeChatTransportDriver,
@@ -58,9 +57,10 @@ class MockWeChatTransportDriver implements WeChatTransportDriver {
   readonly driverName = "mock-bridge";
   configured = true;
   logoutCalls: string[] = [];
-  pushedRestoreBatches: Array<{ sess: string; count: number }> = [];
+  startedRestoreSessions: string[][] = [];
   observedCursors: Array<{ sess: string; afterTime: number; afterMsgId: string }> = [];
   remoteMessagesBySess = new Map<string, StoredMessage[]>();
+  private restorePollCount = 0;
 
   private pollStep = new Map<string, number>();
   private qrAccount = {
@@ -157,15 +157,53 @@ class MockWeChatTransportDriver implements WeChatTransportDriver {
     };
   }
 
-  async pushRestoreBatch(
+  async startRemoteRestore(
     _wxid: string,
-    sess: RestoreSessionPayload,
-    messages: StoredMessage[]
-  ): Promise<RestoreBatchResult> {
-    this.pushedRestoreBatches.push({ sess: sess.wxid, count: messages.length });
+    sessionIds: string[]
+  ): Promise<RemoteRestoreStatus> {
+    this.startedRestoreSessions.push([...sessionIds]);
+    this.restorePollCount = 0;
+    const totalCount = sessionIds.reduce(
+      (sum, id) => sum + (this.remoteMessagesBySess.get(id)?.length ?? 0),
+      0
+    );
     return {
-      accepted: messages.length,
-      bytesSent: messages.length * 128,
+      phase: "transferring",
+      proc: 0.25,
+      speedBps: 2048,
+      etaMs: 500,
+      transferredCount: 1,
+      totalCount,
+      msg: "正在向手机端回传",
+    };
+  }
+
+  async pollRemoteRestore(_wxid: string): Promise<RemoteRestoreStatus> {
+    this.restorePollCount += 1;
+    const allIds = this.startedRestoreSessions.at(-1) ?? [];
+    const totalCount = allIds.reduce(
+      (sum, id) => sum + (this.remoteMessagesBySess.get(id)?.length ?? 0),
+      0
+    );
+    if (this.restorePollCount >= 1) {
+      return {
+        phase: "completed",
+        proc: 1,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: totalCount,
+        totalCount,
+        msg: `回传完成，共恢复 ${allIds.length} 个会话（${totalCount} 条消息）至手机端`,
+      };
+    }
+    return {
+      phase: "transferring",
+      proc: 0.5,
+      speedBps: 2048,
+      etaMs: 250,
+      transferredCount: 1,
+      totalCount,
+      msg: "正在向手机端回传",
     };
   }
 }
@@ -375,8 +413,8 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
         const st = await app.inject({ method: "GET", url: "/api/wx/restore_status?w=wxid_mock_alice" });
         return st.json().restore_status === 2;
       });
-      assert.equal(driver.pushedRestoreBatches.length, 1);
-      assert.equal(driver.pushedRestoreBatches[0].count, 3);
+      assert.equal(driver.startedRestoreSessions.length, 1);
+      assert.deepEqual(driver.startedRestoreSessions[0], ["sess_peer1"]);
 
       // 6. Logout preserves local archive and marks offline
       const outRes = (
