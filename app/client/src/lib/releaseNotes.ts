@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.30",
+    date: "2026-12-14",
+    summary: "扩充 GHCR 多镜像加速源、升级端到端 Blob 测速基准，并在全部源 502/超时时自动兜底热更新",
+    changes: [
+      {
+        kind: "improve",
+        text: "默认加速源池扩充至 ghcr.dockerproxy.net、ghcr.milu.moe、ghcr.1ms.run、ghcr.m.daocloud.io 与 ghcr.nju.edu.cn，测速阶段改为并行验证清单与配置 Blob 全链路可用性与耗时，放宽并行结算窗口（1.2s）并严格按实测最快源优先拉取。",
+      },
+      {
+        kind: "fix",
+        text: "修复全部镜像源遇到 Docker Daemon 502 Bad Gateway 或拉取超时时直接报错退出的问题，自动降级为内置安全热更新通道拉取轻量应用更新层。",
+      },
+    ],
+  },
+  {
     version: "1.1.29",
     date: "2026-12-14",
     summary: "手机迁移暂停超时自动保护、已归档迁移残留一键彻底清理与冗余目录即时重算",

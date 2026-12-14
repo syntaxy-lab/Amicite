@@ -12,6 +12,7 @@ import {
   fetchRemoteRegistryInfo,
   normalizeMirrorHost,
   parseImageRef,
+  probeAndRankRegistries,
   resolveCandidateRegistries,
 } from "../src/update/registryClient.js";
 import { SelfUpdateManager, shouldFallbackToBundleOnPullError } from "../src/update/selfUpdate.js";
@@ -79,13 +80,19 @@ describe("GHCR mirror resolution and self-update fallback", () => {
       const ghcrRef = parseImageRef("ghcr.io/syntaxy-lab/amicite-app:latest");
       assert.deepEqual(resolveCandidateRegistries(ghcrRef, null), [
         "ghcr.io",
+        "ghcr.dockerproxy.net",
+        "ghcr.milu.moe",
         "ghcr.1ms.run",
+        "ghcr.m.daocloud.io",
         "ghcr.nju.edu.cn",
       ]);
 
       const mirrorRef = parseImageRef("ghcr.1ms.run/syntaxy-lab/amicite-app:latest");
       assert.deepEqual(resolveCandidateRegistries(mirrorRef, null), [
         "ghcr.1ms.run",
+        "ghcr.dockerproxy.net",
+        "ghcr.milu.moe",
+        "ghcr.m.daocloud.io",
         "ghcr.nju.edu.cn",
         "ghcr.io",
       ]);
@@ -94,7 +101,10 @@ describe("GHCR mirror resolution and self-update fallback", () => {
       assert.deepEqual(resolveCandidateRegistries(ghcrRef, null), [
         "ghcr.nju.edu.cn",
         "ghcr.io",
+        "ghcr.dockerproxy.net",
+        "ghcr.milu.moe",
         "ghcr.1ms.run",
+        "ghcr.m.daocloud.io",
       ]);
       delete process.env.AMICITE_IMAGE_MIRROR;
 
@@ -390,6 +400,22 @@ describe("GHCR mirror resolution and self-update fallback", () => {
         "http: server gave HTTP response to HTTPS client",
         "http",
         false
+      ),
+      true
+    );
+    assert.equal(
+      shouldFallbackToBundleOnPullError(
+        'Docker 拉取镜像失败 (HTTP 500): {"message":"received unexpected HTTP status: 502 Bad Gateway"}',
+        "https",
+        false
+      ),
+      false
+    );
+    assert.equal(
+      shouldFallbackToBundleOnPullError(
+        'Docker 拉取镜像失败 (HTTP 500): {"message":"received unexpected HTTP status: 502 Bad Gateway"}',
+        "https",
+        true
       ),
       true
     );
@@ -1165,6 +1191,65 @@ describe("GHCR mirror resolution and self-update fallback", () => {
     } finally {
       globalThis.fetch = originalFetch;
       restore();
+    }
+  });
+
+  it("ranks end-to-end manifest+blob verified mirror ahead of fast-manifest/broken-blob source", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.startsWith("https://ghcr.io/")) {
+          if (url.includes("/manifests/")) {
+            return new Response(
+              JSON.stringify({ config: { digest: "sha256:cfg_e2e" }, layers: [] }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          // Fast manifest, but blob endpoint fails with 502 HTML
+          return new Response("<html>502</html>", {
+            status: 502,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        if (url.startsWith("https://ghcr.dockerproxy.net/")) {
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(
+            JSON.stringify({ config: { digest: "sha256:cfg_e2e" }, layers: [] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (url.startsWith("https://ghcr.milu.moe/")) {
+          await new Promise((r) => setTimeout(r, 90));
+          return new Response(
+            JSON.stringify({ config: { digest: "sha256:cfg_e2e" }, layers: [] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response("timeout", { status: 504 });
+      }) as typeof fetch;
+
+      const parsed = parseImageRef("ghcr.io/syntaxy-lab/amicite-app:latest");
+      const ranked = await probeAndRankRegistries(
+        parsed,
+        ["ghcr.io", "ghcr.milu.moe", "ghcr.dockerproxy.net", "ghcr.nju.edu.cn"],
+        null,
+        { timeoutMs: 2_000, settleWindowMs: 500 }
+      );
+      assert.equal(ranked.fastestRegistry, "ghcr.dockerproxy.net");
+      assert.deepEqual(ranked.orderedRegistries, [
+        "ghcr.dockerproxy.net",
+        "ghcr.milu.moe",
+        "ghcr.io",
+        "ghcr.nju.edu.cn",
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

@@ -15,7 +15,13 @@ export {
 };
 
 export const DEFAULT_IMAGE_REF = "ghcr.io/syntaxy-lab/amicite-app:latest";
-export const DEFAULT_GHCR_MIRRORS = ["ghcr.1ms.run", "ghcr.nju.edu.cn"] as const;
+export const DEFAULT_GHCR_MIRRORS = [
+  "ghcr.dockerproxy.net",
+  "ghcr.milu.moe",
+  "ghcr.1ms.run",
+  "ghcr.m.daocloud.io",
+  "ghcr.nju.edu.cn",
+] as const;
 export const DOCKER_CLIENT_USER_AGENT =
   "docker/27.3.1 go/go1.22.7 git-commit/41ca978 kernel/6.8.0 os/linux arch/amd64";
 export const MAX_BUNDLE_LAYER_BYTES = 80 * 1024 * 1024;

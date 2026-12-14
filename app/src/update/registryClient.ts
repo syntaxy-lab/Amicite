@@ -444,15 +444,16 @@ export async function probeAndRankRegistries(
     "application/vnd.docker.distribution.manifest.v2+json",
   ].join(", ");
 
-  const timeoutMs = options?.timeoutMs ?? 3_000;
-  const settleWindowMs = Math.max(0, options?.settleWindowMs ?? 250);
+  const timeoutMs = options?.timeoutMs ?? 4_500;
+  const settleWindowMs = Math.max(0, options?.settleWindowMs ?? 1_200);
   const probeController = new AbortController();
   const effectiveSignal = options?.signal
     ? AbortSignal.any([options.signal, probeController.signal])
     : probeController.signal;
 
   const latenciesMs: Record<string, number> = {};
-  const succeeded: Array<{ registry: string; elapsedMs: number }> = [];
+  const fullSucceeded: Array<{ registry: string; elapsedMs: number }> = [];
+  const manifestOnly: Array<{ registry: string; elapsedMs: number }> = [];
   let finishedCount = 0;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let resolved = false;
@@ -489,30 +490,98 @@ export async function probeAndRankRegistries(
       const target = withRegistryHost(parsed, registry);
       const manifestUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/manifests/${encodeURIComponent(target.tag)}`;
       const startedAt = Date.now();
-      void fetchRegistryWithAuth(manifestUrl, accept, auth, timeoutMs, effectiveSignal)
-        .then(async (res) => {
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
+      void (async () => {
+        const res = await fetchRegistryWithAuth(
+          manifestUrl,
+          accept,
+          auth,
+          timeoutMs,
+          effectiveSignal
+        );
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const ct = res.headers.get("content-type") || "";
+        const text = await res.text();
+        if (ct.includes("text/html") || text.trimStart().startsWith("<")) {
+          throw new Error("non-JSON mirror response");
+        }
+        const manifestJson = JSON.parse(text) as {
+          manifests?: Array<{ digest?: string; platform?: { architecture?: string; os?: string } }>;
+          config?: { digest?: string };
+        };
+        let configDigest = manifestJson.config?.digest || "";
+        if (!configDigest && Array.isArray(manifestJson.manifests) && manifestJson.manifests.length > 0) {
+          const arch = process.arch === "arm64" ? "arm64" : "amd64";
+          const matched =
+            manifestJson.manifests.find(
+              (m) => m.platform?.os === "linux" && m.platform?.architecture === arch
+            ) ??
+            manifestJson.manifests.find(
+              (m) => m.platform?.os === "linux" && m.platform?.architecture === "amd64"
+            ) ??
+            manifestJson.manifests[0];
+          if (matched?.digest) {
+            const subUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/manifests/${encodeURIComponent(matched.digest)}`;
+            const subRes = await fetchRegistryWithAuth(
+              subUrl,
+              accept,
+              auth,
+              timeoutMs,
+              effectiveSignal
+            );
+            if (!subRes.ok) {
+              throw new Error(`sub-manifest HTTP ${subRes.status}`);
+            }
+            const subCt = subRes.headers.get("content-type") || "";
+            const subText = await subRes.text();
+            if (subCt.includes("text/html") || subText.trimStart().startsWith("<")) {
+              throw new Error("non-JSON sub-manifest response");
+            }
+            const subJson = JSON.parse(subText) as { config?: { digest?: string } };
+            configDigest = subJson.config?.digest || "";
           }
-          const ct = res.headers.get("content-type") || "";
-          const text = await res.text();
-          if (ct.includes("text/html") || text.trimStart().startsWith("<")) {
-            throw new Error("non-JSON mirror response");
+        }
+        let blobVerified = !configDigest;
+        if (configDigest) {
+          try {
+            const blobUrl = `${target.scheme}://${target.registry}/v2/${target.repository}/blobs/${encodeURIComponent(configDigest)}`;
+            const blobRes = await fetchRegistryWithAuth(
+              blobUrl,
+              "application/vnd.oci.image.config.v1+json, application/json",
+              auth,
+              timeoutMs,
+              effectiveSignal
+            );
+            if (blobRes.ok) {
+              const blobCt = blobRes.headers.get("content-type") || "";
+              const blobText = await blobRes.text();
+              if (!blobCt.includes("text/html") && !blobText.trimStart().startsWith("<")) {
+                JSON.parse(blobText);
+                blobVerified = true;
+              }
+            }
+          } catch {
+            blobVerified = false;
           }
-          JSON.parse(text);
-          const elapsedMs = Math.max(0, Date.now() - startedAt);
-          if (!resolved) {
+        }
+        const elapsedMs = Math.max(0, Date.now() - startedAt);
+        if (!resolved) {
+          if (blobVerified) {
             latenciesMs[registry] = elapsedMs;
-            succeeded.push({ registry, elapsedMs });
-            if (succeeded.length === 1 && uniqueCandidates.length > 1) {
+            fullSucceeded.push({ registry, elapsedMs });
+            if (fullSucceeded.length === 1 && uniqueCandidates.length > 1) {
               if (settleWindowMs === 0) {
                 finish();
                 return;
               }
               settleTimer = setTimeout(finish, settleWindowMs);
             }
+          } else {
+            manifestOnly.push({ registry, elapsedMs });
           }
-        })
+        }
+      })()
         .catch(() => undefined)
         .finally(() => {
           finishedCount += 1;
@@ -523,14 +592,22 @@ export async function probeAndRankRegistries(
     }
   });
 
-  succeeded.sort((a, b) => a.elapsedMs - b.elapsedMs);
-  const orderedSucceeded = succeeded.map((s) => s.registry);
+  fullSucceeded.sort((a, b) => a.elapsedMs - b.elapsedMs);
+  manifestOnly.sort((a, b) => a.elapsedMs - b.elapsedMs);
+  const orderedSucceeded = [
+    ...fullSucceeded.map((s) => s.registry),
+    ...manifestOnly.map((s) => s.registry),
+  ];
   const succeededSet = new Set(orderedSucceeded);
   const remaining = uniqueCandidates.filter((r) => !succeededSet.has(r));
+  const best = fullSucceeded[0] ?? manifestOnly[0];
+  if (best && latenciesMs[best.registry] === undefined) {
+    latenciesMs[best.registry] = best.elapsedMs;
+  }
   return {
     orderedRegistries: [...orderedSucceeded, ...remaining],
-    fastestRegistry: succeeded[0]?.registry,
-    fastestLatencyMs: succeeded[0]?.elapsedMs,
+    fastestRegistry: best?.registry,
+    fastestLatencyMs: best?.elapsedMs,
     latenciesMs,
   };
 }
@@ -571,8 +648,8 @@ export async function fetchRemoteRegistryInfo(
 
   if (options?.probeFastest && baseCandidates.length > 1) {
     const ranked = await probeAndRankRegistries(parsed, baseCandidates, auth, {
-      timeoutMs: options.probeTimeoutMs ?? 3_000,
-      settleWindowMs: 250,
+      timeoutMs: options.probeTimeoutMs ?? 4_500,
+      settleWindowMs: 1_200,
     });
     candidates = ranked.orderedRegistries;
     probeLatencies = ranked.latenciesMs;

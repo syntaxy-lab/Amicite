@@ -78,6 +78,14 @@ export function shouldFallbackToBundleOnPullError(
   if (/http:\s*server gave HTTP response to HTTPS client/i.test(errMsg)) {
     return scheme === "http" || isFinalCandidate;
   }
+  if (
+    isFinalCandidate &&
+    /(?:502\s*Bad\s*Gateway|503\s*Service|504\s*Gateway|响应超时|下载速度过慢|HTTP\s*50[0234]|ECONNRESET|ETIMEDOUT|unexpected\s*EOF)/i.test(
+      errMsg
+    )
+  ) {
+    return true;
+  }
   return scheme === "http" && /(?:x509:|tls:|certificate|https:\/\/)/i.test(errMsg);
 }
 
@@ -443,8 +451,8 @@ export class SelfUpdateManager {
       let registryCandidates = baseRegistryCandidates;
       if (baseRegistryCandidates.length > 1 && !hasExplicitMirrorEnv) {
         const ranked = await probeAndRankRegistries(parsed, baseRegistryCandidates, auth, {
-          timeoutMs: 3_000,
-          settleWindowMs: 250,
+          timeoutMs: 4_500,
+          settleWindowMs: 1_200,
           signal,
         });
         this.throwIfRunAborted(runId, signal);
@@ -689,8 +697,8 @@ export class SelfUpdateManager {
         message: "正在测速评估国内外镜像源...",
       });
       const ranked = await probeAndRankRegistries(parsed, baseCandidates, auth, {
-        timeoutMs: 3_000,
-        settleWindowMs: 250,
+        timeoutMs: 4_500,
+        settleWindowMs: 1_200,
         signal,
       });
       this.throwIfRunAborted(runId, signal);
