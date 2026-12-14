@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.29",
+    date: "2026-12-14",
+    summary: "手机迁移暂停超时自动保护、已归档迁移残留一键彻底清理与冗余目录即时重算",
+    changes: [
+      {
+        kind: "fix",
+        text: "修复未入库迁移残留清理后因缓存沿用导致原目录未及时刷新或反复提示的问题，并默认勾选系统设置中已核验安全可删的迁移残留清理项。",
+      },
+      {
+        kind: "improve",
+        text: "新增手机端迁移暂停超限（默认 15 分钟无进度且连接已断开）自动判定中断与解锁机制，并展示暂停倒计时，防止服务端长时间卡在「迁移已暂停」阻塞后续备份。",
+      },
+    ],
+  },
+  {
     version: "1.1.27",
     date: "2026-12-14",
     summary: "全栈安全边界与架构整洁度升级、已导入冗余目录智能识别清理及顶部固定导航体验优化",

@@ -1187,6 +1187,64 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
         false
       );
       assert.equal(fs.existsSync(refMedia), true);
+
+      // Cleaning all unreferenced MigrationFiles with cached prevReport must immediately refresh redundant_imported_dirs
+      const orphanWxid = "wxid_orphan_rescan";
+      store.upsertAccountProfile({ wxid: orphanWxid, nickname: "OrphanRescan", status: 0 });
+      const orphanSrcDir = path.join(root, "protocol-shares", "data", "WeChatFiles", orphanWxid);
+      createSyntheticXbDb(path.join(orphanSrcDir, `${orphanWxid}.xb`), orphanWxid, [
+        { id: 1, session: "peer_o", speak: "peer_o", msg_type: 1, content: "ok", create_time: 1700000600 },
+      ]);
+      const orphanKeepMedia = path.join(orphanSrcDir, "BackupFiles", "s_o", "media", "h3", "kept.jpg");
+      fs.mkdirSync(path.dirname(orphanKeepMedia), { recursive: true });
+      fs.writeFileSync(orphanKeepMedia, Buffer.alloc(512, 5));
+      await importWxBackupFolder(cfg, store, mediaServer, {
+        folderPath: orphanSrcDir,
+        mediaMode: "copy",
+      });
+      // Inject an unreferenced MigrationFiles attachment after import
+      const orphanUnrefFile = path.join(
+        orphanSrcDir,
+        "MigrationFiles",
+        "android_o",
+        "media",
+        "h4",
+        "aborted.jpg"
+      );
+      fs.mkdirSync(path.dirname(orphanUnrefFile), { recursive: true });
+      fs.writeFileSync(orphanUnrefFile, Buffer.alloc(2048, 3));
+      const localCfg: AppConfig = {
+        ...cfg,
+        localMediaDir: path.join(root, "protocol-shares"),
+      };
+      const cachedBefore = await inspectStorageTempCache({
+        cfg: localCfg,
+        store,
+        mediaServer,
+        force: true,
+      });
+      assert.equal(cachedBefore.has_unsynced_xb, false);
+      assert.equal(cachedBefore.aborted_unreferenced_bytes, 2048);
+      assert.equal(
+        (cachedBefore.redundant_imported_dirs ?? []).some(
+          (d) => d.path === fs.realpathSync(orphanSrcDir)
+        ),
+        false
+      );
+      const afterUnrefClean = await executeDeepTempCacheCleanup({
+        cfg: localCfg,
+        store,
+        mediaServer,
+        includeEncryptedTemp: false,
+        includeUnreferencedMigration: true,
+      });
+      assert.equal(afterUnrefClean.aborted_unreferenced_bytes, 0);
+      assert.equal(fs.existsSync(orphanUnrefFile), false);
+      assert.ok(
+        (afterUnrefClean.redundant_imported_dirs ?? []).some(
+          (d) => d.path === fs.realpathSync(orphanSrcDir)
+        )
+      );
     } finally {
       store.close();
     }

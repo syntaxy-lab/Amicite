@@ -1048,7 +1048,7 @@ async function scanAllCleanupTargets(
       }
 
       // 正在上传/接收/解密/导入或 .xb 尚未合并入库的账号目录属于活跃迁移数据，不视为无用缓存或残留文件
-      if (isActiveUpload) {
+      if (isActiveUpload || opts?.activeWxBackupImportWxids?.has(canonicalWxid)) {
         continue;
       }
       const accountDb = store.findAccountDb(canonicalWxid);
@@ -1534,13 +1534,19 @@ export async function executeDeepTempCacheCleanup(params: {
 
   invalidateStorageTempCache(cfg, store);
 
+  const totalUnrefDeletedFiles = [...deletedUnrefByRoot.values()].reduce((a, b) => a + b.count, 0);
+  const cleanedAllUnreferenced =
+    Boolean(params.includeUnreferencedMigration) &&
+    totalUnrefDeletedFiles > 0 &&
+    totalUnrefDeletedFiles >= (prevReport?.aborted_unreferenced_files ?? 0) &&
+    !readonlyBlocked;
+
   let afterReport: StorageTempCacheReport;
-  if (prevReport) {
+  if (prevReport && !cleanedAllUnreferenced) {
     const diskAfter = await readDiskSpace(diskCandidates);
     const totalEncDeletedBytes = [...deletedEncByRoot.values()].reduce((a, b) => a + b.bytes, 0);
     const totalEncDeletedFiles = [...deletedEncByRoot.values()].reduce((a, b) => a + b.count, 0);
     const totalUnrefDeletedBytes = [...deletedUnrefByRoot.values()].reduce((a, b) => a + b.bytes, 0);
-    const totalUnrefDeletedFiles = [...deletedUnrefByRoot.values()].reduce((a, b) => a + b.count, 0);
 
     const encryptedTempBytes = Math.max(0, prevReport.encrypted_temp_bytes - totalEncDeletedBytes);
     const encryptedTempFiles = Math.max(0, prevReport.encrypted_temp_files - totalEncDeletedFiles);

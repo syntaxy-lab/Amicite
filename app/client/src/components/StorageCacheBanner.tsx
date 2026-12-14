@@ -43,24 +43,43 @@ export function StorageCacheBanner({
   const [cleaning, setCleaning] = useState(false);
   const [includeMediaCache, setIncludeMediaCache] = useState(false);
   const [includeUnreferencedMigration, setIncludeUnreferencedMigration] = useState(false);
+  const [unreferencedUserTouched, setUnreferencedUserTouched] = useState(false);
   const [readonlyBlocked, setReadonlyBlocked] = useState(false);
   const [pendingRedundantDirs, setPendingRedundantDirs] = useState<RedundantImportedDir[] | null>(
     null
   );
 
-  const loadStats = useCallback(async (force = false) => {
-    setLoading(true);
-    try {
-      const res = await api.getTempCacheStats(force ? { force: true } : undefined);
-      if (res.code === API_CODE.OK) {
-        setReport(res);
+  const applyReport = useCallback(
+    (next: StorageTempCacheReport, nextReadonlyBlocked?: boolean) => {
+      setReport(next);
+      if (nextReadonlyBlocked !== undefined) {
+        setReadonlyBlocked(nextReadonlyBlocked);
       }
-    } catch {
-      // ignore transient poll failure
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      if (!unreferencedUserTouched) {
+        setIncludeUnreferencedMigration(
+          next.has_unsynced_xb === false && (next.cleanable_unreferenced_bytes ?? 0) > 0
+        );
+      }
+    },
+    [unreferencedUserTouched]
+  );
+
+  const loadStats = useCallback(
+    async (force = false) => {
+      setLoading(true);
+      try {
+        const res = await api.getTempCacheStats(force ? { force: true } : undefined);
+        if (res.code === API_CODE.OK) {
+          applyReport(res);
+        }
+      } catch {
+        // ignore transient poll failure
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyReport]
+  );
 
   useEffect(() => {
     void loadStats();
@@ -92,8 +111,7 @@ export function StorageCacheBanner({
         toast.error(res.msg || "清理传输缓存失败");
         return;
       }
-      setReport(res);
-      setReadonlyBlocked(Boolean(res.readonly_blocked));
+      applyReport(res, Boolean(res.readonly_blocked));
       const freedDisplay =
         res.actual_disk_freed_bytes > 0 ? res.actual_disk_freed_bytes : res.unlinked_bytes;
       if (res.readonly_blocked && res.deleted_files === 0) {
@@ -164,8 +182,7 @@ export function StorageCacheBanner({
         if (!nextOpen) setPendingRedundantDirs(null);
       }}
       onCompleted={async (res) => {
-        setReport(res);
-        setReadonlyBlocked(Boolean(res.readonly_blocked));
+        applyReport(res, Boolean(res.readonly_blocked));
         await onCleaned?.();
       }}
     />
@@ -623,13 +640,18 @@ export function StorageCacheBanner({
               <Checkbox
                 id="cleanup-include-unreferenced-migration"
                 checked={includeUnreferencedMigration}
-                onCheckedChange={(checked) => setIncludeUnreferencedMigration(checked === true)}
+                onCheckedChange={(checked) => {
+                  setUnreferencedUserTouched(true);
+                  setIncludeUnreferencedMigration(checked === true);
+                }}
               />
               <Label
                 htmlFor="cleanup-include-unreferenced-migration"
                 className="text-xs text-muted-foreground cursor-pointer font-normal"
               >
-                同时清理未入库的迁移目录冗余文件（{formatBytes(report.aborted_unreferenced_bytes)}，严格保留 .xb 与已入库附件）
+                {hasExplicitXbState && !hasUnsyncedXb && cleanableUnrefBytes > 0
+                  ? `同时清理已核验无引用的迁移残留文件（${formatBytes(report.aborted_unreferenced_bytes)}，对应 .xb 已入库，严格保留 .xb 与已入库附件）`
+                  : `同时清理未入库的迁移目录冗余文件（${formatBytes(report.aborted_unreferenced_bytes)}，严格保留 .xb 与已入库附件）`}
               </Label>
             </div>
           )}
