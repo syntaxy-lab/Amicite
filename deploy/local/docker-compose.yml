@@ -38,8 +38,8 @@ services:
     volumes:
       - ../data:/data
       - ../../protocol-bridge/data/shares:/protocol-shares
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://protocol:20365}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+      WX_ALLOWED_STORAGE_ROOTS: "${WX_ALLOWED_STORAGE_ROOTS:-/data,/protocol-shares}"
     restart: unless-stopped

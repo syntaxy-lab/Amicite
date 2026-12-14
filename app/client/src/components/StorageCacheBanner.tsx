@@ -18,7 +18,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { api, formatBytes } from "@/lib/api";
-import { API_CODE } from "@/lib/constants";
+import { ACCOUNT_UNLOCKED_EVENT, API_CODE } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
 import type { RedundantImportedDir, StorageTempCacheReport } from "@/types/amicite";
 
@@ -65,6 +65,15 @@ export function StorageCacheBanner({
   useEffect(() => {
     void loadStats();
   }, [loadStats, refreshSignal]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onUnlocked = () => {
+      void loadStats();
+    };
+    window.addEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+    return () => window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+  }, [loadStats]);
 
   const handleCleanup = async (
     forceIncludeMediaCache?: boolean,

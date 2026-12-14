@@ -1,7 +1,7 @@
-import { resolveDeviceNameInfo } from "../../config.js";
-import { API_CODE } from "../../constants.js";
+import { resolveDeviceNameInfo } from "../../core/config.js";
+import { appLogStore } from "../../core/logger.js";
 import { sendProblem } from "../../errors/appError.js";
-import { appLogStore } from "../../logger.js";
+import { API_CODE } from "../../shared/constants.js";
 import { BridgeRateLimitError, BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { createBackupAndArchiveRoutes } from "./backupAndArchiveRoutes.js";
 import { createPasswordAuthRoutes } from "./passwordAuthRoutes.js";
@@ -29,7 +29,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       await sessionManager.syncAccountsWithDriver({
         force: q.refresh === "1",
       });
-      const users = store.listUsers().map((u) => toLocalAccountDto(u));
+      const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       return reply.send({
         code: API_CODE.OK,
         msg: "ok",
@@ -44,6 +44,11 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const wxidHint = (
         typeof body.wxid === "string" ? body.wxid : q.w ?? q.wxid ?? ""
       ).trim();
+      if (wxidHint) {
+        if (!auth.ensureAccess(req, reply, wxidHint)) return;
+      } else if (!auth.ensureAdminAccess(req, reply)) {
+        return;
+      }
       const explicitDeviceName = (
         typeof body.device_name === "string"
           ? body.device_name
@@ -83,21 +88,32 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           });
         }
         if (err instanceof BridgeRateLimitError) {
-          return reply.send({
-            code: API_CODE.BAD_PARAMS,
-            msg: err.message,
-            device_name: effectiveDeviceName,
-            rate_limited: true,
-            retry_after_sec: err.retryAfterSec,
-            next_refresh_at: err.cooldownUntil,
-            state: "error",
+          reply.header("Retry-After", String(err.retryAfterSec));
+          return sendProblem(reply, {
+            status: 429,
+            title: "扫码请求过于频繁",
+            detail: err.message,
+            errorCode: "QR_RATE_LIMITED",
+            legacyCode: API_CODE.BAD_PARAMS,
+            extra: {
+              device_name: effectiveDeviceName,
+              rate_limited: true,
+              retry_after_sec: err.retryAfterSec,
+              next_refresh_at: err.cooldownUntil,
+              state: "error",
+            },
           });
         }
-        return reply.send({
-          code: API_CODE.BAD_PARAMS,
-          msg: err instanceof Error ? err.message : "发起扫码登录失败",
-          device_name: effectiveDeviceName,
-          state: "error",
+        return sendProblem(reply, {
+          status: 502,
+          title: "发起扫码登录失败",
+          detail: err instanceof Error ? err.message : "发起扫码登录失败",
+          errorCode: "QR_LOGIN_FAILED",
+          legacyCode: API_CODE.BAD_PARAMS,
+          extra: {
+            device_name: effectiveDeviceName,
+            state: "error",
+          },
         });
       }
     },
@@ -106,7 +122,19 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const q = req.query as Record<string, string | undefined>;
       const sessionId = (q.session_id || q.cid || "").trim();
       if (!sessionId) {
-        return reply.send({ code: API_CODE.BAD_PARAMS, msg: "缺少登录会话标识 session_id" });
+        return sendProblem(reply, {
+          status: 400,
+          title: "请求参数错误",
+          detail: "缺少登录会话标识 session_id",
+          errorCode: "MISSING_SESSION_ID",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
+      const targetHint = (q.w || q.wxid || "").trim();
+      if (targetHint) {
+        if (!auth.ensureAccess(req, reply, targetHint)) return;
+      } else if (!auth.ensureAdminAccess(req, reply)) {
+        return;
       }
       try {
         const snap = await sessionManager.pollQrLogin(sessionId);
@@ -123,19 +151,31 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "查询登录状态失败";
-        return reply.send({
-          code:
+        const isSessionMissing = msg.includes("登录会话不存在");
+        return sendProblem(reply, {
+          status:
+            err instanceof BridgeUnavailableError
+              ? 503
+              : isSessionMissing
+              ? 404
+              : 400,
+          title: "查询登录状态失败",
+          detail: msg,
+          errorCode: isSessionMissing ? "LOGIN_SESSION_NOT_FOUND" : "QR_POLL_FAILED",
+          legacyCode:
             err instanceof BridgeUnavailableError
               ? API_CODE.BRIDGE_UNAVAILABLE
               : API_CODE.BAD_PARAMS,
-          msg,
-          session_missing: msg.includes("登录会话不存在"),
-          state: "error",
+          extra: {
+            session_missing: isSessionMissing,
+            state: "error",
+          },
         });
       }
     },
 
-    "/api/wx/captcha/status": async (_req, reply) => {
+    "/api/wx/captcha/status": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       try {
         const st = await sessionManager.getCaptchaStatus();
         return reply.send({
@@ -157,6 +197,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
     },
 
     "/api/wx/captcha/stop": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const body = readBodyObject(req);
       const sessionId = typeof body.session_id === "string" ? body.session_id.trim() : undefined;
       await sessionManager.stopCaptcha(sessionId);
@@ -167,15 +208,24 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const body = readBodyObject(req);
       const w = extractWxidFromBodyOrQuery(req, body).trim();
       if (!w) {
-        return reply.send({ code: API_CODE.BAD_PARAMS, msg: "缺少账号标识" });
+        return sendProblem(reply, {
+          status: 400,
+          title: "请求参数错误",
+          detail: "缺少账号标识",
+          errorCode: "MISSING_ACCOUNT_ID",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       if (!auth.ensureAccess(req, reply, w)) return;
       const isParsing = backupCoordinator.isAccountParsingOrFinalizing(w);
       if (isParsing && !body.force) {
-        return reply.code(409).send({
-          code: API_CODE.BAD_PARAMS,
-          msg: "当前账号正在解密整理已上传的聊天记录，登出将导致已传数据作废，请等待整理完成后再操作",
-          blocked: true,
+        return sendProblem(reply, {
+          status: 409,
+          title: "账号正在解析数据",
+          detail: "当前账号正在解密整理已上传的聊天记录，登出将导致已传数据作废，请等待整理完成后再操作",
+          errorCode: "LOGOUT_BLOCKED_BY_PARSING",
+          legacyCode: API_CODE.BAD_PARAMS,
+          extra: { blocked: true },
         });
       }
       const allowAbortRemote = Boolean(body.force) || !isParsing;
@@ -189,10 +239,16 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       }
       const ok = await sessionManager.logout(w);
       if (!ok) {
-        return reply.send({ code: API_CODE.BAD_PARAMS, msg: "账号不存在" });
+        return sendProblem(reply, {
+          status: 404,
+          title: "账号不存在",
+          detail: "账号不存在",
+          errorCode: "ACCOUNT_NOT_FOUND",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       auth.revokeUnlockCookie(req, reply, w);
-      const users = store.listUsers().map((u) => toLocalAccountDto(u));
+      const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       return reply.send({ code: API_CODE.OK, msg: "ok", users });
     },
 
@@ -201,12 +257,24 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const w = extractWxidFromBodyOrQuery(req, body).trim();
       const reason = typeof body.reason === "string" ? body.reason : undefined;
       if (!w) {
-        return reply.send({ code: API_CODE.BAD_PARAMS, msg: "缺少账号标识" });
+        return sendProblem(reply, {
+          status: 400,
+          title: "请求参数错误",
+          detail: "缺少账号标识",
+          errorCode: "MISSING_ACCOUNT_ID",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       if (!auth.ensureAccess(req, reply, w)) return;
       const ok = sessionManager.markDisconnected(w, reason);
       if (!ok) {
-        return reply.send({ code: API_CODE.BAD_PARAMS, msg: "账号不存在" });
+        return sendProblem(reply, {
+          status: 404,
+          title: "账号不存在",
+          detail: "账号不存在",
+          errorCode: "ACCOUNT_NOT_FOUND",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       return reply.send({ code: API_CODE.OK, msg: "ok" });
     },
@@ -286,7 +354,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
             legacyCode: 400,
           });
         }
-        if (!store.verifyPassword(w, password)) {
+        if (!(await store.verifyPasswordAsync(w, password))) {
           auth.recordFailure(req.ip, w);
           return sendProblem(reply, {
             status: 403,

@@ -1,11 +1,11 @@
 export interface RouteDef {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "DELETE";
   path: string;
   handler: string;
 }
 
 /**
- * 精简统一后的纯本地归档服务 HTTP 路由表（REST 资源化 + 合并冗余接口）。
+ * 精简统一后的纯本地归档服务 HTTP 路由表（REST 资源化 + RFC 9110 DELETE 语义支持）。
  */
 export const ROUTES: RouteDef[] = [
   // 实时事件推送 (SSE)
@@ -19,6 +19,7 @@ export const ROUTES: RouteDef[] = [
   { method: "POST", path: "/api/wx/captcha/stop", handler: "wxCaptchaStopHandle" },
   { method: "POST", path: "/api/wx/logout", handler: "wxLogoutHandle" },
   { method: "POST", path: "/api/wx/disconnect", handler: "wxDisconnectHandle" },
+  { method: "DELETE", path: "/api/wx/del", handler: "wxDelHandle" },
   { method: "POST", path: "/api/wx/del", handler: "wxDelHandle" },
 
   // 统一备份资源：GET 查询状态/可选会话/历史，POST 执行或取消 (action)
@@ -48,6 +49,7 @@ export const ROUTES: RouteDef[] = [
   { method: "GET", path: "/api/msg/friend_list", handler: "friendListHandle" },
   { method: "GET", path: "/api/msg/sess_list", handler: "sessListHandle" },
   { method: "GET", path: "/api/msg/sess_chat", handler: "msgChatHandle" },
+  { method: "DELETE", path: "/api/msg/delete", handler: "msgDeleteHandle" },
   { method: "POST", path: "/api/msg/delete", handler: "msgDeleteHandle" },
   { method: "GET", path: "/api/msg/search", handler: "searchHandle" },
   { method: "GET", path: "/api/msg/export", handler: "exportChatHandle" },
@@ -76,6 +78,7 @@ export const ROUTES: RouteDef[] = [
   { method: "POST", path: "/api/app/update/cancel", handler: "appUpdateCancelHandle" },
   { method: "GET", path: "/api/app/health", handler: "appHealthHandle" },
   { method: "GET", path: "/api/app/logs", handler: "appLogsHandle" },
+  { method: "DELETE", path: "/api/app/logs", handler: "appLogsHandle" },
   { method: "POST", path: "/api/app/logs", handler: "appLogsHandle" },
   { method: "GET", path: "/api/app/folders", handler: "foldersHandle" },
   { method: "POST", path: "/api/app/folders", handler: "foldersHandle" },

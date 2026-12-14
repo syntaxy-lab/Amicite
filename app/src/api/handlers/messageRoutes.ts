@@ -1,7 +1,7 @@
+import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AccountAuthManager } from "../../auth/accountAuth.js";
 import type { BackupService, ExportOptions } from "../../backup/service.js";
-import { API_CODE } from "../../constants.js";
 import type { FileMessageMeta } from "../../db/types.js";
 import { sendProblem } from "../../errors/appError.js";
 import { buildFilePreviewPayload, serveMessageFileRaw } from "../../media/filePreview.js";
@@ -15,6 +15,7 @@ import {
   preparePlayableVoice,
   serveResolvedVoiceRaw,
 } from "../../media/voiceTranscoder.js";
+import { API_CODE } from "../../shared/constants.js";
 import {
   extractAccountWxid,
   extractWxidFromBodyOrQuery,
@@ -26,6 +27,15 @@ import {
   type RouteContext,
   type RouteHandler,
 } from "./shared.js";
+
+const EXPORT_TICKET_TTL_MS = 60_000;
+const MAX_EXPORT_TICKETS = 64;
+
+interface ExportDownloadTicket {
+  wxid: string;
+  options: ExportOptions;
+  expiresAt: number;
+}
 
 function resolveAuthorizedMessageMedia(
   req: FastifyRequest,
@@ -67,6 +77,20 @@ export function createMessageAndAnalyticsRoutes(
   ctx: RouteContext
 ): Record<string, RouteHandler> {
   const { cfg, auth, backupService } = ctx;
+  const exportTickets = new Map<string, ExportDownloadTicket>();
+
+  const pruneExportTickets = (now = Date.now()) => {
+    for (const [k, v] of exportTickets.entries()) {
+      if (v.expiresAt <= now) {
+        exportTickets.delete(k);
+      }
+    }
+    while (exportTickets.size >= MAX_EXPORT_TICKETS) {
+      const oldest = exportTickets.keys().next().value as string | undefined;
+      if (!oldest) break;
+      exportTickets.delete(oldest);
+    }
+  };
 
   const sendExportStream = (
     reply: Parameters<RouteHandler>[1],
@@ -145,7 +169,15 @@ export function createMessageAndAnalyticsRoutes(
       const w = extractWxidFromBodyOrQuery(req, body).trim();
       const sess = (typeof body.sess === "string" ? body.sess : q.sess ?? "").trim();
       const id = (typeof body.id === "string" ? body.id : q.id ?? "").trim();
-      if (!w || !sess) return reply.send({ code: API_CODE.BAD_PARAMS, msg: "参数错误" });
+      if (!w || !sess) {
+        return sendProblem(reply, {
+          status: 400,
+          title: "请求参数错误",
+          detail: "参数错误",
+          errorCode: "BAD_PARAMS",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
       if (!auth.ensureAccess(req, reply, w)) return;
       if (id) {
         await backupService.deleteMessage(w, sess, id);
@@ -214,10 +246,26 @@ export function createMessageAndAnalyticsRoutes(
       const w = (typeof body.w === "string" && body.w) || extractAccountWxid(req);
       const sess = typeof body.sess === "string" ? body.sess : "";
       const id = typeof body.id === "string" ? body.id : "";
-      if (!w || !sess || !id) return reply.send({ code: API_CODE.BAD_PARAMS, msg: "参数错误" });
+      if (!w || !sess || !id) {
+        return sendProblem(reply, {
+          status: 400,
+          title: "请求参数错误",
+          detail: "参数错误",
+          errorCode: "BAD_PARAMS",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
       if (!auth.ensureAccess(req, reply, w)) return;
       const res = backupService.toggleStarMessage(w, sess, id);
-      if (!res.ok) return reply.send({ code: API_CODE.BAD_PARAMS, msg: "消息不存在" });
+      if (!res.ok) {
+        return sendProblem(reply, {
+          status: 404,
+          title: "消息不存在",
+          detail: "消息不存在",
+          errorCode: "MESSAGE_NOT_FOUND",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
       return reply.send({ code: API_CODE.OK, msg: "ok", starred: res.starred });
     },
 
@@ -418,14 +466,8 @@ export function createMessageAndAnalyticsRoutes(
       const w = extractAccountWxid(req).trim();
       if (w) {
         if (!auth.ensureAccess(req, reply, w)) return reply;
-      } else {
-        const lockedUsers = ctx.store.listUsers().filter((u) => ctx.store.hasPassword(u.wxid));
-        for (const u of lockedUsers) {
-          if (!auth.isUnlocked(req, u.wxid)) {
-            auth.ensureAccess(req, reply, u.wxid);
-            return reply;
-          }
-        }
+      } else if (!auth.ensureAdminAccess(req, reply)) {
+        return reply;
       }
       const safeUrl = isAllowedExternalEmojiUrl(q.url);
       if (!safeUrl) {
@@ -444,10 +486,29 @@ export function createMessageAndAnalyticsRoutes(
       return reply;
     },
 
-    // 统一导出接口：POST（preview=true 为预览，否则流式导出）与 GET（URL 下载）
+    // 统一导出接口：支持 POST 预览、一次性流式下载票据 (create_ticket) 及直接流式下载
     "/api/msg/export": async (req, reply) => {
       if (req.method === "GET") {
         const q = req.query as Record<string, string | undefined>;
+        const ticketId = (q.ticket ?? "").trim();
+        if (ticketId) {
+          pruneExportTickets();
+          const ticket = exportTickets.get(ticketId);
+          if (!ticket) {
+            return sendProblem(reply, {
+              status: 404,
+              title: "导出链接已失效",
+              detail: "导出下载票据不存在或已过期，请重新发起导出",
+              errorCode: "EXPORT_TICKET_EXPIRED",
+              legacyCode: API_CODE.BAD_PARAMS,
+            });
+          }
+          if (!auth.ensureAccess(req, reply, ticket.wxid)) return;
+          exportTickets.delete(ticketId);
+          const exported = await backupService.generateExportStream(ticket.options);
+          return sendExportStream(reply, exported, ticket.options.format);
+        }
+
         const w = extractAccountWxid(req);
         if (!w) return reply.send({ code: API_CODE.OK, msg: "ok", time: 0 });
         if (!auth.ensureAccess(req, reply, w)) return;
@@ -503,6 +564,21 @@ export function createMessageAndAnalyticsRoutes(
           detail: "请至少选择一个会话导出",
           errorCode: "EMPTY_SESSION_SELECTION",
           legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
+      if (body.create_ticket === true) {
+        pruneExportTickets();
+        const ticket = `exp_${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
+        exportTickets.set(ticket, {
+          wxid: w,
+          options: opts,
+          expiresAt: Date.now() + EXPORT_TICKET_TTL_MS,
+        });
+        return reply.send({
+          code: API_CODE.OK,
+          msg: "ok",
+          ticket,
+          download_url: `/api/msg/export?ticket=${encodeURIComponent(ticket)}`,
         });
       }
       const exported = await backupService.generateExportStream(opts);

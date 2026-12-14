@@ -38,6 +38,26 @@ export default tseslint.config(
     },
   },
   {
+    files: ["src/api/**/*.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "CallExpression[callee.property.name=/^(readFileSync|writeFileSync|appendFileSync|statSync|lstatSync|realpathSync|readdirSync|mkdirSync|rmSync|rmdirSync|unlinkSync|copyFileSync|renameSync|existsSync|accessSync|statfsSync|scryptSync|pbkdf2Sync|inflateSync|inflateRawSync|gunzipSync|gzipSync|execSync|spawnSync)$/]",
+          message:
+            "HTTP/WS 接入层 (src/api/**) 禁止调用同步阻塞 I/O、加解密或子进程 API，请改用异步非阻塞实现。",
+        },
+        {
+          selector:
+            "CallExpression[callee.name=/^(readFileSync|writeFileSync|appendFileSync|statSync|lstatSync|realpathSync|readdirSync|mkdirSync|rmSync|rmdirSync|unlinkSync|copyFileSync|renameSync|existsSync|accessSync|statfsSync|scryptSync|pbkdf2Sync|inflateSync|inflateRawSync|gunzipSync|gzipSync|execSync|spawnSync)$/]",
+          message:
+            "HTTP/WS 接入层 (src/api/**) 禁止调用同步阻塞 I/O、加解密或子进程 API，请改用异步非阻塞实现。",
+        },
+      ],
+    },
+  },
+  {
     files: ["client/src/**/*.{ts,tsx}", "client/test/**/*.{ts,tsx}"],
     plugins: {
       "react-hooks": reactHooks,

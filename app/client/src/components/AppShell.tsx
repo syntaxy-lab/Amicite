@@ -19,7 +19,7 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -283,6 +283,12 @@ export function AppShell({
                     <button
                       type="button"
                       onClick={onClearChat}
+                      className={buttonVariants({
+                        variant: "link",
+                        size: "xs",
+                        className:
+                          "h-auto p-0 text-sm font-normal text-muted-foreground hover:text-foreground hover:no-underline",
+                      })}
                     >
                       {BRAND_NAME}
                     </button>
@@ -293,7 +299,16 @@ export function AppShell({
                   <>
                     <BreadcrumbItem>
                       <BreadcrumbLink asChild>
-                        <button type="button" onClick={onClearChat}>
+                        <button
+                          type="button"
+                          onClick={onClearChat}
+                          className={buttonVariants({
+                            variant: "link",
+                            size: "xs",
+                            className:
+                              "h-auto p-0 text-sm font-normal text-muted-foreground hover:text-foreground hover:no-underline",
+                          })}
+                        >
                           账号与备份
                         </button>
                       </BreadcrumbLink>

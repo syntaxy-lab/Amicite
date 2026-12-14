@@ -1633,6 +1633,69 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
     }
   });
 
+  it("releases indefinite explicit phone pause after transferPauseTimeoutMs and aborts stuck remote session", async () => {
+    const root = makeTempDir("amicite-pause-timeout-");
+    const cfg = makeConfig(root);
+    const store = SqliteStore.open(cfg.dataDir);
+    const events = new AppEventBus();
+    const wxid = "wxid_mock_alice";
+    store.upsertAccountProfile({ wxid, nickname: "PauseTimeoutUser", status: 1 });
+
+    let abortedCount = 0;
+    const driver = new MockWeChatTransportDriver();
+    driver.prepareRemoteBackup = async (): Promise<RemoteBackupPrepareResult> => ({
+      triggerMode: "phone_push",
+      transferMode: "v3.5",
+      status: {
+        phase: "transferring",
+        proc: 0.47,
+        proc1: 0.94,
+        proc2: 0,
+        proc3: 0,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 670,
+        totalCount: 940,
+        msg: "迁移已暂停，请在手机上继续或重新开始",
+        transferMode: "v3.5",
+      },
+    });
+    driver.pollRemoteBackup = async (): Promise<RemoteBackupStatus> => ({
+      phase: "transferring",
+      proc: 0.47,
+      proc1: 0.94,
+      proc2: 0,
+      proc3: 0,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 670,
+      totalCount: 940,
+      msg: "迁移已暂停，请在手机上继续或重新开始",
+      transferMode: "v3.5",
+    });
+    driver.listRemoteSessions = async () => [];
+    driver.abortRemoteBackup = async () => {
+      abortedCount += 1;
+    };
+
+    const sessions = new AccountSessionManager(store, driver, events);
+    const coordinator = new BackupCoordinator(store, driver, sessions, events, undefined, {
+      waitingPhoneTimeoutMs: 2000,
+      pollIntervalMs: 20,
+      transferStallWarnMs: 40,
+      transferPauseTimeoutMs: 120,
+    });
+
+    try {
+      await coordinator.startBackup({ wxid });
+      await waitUntil(async () => coordinator.getStatus(wxid).status === 3, 4000);
+      assert.equal(abortedCount, 1);
+      assert.match(coordinator.getStatus(wxid).msg, /已自动释放等待/);
+    } finally {
+      store.close();
+    }
+  });
+
   function writeTestXbDb(
     xbPath: string,
     wxid: string,

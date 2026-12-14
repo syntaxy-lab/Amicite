@@ -2,15 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AccountAuthManager } from "../../auth/accountAuth.js";
+import type { ArchiveImportCoordinator } from "../../backup/archiveImportCoordinator.js";
 import type { BackupService, ExportOptions } from "../../backup/service.js";
-import type { AppConfig } from "../../config.js";
-import { API_CODE } from "../../constants.js";
+import { computeDefaultAllowedStorageRoots, type AppConfig } from "../../core/config.js";
 import type { SqliteStore } from "../../db/sqliteStore.js";
 import type { User } from "../../db/types.js";
 import { sendProblem } from "../../errors/appError.js";
 import type { AppEventBus } from "../../events/eventBus.js";
 import type { MediaServer } from "../../media/mediaServer.js";
 import type { AccountSessionManager } from "../../session/accountSessionManager.js";
+import { API_CODE } from "../../shared/constants.js";
 import type { BackupCoordinator } from "../../sync/backupCoordinator.js";
 import type { RestoreCoordinator } from "../../sync/restoreCoordinator.js";
 import type { WeChatTransportDriver } from "../../transport/types.js";
@@ -26,13 +27,14 @@ export interface RouteContext {
   auth: AccountAuthManager;
   driver?: WeChatTransportDriver;
   backupService: BackupService;
+  archiveImportCoordinator: ArchiveImportCoordinator;
   mediaServer: MediaServer;
   eventBus: AppEventBus;
   sessionManager: AccountSessionManager;
   backupCoordinator: BackupCoordinator;
   restoreCoordinator: RestoreCoordinator;
   onRestartRequested?: (exitCode: number) => void;
-  toLocalAccountDto: (u: User) => Record<string, unknown>;
+  toLocalAccountDto: (u: User, req?: FastifyRequest) => Record<string, unknown>;
 }
 
 export function extractAccountWxid(req: FastifyRequest): string {
@@ -118,7 +120,8 @@ export function buildLocalAccountDto(
   u: User,
   sessionManager?: AccountSessionManager,
   backupCoordinator?: BackupCoordinator,
-  restoreCoordinator?: RestoreCoordinator
+  restoreCoordinator?: RestoreCoordinator,
+  unlocked = true
 ): Record<string, unknown> {
   const parsed = Date.parse(u.created_at);
   const summary = backupService?.getAccountSummary(u.wxid);
@@ -127,6 +130,42 @@ export function buildLocalAccountDto(
   const conn = sessionManager?.getCachedConnectionState(u.wxid);
   const effectiveConnState = conn?.state ?? (u.status ? "online" : "offline");
   const effectiveStatus = effectiveConnState === "online" ? 1 : 0;
+  const havePwd = store.hasPassword(u.wxid);
+
+  if (havePwd && !unlocked) {
+    return {
+      wxid: u.wxid,
+      nickname: u.nickname,
+      head: u.head ?? "",
+      status: effectiveStatus,
+      conn_state: effectiveConnState,
+      have_pwd: true,
+      locked: true,
+      have_chat: summary?.have_chat ?? false,
+      last_time: 0,
+      last_size: 0,
+      backup_sessions_count: 0,
+      backup_messages_count: 0,
+      backup_status: 0,
+      backup_stage: "idle",
+      backup_proc: 0,
+      stage_fetch_proc: 0,
+      stage_transfer_proc: 0,
+      stage_parse_proc: 0,
+      stage_sync_proc: 0,
+      stage_index_proc: 0,
+      backup_msg: "",
+      speed_bps: 0,
+      eta_ms: 0,
+      restore_status: 0,
+      restore_msg: "",
+      restore_proc: 0,
+      restore_speed: 0,
+      restore_remain_ms: 0,
+      create_time: Number.isNaN(parsed) ? 0 : Math.floor(parsed / 1000),
+    };
+  }
+
   return {
     wxid: u.wxid,
     nickname: u.nickname,
@@ -135,7 +174,7 @@ export function buildLocalAccountDto(
     status: effectiveStatus,
     conn_state: effectiveConnState,
     conn_reason: conn?.reason,
-    have_pwd: store.hasPassword(u.wxid),
+    have_pwd: havePwd,
     have_chat: summary?.have_chat ?? false,
     last_time: summary?.last_time ?? 0,
     last_size: summary?.last_size ?? 0,
@@ -178,16 +217,14 @@ export function requireAuthorizedWxid(
   if (!w) {
     if (opts.emptyPayload) {
       void reply.send({ code: API_CODE.OK, msg: "ok", ...opts.emptyPayload });
-    } else if (opts.statusCode) {
+    } else {
       void sendProblem(reply, {
-        status: opts.statusCode,
+        status: opts.statusCode ?? 400,
         title: "请求参数错误",
-        detail: "参数错误",
+        detail: "参数错误：缺少账号标识",
         errorCode: "BAD_PARAMS",
         legacyCode: API_CODE.BAD_PARAMS,
       });
-    } else {
-      void reply.send({ code: API_CODE.BAD_PARAMS, msg: "参数错误" });
     }
     return null;
   }
@@ -195,7 +232,27 @@ export function requireAuthorizedWxid(
   return w;
 }
 
-const INTERNAL_APP_PREFIXES = ["/opt/amicite"];
+const INTERNAL_OR_SENSITIVE_OS_PREFIXES = [
+  "/opt/amicite",
+  "/etc",
+  "/private/etc",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/root",
+  "/sbin",
+  "/bin",
+  "/usr",
+  "/lib",
+  "/lib64",
+  "/System",
+  "/Library",
+  "/var/run",
+  "/private/var/run",
+  "/run",
+  "/var/lib/docker",
+];
 
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
@@ -207,19 +264,20 @@ function matchesPrefixPath(candidate: string, prefix: string): boolean {
   return c === p || c.startsWith(p + path.sep);
 }
 
-function resolveRealPathViaAncestor(targetPath: string): string | null {
+async function resolveRealPathViaAncestorAsync(targetPath: string): Promise<string | null> {
   let current = path.resolve(targetPath);
   const trailingParts: string[] = [];
   while (true) {
     try {
-      if (fs.existsSync(current)) {
-        const realBase = fs.realpathSync(current);
-        return trailingParts.length > 0
-          ? path.join(realBase, ...trailingParts.reverse())
-          : realBase;
+      const realBase = await fs.promises.realpath(current);
+      return trailingParts.length > 0
+        ? path.join(realBase, ...trailingParts.reverse())
+        : realBase;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT") {
+        return null;
       }
-    } catch {
-      return null;
     }
     const parent = path.dirname(current);
     if (parent === current) break;
@@ -229,36 +287,47 @@ function resolveRealPathViaAncestor(targetPath: string): string | null {
   return null;
 }
 
-/**
- * Guard against browsing, writing, or migrating storage into Amicite's own internal
- * application directories (bundle root, static web assets, metadata db, self-update staging),
- * while allowing host/user directories and (when allowRoot is true) read-only `/` browsing.
- */
-export function isForbiddenSystemPath(
-  rawPath: string,
+export function resolveEffectiveAllowedStorageRoots(
+  cfg: AppConfig,
+  extraConfiguredDirs: string[] = []
+): string[] {
+  const baseRoots =
+    cfg.allowedStorageRoots && cfg.allowedStorageRoots.length > 0
+      ? cfg.allowedStorageRoots
+      : computeDefaultAllowedStorageRoots({
+          dataDir: cfg.dataDir,
+          localMediaDir: cfg.localMediaDir,
+          mediaCacheDir: cfg.mediaCacheDir,
+          hostRoots: cfg.hostRoots,
+        });
+  const uniq = new Set<string>();
+  for (const r of [...baseRoots, ...extraConfiguredDirs]) {
+    const trimmed = r.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (resolved !== "/") {
+      uniq.add(resolved);
+    }
+  }
+  return [...uniq];
+}
+
+function checkForbiddenCandidateSet(
+  candidates: Iterable<string>,
   cfg: AppConfig,
   metaDbPath?: string,
-  opts?: { allowRoot?: boolean }
+  allowRoot = false
 ): boolean {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0")) return true;
-  const candidates = new Set<string>([path.resolve(trimmed)]);
-  const realCandidate = resolveRealPathViaAncestor(trimmed);
-  if (realCandidate) {
-    candidates.add(realCandidate);
-  }
-
   const webRoot = cfg.webDir ? path.resolve(cfg.webDir) : "";
   const dataRoot = cfg.dataDir ? path.resolve(cfg.dataDir) : "";
   const resolvedMeta = metaDbPath ? path.resolve(metaDbPath) : "";
-  const allowRoot = opts?.allowRoot === true;
 
   for (const candidate of candidates) {
     if (!allowRoot && (candidate === "/" || candidate === "/private")) return true;
     if (resolvedMeta && candidate === resolvedMeta) return true;
     if (webRoot && matchesPrefixPath(candidate, webRoot)) return true;
-    for (const appPrefix of INTERNAL_APP_PREFIXES) {
-      if (matchesPrefixPath(candidate, appPrefix)) return true;
+    for (const prefix of INTERNAL_OR_SENSITIVE_OS_PREFIXES) {
+      if (matchesPrefixPath(candidate, prefix)) return true;
     }
     if (dataRoot) {
       for (const internalUpdateDir of [
@@ -274,4 +343,61 @@ export function isForbiddenSystemPath(
     }
   }
   return false;
+}
+
+/**
+ * Async realpath-aware sandbox check enforcing both:
+ * 1. Denylist against OS system directories (`/etc`, `/proc`, `/root`, `/var/run`, etc.) and Amicite internals;
+ * 2. Positive `allowedStorageRoots` whitelist (resolved through symlinks so symlink escape is impossible).
+ */
+export async function isDisallowedStoragePathAsync(
+  rawPath: string,
+  cfg: AppConfig,
+  opts?: {
+    metaDbPath?: string;
+    extraConfiguredDirs?: string[];
+  }
+): Promise<boolean> {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return true;
+
+  const absCandidate = path.resolve(trimmed);
+  const realCandidate = await resolveRealPathViaAncestorAsync(trimmed);
+  const candidates = new Set<string>([absCandidate]);
+  if (realCandidate) {
+    candidates.add(realCandidate);
+  }
+
+  if (checkForbiddenCandidateSet(candidates, cfg, opts?.metaDbPath, false)) {
+    return true;
+  }
+
+  const effectiveTarget = realCandidate ?? absCandidate;
+  const allowedRoots = resolveEffectiveAllowedStorageRoots(cfg, opts?.extraConfiguredDirs);
+  if (allowedRoots.length === 0) return true;
+
+  for (const root of allowedRoots) {
+    const realRoot = (await resolveRealPathViaAncestorAsync(root)) ?? path.resolve(root);
+    if (matchesPrefixPath(effectiveTarget, realRoot) || matchesPrefixPath(absCandidate, path.resolve(root))) {
+      // If a symlink inside an allowed root points outside all allowed roots, realCandidate must match realRoot!
+      if (!realCandidate || matchesPrefixPath(realCandidate, realRoot)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Synchronous denylist helper retained for pure synchronous callers.
+ */
+export function isForbiddenSystemPath(
+  rawPath: string,
+  cfg: AppConfig,
+  metaDbPath?: string,
+  opts?: { allowRoot?: boolean }
+): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return true;
+  return checkForbiddenCandidateSet([path.resolve(trimmed)], cfg, metaDbPath, opts?.allowRoot === true);
 }

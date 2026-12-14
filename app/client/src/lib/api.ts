@@ -58,17 +58,25 @@ export function resolveEmojiMediaUrl(rawUrl?: string, accountWxid?: string): str
   }
 }
 
-async function throwUnauthorizedError(res: Response): Promise<never> {
-  let body: { wxid?: string; msg?: string; need_pwd?: boolean } = {};
+async function throwUnauthorizedError(
+  res: Response,
+  opts?: { silentUnauthorized?: boolean }
+): Promise<never> {
+  let body: { wxid?: string; msg?: string; detail?: string; need_pwd?: boolean } = {};
   try {
-    body = (await res.json()) as { wxid?: string; msg?: string; need_pwd?: boolean };
+    body = (await res.json()) as {
+      wxid?: string;
+      msg?: string;
+      detail?: string;
+      need_pwd?: boolean;
+    };
   } catch {
     throw new ApiHttpError(401, "HTTP 401");
   }
-  if (body.need_pwd && body.wxid && typeof window !== "undefined") {
+  if (!opts?.silentUnauthorized && body.need_pwd && body.wxid && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(NEED_PWD_EVENT, { detail: { wxid: body.wxid } }));
   }
-  throw new ApiHttpError(401, body.msg || "需要输入访问密码解锁此账号");
+  throw new ApiHttpError(401, body.detail || body.msg || "需要输入访问密码解锁此账号");
 }
 
 export function detectPreferredVideoFormat(): "mp4" | "webm" {
@@ -104,21 +112,28 @@ export class ApiHttpError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  opts?: { silentUnauthorized?: boolean }
+): Promise<T> {
   const res = await fetch(url, { credentials: "same-origin", ...init });
   if (res.status === 401) {
-    return throwUnauthorizedError(res);
+    return throwUnauthorizedError(res, opts);
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     let extra: { blocked?: boolean; code?: number } | undefined;
     try {
       const body = (await res.json()) as {
+        detail?: string;
         msg?: string;
         blocked?: boolean;
         code?: number;
       };
-      if (body?.msg) msg = body.msg;
+      if (body?.detail || body?.msg) {
+        msg = body.detail || body.msg || msg;
+      }
       extra = { blocked: body?.blocked, code: body?.code };
     } catch {
       // ignore non-json error body
@@ -141,6 +156,18 @@ function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<
   });
 }
 
+function deleteJson<T>(url: string, body?: unknown): Promise<T> {
+  return requestJson<T>(url, {
+    method: "DELETE",
+    ...(body !== undefined
+      ? {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  });
+}
+
 function qs(params: Record<string, string | number | undefined>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -149,21 +176,6 @@ function qs(params: Record<string, string | number | undefined>): string {
     }
   }
   return sp.toString();
-}
-
-function parseFilenameFromDisposition(disposition: string | null, fallback: string): string {
-  if (!disposition) return fallback;
-  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-  if (utf8Match?.[1]) {
-    try {
-      return decodeURIComponent(utf8Match[1]);
-    } catch {
-      // fall through
-    }
-  }
-  const asciiMatch = disposition.match(/filename="([^"]+)"/i);
-  if (asciiMatch?.[1]) return asciiMatch[1];
-  return fallback;
 }
 
 export const api = {
@@ -218,7 +230,9 @@ export const api = {
     requestJson<StorageTempCacheReport>(
       opts?.force
         ? "/api/app/storage/temp_cache?force=1"
-        : "/api/app/storage/temp_cache"
+        : "/api/app/storage/temp_cache",
+      undefined,
+      { silentUnauthorized: !opts?.force }
     ),
   cleanupTempCache: (opts?: {
     includeMediaCache?: boolean;
@@ -276,7 +290,7 @@ export const api = {
       password?: string;
     }
   ) =>
-    postJson<ApiBaseResponse & { scope?: "all" | "index" }>("/api/wx/del", {
+    deleteJson<ApiBaseResponse & { scope?: "all" | "index" }>("/api/wx/del", {
       w,
       scope: opts?.scope ?? "all",
       confirm_wxid: opts?.confirmWxid ?? "",
@@ -447,7 +461,7 @@ export const api = {
       opts.signal ? { signal: opts.signal } : undefined
     ),
   deleteArchiveTarget: (w: string, sess: string, id?: string) =>
-    postJson<ApiBaseResponse>("/api/msg/delete", {
+    deleteJson<ApiBaseResponse>("/api/msg/delete", {
       w,
       sess,
       ...(id ? { id } : {}),
@@ -529,74 +543,50 @@ export const api = {
       signal ? { signal } : undefined
     ),
 
-  // ---- 导出聊天记录 ----
+  // ---- 导出聊天记录（一次性流式下载票据，零前端内存驻留） ----
   previewExport: (payload: ExportChatPayload, signal?: AbortSignal) =>
     postJson<ExportPreviewResponse>("/api/msg/export", { ...payload, preview: true }, signal),
   exportChatRecords: async (
     payload: ExportChatPayload
   ): Promise<{ filename: string; sessionCount: number; messageCount: number }> => {
-    const res = await fetch("/api/msg/export", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.status === 401) {
-      return throwUnauthorizedError(res);
-    }
-    if (!res.ok) {
-      let msg = `导出失败 (HTTP ${res.status})`;
-      try {
-        const body = (await res.json()) as { msg?: string };
-        if (body?.msg) msg = body.msg;
-      } catch {
-        // ignore non-json error body
+    const ticketRes = await postJson<
+      ApiBaseResponse & {
+        ticket?: string;
+        download_url?: string;
+        filename?: string;
+        session_count?: number;
+        message_count?: number;
       }
-      throw new Error(msg);
+    >("/api/msg/export", {
+      ...payload,
+      create_ticket: true,
+    });
+    if (ticketRes.code !== 1 || !ticketRes.download_url) {
+      throw new Error(ticketRes.msg || "创建导出流式下载链接失败");
     }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get("Content-Disposition"),
-      `amicite_export.${payload.format}`
-    );
-    const sessionCount = Number(res.headers.get("X-Export-Sessions") ?? 0);
-    const messageCount = Number(res.headers.get("X-Export-Messages") ?? 0);
-
-    triggerFileDownload(blob, filename);
-
-    return { filename, sessionCount, messageCount };
+    const filename = ticketRes.filename || `amicite_export.${payload.format}`;
+    triggerFileDownload(ticketRes.download_url, filename);
+    return {
+      filename,
+      sessionCount: ticketRes.session_count ?? 0,
+      messageCount: ticketRes.message_count ?? 0,
+    };
   },
 
   exportMigrationPackage: async (
     w: string,
     options?: { includeMedia?: boolean }
   ): Promise<{ filename: string }> => {
-    const query = qs({
-      w,
-      include_media: options?.includeMedia === false ? 0 : 1,
-    });
-    const res = await fetch(`/api/backup/export_package?${query}`, {
-      credentials: "same-origin",
-    });
-    if (res.status === 401) {
-      return throwUnauthorizedError(res);
-    }
-    if (!res.ok) {
-      let msg = `导出迁移包失败 (HTTP ${res.status})`;
-      try {
-        const body = (await res.json()) as { msg?: string };
-        if (body?.msg) msg = body.msg;
-      } catch {
-        // ignore non-json error body
-      }
-      throw new Error(msg);
-    }
-    const blob = await res.blob();
-    const filename = parseFilenameFromDisposition(
-      res.headers.get("Content-Disposition"),
-      `amicite_migration_${w}.tar.gz`
+    const includeMedia = options?.includeMedia === false ? 0 : 1;
+    const preflight = await requestJson<ApiBaseResponse & { filename?: string }>(
+      `/api/backup/export_package?${qs({ w, include_media: includeMedia, check: 1 })}`
     );
-    triggerFileDownload(blob, filename);
+    if (preflight.code !== 1) {
+      throw new Error(preflight.msg || "导出迁移包预检失败");
+    }
+    const filename = preflight.filename || `amicite_migration_${w}.tar.gz`;
+    const downloadUrl = `/api/backup/export_package?${qs({ w, include_media: includeMedia })}`;
+    triggerFileDownload(downloadUrl, filename);
     return { filename };
   },
 
@@ -631,7 +621,11 @@ export const api = {
 
       xhr.onload = () => {
         options?.onProgress?.(100);
-        let body: ImportArchiveResponse & { need_pwd?: boolean; wxid?: string } = {
+        let body: ImportArchiveResponse & {
+          detail?: string;
+          need_pwd?: boolean;
+          wxid?: string;
+        } = {
           code: xhr.status,
           msg: "",
         };
@@ -647,12 +641,12 @@ export const api = {
               new CustomEvent(NEED_PWD_EVENT, { detail: { wxid: body.wxid } })
             );
           }
-          reject(new Error(body.msg || "需要输入访问密码解锁此账号"));
+          reject(new Error(body.detail || body.msg || "需要输入访问密码解锁此账号"));
           return;
         }
 
         if (xhr.status < 200 || xhr.status >= 300 || body.code !== 1) {
-          reject(new Error(body.msg || `导入失败 (HTTP ${xhr.status})`));
+          reject(new Error(body.detail || body.msg || `导入失败 (HTTP ${xhr.status})`));
           return;
         }
         resolve(body);
@@ -734,7 +728,7 @@ export const api = {
       })}`,
       signal ? { signal } : undefined
     ),
-  clearAppLogs: () => postJson<ApiBaseResponse>("/api/app/logs", { action: "clear" }),
+  clearAppLogs: () => deleteJson<ApiBaseResponse>("/api/app/logs"),
 };
 
 export function isAccountOnline(

@@ -34,6 +34,7 @@ services:
       WX_PROTOCOL_URL: "http://127.0.0.1:20365"
       WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
       WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
+      WX_ALLOWED_STORAGE_ROOTS: "/data,/protocol-shares,${wizard_user_dir:-/vol1/1000}"
       AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-app:latest"
     labels:
       # Disable unguarded Watchtower auto-restarts so active phone backups/parsing are never interrupted mid-flight.

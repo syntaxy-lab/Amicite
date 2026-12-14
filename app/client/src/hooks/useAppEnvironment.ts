@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import {
   ACCOUNT_COUNT_STORAGE_KEY,
+  ACCOUNT_UNLOCKED_EVENT,
   API_CODE,
   ARCHIVE_IMPORT_PROGRESS_EVENT,
   BRAND_NAME,
@@ -180,6 +181,18 @@ export function useAccountBootstrapAndEvents({
     setListReady,
     setVersionInfo,
   ]);
+
+  const [sseEpoch, setSseEpoch] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onUnlocked = () => {
+      setSseEpoch((n) => n + 1);
+      void fetchAccounts({ silent: true });
+    };
+    window.addEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+    return () => window.removeEventListener(ACCOUNT_UNLOCKED_EVENT, onUnlocked);
+  }, [fetchAccounts]);
 
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
@@ -359,5 +372,5 @@ export function useAccountBootstrapAndEvents({
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       es.close();
     };
-  }, [fetchAccounts, setAccounts, setChatRefreshSignal, showNoticeOnce]);
+  }, [fetchAccounts, setAccounts, setChatRefreshSignal, showNoticeOnce, sseEpoch]);
 }

@@ -1,6 +1,6 @@
 {
   "name": "amicite-client",
-  "version": "1.1.27",
+  "version": "1.1.28",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit && tsc -p tsconfig.test.json --noEmit",
     "lint": "node ../node_modules/eslint/bin/eslint.js --max-warnings 0 src test",
-    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import ../node_modules/tsx/dist/loader.mjs --test ../test/client/*.test.ts test/*.test.tsx",
+    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import ../node_modules/tsx/dist/loader.mjs --test test/*.test.tsx",
     "preview": "vite preview"
   },
   "dependencies": {

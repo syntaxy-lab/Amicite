@@ -16,7 +16,7 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -222,7 +222,12 @@ export function FolderPickerDialog({
                     <button
                       type="button"
                       onClick={() => void loadDir("/")}
-                      className="cursor-pointer"
+                      className={buttonVariants({
+                        variant: "link",
+                        size: "xs",
+                        className:
+                          "h-auto p-0 text-xs font-normal text-muted-foreground hover:text-foreground hover:no-underline",
+                      })}
                     >
                       根目录
                     </button>
@@ -242,7 +247,12 @@ export function FolderPickerDialog({
                             <button
                               type="button"
                               onClick={() => void loadDir(target)}
-                              className="cursor-pointer"
+                              className={buttonVariants({
+                                variant: "link",
+                                size: "xs",
+                                className:
+                                  "h-auto p-0 text-xs font-normal text-muted-foreground hover:text-foreground hover:no-underline",
+                              })}
                             >
                               {seg}
                             </button>

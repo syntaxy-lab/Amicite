@@ -1,0 +1,9 @@
+# 可选叠加编排：仅当需要在 Web 界面内一键触发宿主机 Docker 容器级镜像替换自更新时启用。
+# 启动命令：
+#   docker compose -f docker-compose.yml -f docker-compose.selfupdate.yml up -d
+# 注意：挂载 /var/run/docker.sock 等同于授予容器宿主机 Docker 守护进程控制权；
+# 若不挂载该文件，应用仍可通过内置 HTTPS + Ed25519 签名热更新包通道安全升级业务前后端。
+services:
+  app:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

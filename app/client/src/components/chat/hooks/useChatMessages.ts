@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { MSG_PAGE_SIZE } from "@/components/chat/chatTypes";
+import {
+  captureMessageScrollAnchor,
+  useBidirectionalTimelineScroll,
+  type ScrollAnchor,
+} from "@/components/chat/hooks/useBidirectionalTimeline";
 import { api } from "@/lib/api";
 import { isSingleDateFilter, type CalendarDateFilter } from "@/lib/calendar";
 import type { ChatSubTab } from "@/lib/router";
@@ -12,7 +17,6 @@ import type {
 } from "@/types/amicite";
 
 const MAX_DOM_WINDOW_MESSAGES = 250;
-const MSG_SCROLL_LOAD_THRESHOLD = 800;
 const MSG_AUTO_LOAD_ERROR_COOLDOWN_MS = 2500;
 
 interface UseChatMessagesOptions {
@@ -53,26 +57,18 @@ export function useChatMessages({
   const [sessionDates, setSessionDates] = useState<SessionDateCount[]>([]);
   const [msgViewportEl, setMsgViewportEl] = useState<HTMLDivElement | null>(null);
 
-  const tabRef = useRef(tab);
-  tabRef.current = tab;
-  const isActivePageRef = useRef(isActivePage);
-  isActivePageRef.current = isActivePage;
   const shouldIncludeMembersRef = useRef(shouldIncludeMembers);
   shouldIncludeMembersRef.current = shouldIncludeMembers;
   const onGroupMembersLoadedRef = useRef(onGroupMembersLoaded);
   onGroupMembersLoadedRef.current = onGroupMembersLoaded;
   const onSessionMemberCountUpdatedRef = useRef(onSessionMemberCountUpdated);
   onSessionMemberCountUpdatedRef.current = onSessionMemberCountUpdated;
-  const savedMsgScrollTopRef = useRef(0);
-  const wasMsgVisibleRef = useRef(tab === "messages" && isActivePage);
 
   const pendingLocateRef = useRef<{ sessWxid: string; msgId: string } | null>(null);
   const msgReqSeqRef = useRef(0);
   const prevActiveSessWxidRef = useRef<string>("");
   const msgViewportElRef = useRef<HTMLDivElement | null>(null);
   msgViewportElRef.current = msgViewportEl;
-  const msgTopSentinelRef = useRef<HTMLDivElement | null>(null);
-  const msgBottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   messagesRef.current = messages;
   const msgStartPageRef = useRef(1);
@@ -84,7 +80,7 @@ export function useChatMessages({
   const loadingMessagesRef = useRef(false);
   const loadingPrevMsgsRef = useRef(false);
   const loadingMoreMsgsRef = useRef(false);
-  const scrollAnchorRef = useRef<{ id: string; relTop: number } | null>(null);
+  const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const pendingResetScrollTopRef = useRef(false);
   const pendingResetScrollBottomRef = useRef(false);
   const pinBottomCleanupRef = useRef<(() => void) | null>(null);
@@ -98,28 +94,6 @@ export function useChatMessages({
       loadingMessagesRef.current ||
       loadingPrevMsgsRef.current ||
       loadingMoreMsgsRef.current,
-    []
-  );
-
-  const captureScrollAnchor = useCallback(
-    (viewport: HTMLDivElement | null, current: ChatMessage[], keptIds: Set<string>) => {
-      if (!viewport || current.length === 0) return null;
-      const viewportTop = viewport.getBoundingClientRect().top;
-      let fallback: { id: string; relTop: number } | null = null;
-      for (const item of current) {
-        const id = String(item.id);
-        if (!keptIds.has(id)) continue;
-        const el = document.getElementById(`msg-${id}`);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        const relTop = rect.top - viewportTop;
-        fallback = { id, relTop };
-        if (rect.bottom > viewportTop) {
-          return { id, relTop };
-        }
-      }
-      return fallback;
-    },
     []
   );
 
@@ -254,7 +228,7 @@ export function useChatMessages({
               : resolvedPage;
 
           if (trimCount > 0) {
-            scrollAnchorRef.current = captureScrollAnchor(
+            scrollAnchorRef.current = captureMessageScrollAnchor(
               msgViewportElRef.current,
               prev,
               new Set(nextMessages.map((m) => String(m.id)))
@@ -286,7 +260,7 @@ export function useChatMessages({
           const nextEndPage = Math.max(nextStartPage, msgEndPageRef.current - trimmedPages);
 
           if (prefix.length > 0) {
-            scrollAnchorRef.current = captureScrollAnchor(
+            scrollAnchorRef.current = captureMessageScrollAnchor(
               msgViewportElRef.current,
               prev,
               new Set(nextMessages.map((m) => String(m.id)))
@@ -354,7 +328,6 @@ export function useChatMessages({
       dateRange,
       msgOrder,
       isTimelineBusy,
-      captureScrollAnchor,
     ]
   );
 
@@ -374,83 +347,6 @@ export function useChatMessages({
       void loadMessages(1, "replace", undefined, msgOrder === "asc" && !hasDateFilter);
     }
   }, [activeSessWxid, loadMessages, locateNonce, msgOrder, dateRange]);
-
-  useLayoutEffect(() => {
-    const isNowVisible = tab === "messages" && isActivePage;
-    const viewport = msgViewportElRef.current;
-    if (isNowVisible && !wasMsgVisibleRef.current && viewport) {
-      viewport.scrollTop = savedMsgScrollTopRef.current;
-    }
-    wasMsgVisibleRef.current = isNowVisible;
-  }, [tab, isActivePage]);
-
-  useLayoutEffect(() => {
-    const viewport = msgViewportElRef.current;
-    if (!viewport) return;
-    if (pendingResetScrollBottomRef.current) {
-      pendingResetScrollBottomRef.current = false;
-      pendingResetScrollTopRef.current = false;
-      scrollAnchorRef.current = null;
-      pinBottomCleanupRef.current?.();
-      pinBottomCleanupRef.current = null;
-      viewport.scrollTop = viewport.scrollHeight;
-
-      const contentEl = viewport.firstElementChild ?? viewport;
-      let active = true;
-      const stopPin = () => {
-        if (!active) return;
-        active = false;
-        ro?.disconnect();
-        clearTimeout(timer);
-        viewport.removeEventListener("wheel", stopPin);
-        viewport.removeEventListener("touchstart", stopPin);
-        viewport.removeEventListener("pointerdown", stopPin);
-        if (pinBottomCleanupRef.current === stopPin) {
-          pinBottomCleanupRef.current = null;
-        }
-      };
-      const syncBottom = () => {
-        if (
-          !active ||
-          msgViewportElRef.current !== viewport ||
-          loadingPrevMsgsRef.current ||
-          loadingMoreMsgsRef.current
-        ) {
-          stopPin();
-          return;
-        }
-        viewport.scrollTop = viewport.scrollHeight;
-      };
-      const ro =
-        typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncBottom) : null;
-      ro?.observe(contentEl);
-      viewport.addEventListener("wheel", stopPin, { passive: true });
-      viewport.addEventListener("touchstart", stopPin, { passive: true });
-      viewport.addEventListener("pointerdown", stopPin, { passive: true });
-      const timer = window.setTimeout(stopPin, 1000);
-      pinBottomCleanupRef.current = stopPin;
-      requestAnimationFrame(syncBottom);
-      return;
-    }
-    if (pendingResetScrollTopRef.current) {
-      pinBottomCleanupRef.current?.();
-      pinBottomCleanupRef.current = null;
-      pendingResetScrollTopRef.current = false;
-      scrollAnchorRef.current = null;
-      viewport.scrollTop = 0;
-      return;
-    }
-    const anchor = scrollAnchorRef.current;
-    if (!anchor) return;
-    scrollAnchorRef.current = null;
-    const el = document.getElementById(`msg-${anchor.id}`);
-    if (!el) return;
-    const nextRelTop = el.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
-    const delta = nextRelTop - anchor.relTop;
-    if (Math.abs(delta) > 0.5) {
-      viewport.scrollTop += delta;
-    }
-  }, [messages]);
 
   const msgTotalPages = Math.max(1, Math.ceil(msgTotal / MSG_PAGE_SIZE));
   const hasPrevMsgs = msgStartPage > 1;
@@ -501,120 +397,31 @@ export function useChatMessages({
     void loadMessages(endPage + 1, "append", undefined, false, cursorOpts);
   }, [isTimelineBusy, loadMessages, msgOrder]);
 
-  useEffect(() => {
-    if (!msgViewportEl || !activeSessWxid || messages.length === 0) return;
-
-    let lastScrollTop = msgViewportEl.scrollTop;
-    const checkScrollEdges = () => {
-      if (tabRef.current !== "messages" || !isActivePageRef.current) return;
-      const { scrollTop, scrollHeight, clientHeight } = msgViewportEl;
-      savedMsgScrollTopRef.current = scrollTop;
-      const distBottom = scrollHeight - scrollTop - clientHeight;
-      const scrollingUp = scrollTop < lastScrollTop;
-      lastScrollTop = scrollTop;
-      if (
-        hasPrevMsgs &&
-        scrollTop <= MSG_SCROLL_LOAD_THRESHOLD &&
-        (scrollingUp || !hasMoreMsgs || scrollTop <= distBottom)
-      ) {
-        triggerLoadPrev();
-      } else if (hasMoreMsgs && distBottom <= MSG_SCROLL_LOAD_THRESHOLD) {
-        triggerLoadMore();
-      }
-    };
-
-    msgViewportEl.addEventListener("scroll", checkScrollEdges, { passive: true });
-    const settleRaf = requestAnimationFrame(() => {
-      if (!loadingMessages && !loadingPrevMsgs && !loadingMoreMsgs) {
-        checkScrollEdges();
-      }
-    });
-
-    let observer: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== "undefined") {
-      observer = new IntersectionObserver(
-        (entries) => {
-          if (tabRef.current !== "messages" || !isActivePageRef.current) return;
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            if (entry.target === msgBottomSentinelRef.current && hasMoreMsgs) {
-              triggerLoadMore();
-            } else if (entry.target === msgTopSentinelRef.current && hasPrevMsgs) {
-              triggerLoadPrev();
-            }
-          }
-        },
-        {
-          root: msgViewportEl,
-          rootMargin: `${MSG_SCROLL_LOAD_THRESHOLD}px 0px`,
-          threshold: 0,
-        }
-      );
-      if (hasPrevMsgs && msgTopSentinelRef.current) {
-        observer.observe(msgTopSentinelRef.current);
-      }
-      if (hasMoreMsgs && msgBottomSentinelRef.current) {
-        observer.observe(msgBottomSentinelRef.current);
-      }
-    }
-
-    return () => {
-      cancelAnimationFrame(settleRaf);
-      msgViewportEl.removeEventListener("scroll", checkScrollEdges);
-      observer?.disconnect();
-    };
-  }, [
-    msgViewportEl,
+  const { msgTopSentinelRef, msgBottomSentinelRef } = useBidirectionalTimelineScroll({
     activeSessWxid,
-    messages.length,
+    tab,
+    isActivePage,
+    messages,
+    msgViewportEl,
     hasPrevMsgs,
     hasMoreMsgs,
     loadingMessages,
     loadingPrevMsgs,
     loadingMoreMsgs,
-    triggerLoadMore,
+    loadingPrevMsgsRef,
+    loadingMoreMsgsRef,
+    scrollAnchorRef,
+    pendingResetScrollTopRef,
+    pendingResetScrollBottomRef,
+    pendingLocateScrollRef,
+    pinBottomCleanupRef,
+    highlightMsgId,
+    setHighlightMsgId,
+    scrolledHighlightIdRef,
+    locateNonce,
     triggerLoadPrev,
-  ]);
-
-  useEffect(() => {
-    if (!highlightMsgId) {
-      scrolledHighlightIdRef.current = null;
-      pendingLocateScrollRef.current = false;
-      return;
-    }
-    let attempts = 0;
-    let timer: number | undefined;
-    let settleTimer: number | undefined;
-    const tryScroll = () => {
-      if (scrolledHighlightIdRef.current === highlightMsgId) return;
-      const el = document.getElementById(`msg-${highlightMsgId}`);
-      if (el) {
-        scrolledHighlightIdRef.current = highlightMsgId;
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-        settleTimer = window.setTimeout(() => {
-          pendingLocateScrollRef.current = false;
-        }, 450);
-      } else if (attempts < 12) {
-        attempts += 1;
-        timer = window.setTimeout(tryScroll, 80);
-      } else {
-        pendingLocateScrollRef.current = false;
-      }
-    };
-    if (scrolledHighlightIdRef.current !== highlightMsgId) {
-      timer = window.setTimeout(tryScroll, 80);
-    } else if (pendingLocateScrollRef.current) {
-      settleTimer = window.setTimeout(() => {
-        pendingLocateScrollRef.current = false;
-      }, 450);
-    }
-    const clear = window.setTimeout(() => setHighlightMsgId(null), 3600);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      if (settleTimer !== undefined) window.clearTimeout(settleTimer);
-      window.clearTimeout(clear);
-    };
-  }, [highlightMsgId, messages, locateNonce]);
+    triggerLoadMore,
+  });
 
   const scheduleLocateMessage = useCallback(
     (sessWxid: string, msgId: string) => {

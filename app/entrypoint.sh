@@ -151,8 +151,35 @@ while true; do
     fi
   fi
 
-  echo "[entrypoint] starting amicite business service ($ENTRY_JS, v${AMICITE_VERSION})"
-  node --no-warnings=ExperimentalWarning "$ENTRY_JS" &
+  DROP_USER=""
+  if [ "$(id -u)" = "0" ] && [ "${AMICITE_RUN_AS_ROOT:-0}" != "1" ] && command -v su-exec >/dev/null 2>&1; then
+    chown node:node "$DATA_DIR" "$DATA_DIR/accounts" "$DATA_DIR/media_cache" 2>/dev/null || true
+    if [ -e "$DATA_DIR/meta.db" ] || [ -d "$UPDATE_DIR" ]; then
+      chown -R node:node "$DATA_DIR" 2>/dev/null || true
+    fi
+    if su-exec node:node sh -c 'test -w "$1"' _ "$DATA_DIR" 2>/dev/null; then
+      if [ ! -S /var/run/docker.sock ]; then
+        if [ ! -d /protocol-shares ] || su-exec node:node sh -c 'test -r /protocol-shares && test -w /protocol-shares' 2>/dev/null; then
+          DROP_USER="node:node"
+        fi
+      elif su-exec node:node sh -c 'test -r /var/run/docker.sock && test -w /var/run/docker.sock' 2>/dev/null; then
+        DROP_USER="node:node"
+      else
+        SOCK_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo "")"
+        if [ -n "$SOCK_GID" ] && su-exec "node:${SOCK_GID}" sh -c 'test -r /var/run/docker.sock && test -w /var/run/docker.sock && test -w "$1"' _ "$DATA_DIR" 2>/dev/null; then
+          DROP_USER="node:${SOCK_GID}"
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$DROP_USER" ]; then
+    echo "[entrypoint] starting amicite business service as $DROP_USER ($ENTRY_JS, v${AMICITE_VERSION})"
+    su-exec "$DROP_USER" node --no-warnings=ExperimentalWarning "$ENTRY_JS" &
+  else
+    echo "[entrypoint] starting amicite business service ($ENTRY_JS, v${AMICITE_VERSION})"
+    node --no-warnings=ExperimentalWarning "$ENTRY_JS" &
+  fi
   child_pid="$!"
   wait "$child_pid"
   rc="$?"

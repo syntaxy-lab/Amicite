@@ -1,6 +1,6 @@
 {
   "name": "amicite-app",
-  "version": "1.1.27",
+  "version": "1.1.28",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -24,6 +24,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "arch:check": "node ../scripts/check-architecture.mjs",
     "lint": "eslint --max-warnings 0 src test client/src client/test",
     "start": "node dist/index.js",
     "test": "node --import tsx --test test/*.test.ts && npm --prefix client test"

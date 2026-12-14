@@ -1,6 +1,12 @@
-import { API_CODE } from "../../constants.js";
+import { ADMIN_SCOPE_KEY } from "../../auth/accountAuth.js";
+import { ArchiveAccountLockedError } from "../../backup/archiveImportCoordinator.js";
 import { OldPasswordError } from "../../db/types.js";
 import { sendProblem } from "../../errors/appError.js";
+import {
+  API_CODE,
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+} from "../../shared/constants.js";
 import {
   extractAccountWxid,
   extractWxidFromBodyOrQuery,
@@ -9,12 +15,7 @@ import {
   type RouteHandler,
 } from "./shared.js";
 
-export class AccountLockedError extends Error {
-  constructor(readonly wxid: string) {
-    super(`账号 ${wxid} 已开启访问密码保护`);
-    this.name = "AccountLockedError";
-  }
-}
+export { ArchiveAccountLockedError as AccountLockedError };
 
 export function extractStringArray(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -45,6 +46,9 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
         ? "set"
         : "have";
 
+    const checkHasPwd = (target: string) =>
+      target === ADMIN_SCOPE_KEY ? auth.hasAdminPassword() : store.hasPassword(target);
+
     if (req.method === "GET") {
       if (
         action !== "have" ||
@@ -64,7 +68,7 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
         code: API_CODE.OK,
         msg: "ok",
         time: 0,
-        isok: store.hasPassword(w),
+        isok: checkHasPwd(w),
       });
     }
 
@@ -73,13 +77,14 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
         code: API_CODE.OK,
         msg: "ok",
         time: 0,
-        isok: store.hasPassword(w),
+        isok: checkHasPwd(w),
       });
     }
 
     if (action === "valid") {
       const pwd = typeof body.pwd === "string" ? body.pwd : q.pwd ?? "";
-      const limit = auth.checkRateLimit(req.ip, w);
+      const rateScope = w || ADMIN_SCOPE_KEY;
+      const limit = auth.checkRateLimit(req.ip, rateScope);
       if (!limit.allowed) {
         reply.header("Retry-After", String(limit.retryAfterSec));
         return sendProblem(reply, {
@@ -91,14 +96,31 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
           extra: { time: 0, isok: false },
         });
       }
-      const ok = store.verifyPassword(w, pwd);
-      if (ok) {
-        auth.clearFailures(req.ip, w);
-        if (w) auth.grantUnlockCookie(req, reply, w);
-      } else {
-        auth.recordFailure(req.ip, w);
+
+      if (w === ADMIN_SCOPE_KEY || (!w && auth.hasAdminPassword())) {
+        const adminOk = auth.verifyAdminPassword(pwd);
+        if (adminOk) {
+          auth.clearFailures(req.ip, rateScope);
+          auth.grantUnlockCookie(req, reply, ADMIN_SCOPE_KEY);
+        } else {
+          auth.recordFailure(req.ip, rateScope);
+        }
+        return reply.send({ code: API_CODE.OK, msg: "ok", time: 0, isok: adminOk });
       }
-      return reply.send({ code: API_CODE.OK, msg: "ok", time: 0, isok: ok });
+
+      const ok = await store.verifyPasswordAsync(w, pwd);
+      const adminAlsoMatched = !ok && auth.hasAdminPassword() && auth.verifyAdminPassword(pwd);
+      if (ok || adminAlsoMatched) {
+        auth.clearFailures(req.ip, rateScope);
+        if (adminAlsoMatched) {
+          auth.grantUnlockCookie(req, reply, ADMIN_SCOPE_KEY, w ? [w] : []);
+        } else if (w) {
+          auth.grantUnlockCookie(req, reply, w);
+        }
+      } else {
+        auth.recordFailure(req.ip, rateScope);
+      }
+      return reply.send({ code: API_CODE.OK, msg: "ok", time: 0, isok: ok || adminAlsoMatched });
     }
 
     if (action !== "set") {
@@ -125,21 +147,24 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
     }
     const oldPwd = typeof body.pwd1 === "string" ? body.pwd1 : q.pwd1 ?? "";
     const newPwd = typeof body.pwd2 === "string" ? body.pwd2 : q.pwd2 ?? "";
-    if (!w) {
+    if (!w || w === ADMIN_SCOPE_KEY) {
       return sendProblem(reply, {
         status: 400,
         title: "请求参数错误",
-        detail: "缺少账号标识",
+        detail: "缺少有效的微信号账号标识",
         errorCode: "MISSING_ACCOUNT_ID",
         legacyCode: API_CODE.BAD_PARAMS,
         extra: { time: 0, isok: false },
       });
     }
-    if (newPwd !== "" && (newPwd.length < 4 || newPwd.length > 64)) {
+    if (
+      newPwd !== "" &&
+      (newPwd.length < PASSWORD_MIN_LENGTH || newPwd.length > PASSWORD_MAX_LENGTH)
+    ) {
       return sendProblem(reply, {
         status: 400,
         title: "密码长度不合规范",
-        detail: "访问密码长度需为 4 至 64 位字符",
+        detail: `访问密码长度需为 ${PASSWORD_MIN_LENGTH} 至 ${PASSWORD_MAX_LENGTH} 位字符`,
         errorCode: "INVALID_PASSWORD_LENGTH",
         legacyCode: API_CODE.BAD_PARAMS,
         extra: { time: 0, isok: false },
@@ -161,7 +186,7 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
       }
     }
     try {
-      store.setPassword(w, oldPwd, newPwd);
+      await store.setPasswordAsync(w, oldPwd, newPwd);
       auth.clearFailures(req.ip, w);
       if (newPwd === "") auth.revokeUnlockCookie(req, reply, w);
       else auth.grantUnlockCookie(req, reply, w);

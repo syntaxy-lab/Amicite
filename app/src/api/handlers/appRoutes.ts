@@ -1,11 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import type { AppConfig } from "../../config.js";
-import { resolveDeviceNameInfo } from "../../config.js";
-import { API_CODE } from "../../constants.js";
+import { resolveDeviceNameInfo, type AppConfig } from "../../core/config.js";
+import { appLogStore } from "../../core/logger.js";
 import { sendProblem } from "../../errors/appError.js";
-import { appLogStore } from "../../logger.js";
+import { API_CODE } from "../../shared/constants.js";
 import {
   executeDeepTempCacheCleanup,
   inspectStorageTempCache,
@@ -14,31 +12,26 @@ import { SelfUpdateManager, type RegistryCredentials } from "../../update/selfUp
 import {
   extractAccountWxid,
   extractWxidFromBodyOrQuery,
-  isForbiddenSystemPath,
+  isDisallowedStoragePathAsync,
   parseBoundedIntParam,
   readBodyObject,
+  resolveEffectiveAllowedStorageRoots,
   type RouteContext,
   type RouteHandler,
 } from "./shared.js";
 
-function detectBrowseRoots(cfg: AppConfig, metaDbPath?: string): string[] {
-  const home = os.homedir();
+async function detectBrowseRootsAsync(
+  cfg: AppConfig,
+  metaDbPath?: string,
+  extraConfiguredDirs: string[] = []
+): Promise<string[]> {
+  const allowedRoots = resolveEffectiveAllowedStorageRoots(cfg, extraConfiguredDirs);
   const candidates = [
     ...(cfg.hostRoots ?? []),
-    "/vol1/1000",
-    "/vol1",
-    "/vol2/1000",
-    "/vol2",
-    "/volume1",
-    "/volume2",
-    "/shares",
-    "/mnt",
-    "/host",
-    ...(home && home !== "/root" ? [home] : []),
+    ...allowedRoots,
     path.join(cfg.dataDir, "accounts"),
     cfg.dataDir,
     ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
-    "/",
   ];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -47,9 +40,17 @@ function detectBrowseRoots(cfg: AppConfig, metaDbPath?: string): string[] {
     if (!trimmed) continue;
     const resolved = path.resolve(trimmed);
     if (seen.has(resolved)) continue;
-    if (isForbiddenSystemPath(resolved, cfg, metaDbPath, { allowRoot: true })) continue;
+    if (
+      await isDisallowedStoragePathAsync(resolved, cfg, {
+        metaDbPath,
+        extraConfiguredDirs,
+      })
+    ) {
+      continue;
+    }
     try {
-      if (fs.statSync(resolved).isDirectory()) {
+      const st = await fs.promises.stat(resolved);
+      if (st.isDirectory()) {
         seen.add(resolved);
         out.push(resolved);
       }
@@ -89,7 +90,17 @@ export function createAppRoutes(
   ctx: RouteContext,
   sseClients?: Set<{ close: () => void }>
 ): Record<string, RouteHandler> {
-  const { cfg, store, auth, mediaServer, eventBus, sessionManager, backupCoordinator, restoreCoordinator, toLocalAccountDto } = ctx;
+  const {
+    cfg,
+    store,
+    auth,
+    mediaServer,
+    eventBus,
+    sessionManager,
+    backupCoordinator,
+    restoreCoordinator,
+    toLocalAccountDto,
+  } = ctx;
   const getSavedRegistryAuth = (): RegistryCredentials | null => {
     const raw = store.getKV("registry_auth_json");
     if (!raw) return null;
@@ -158,6 +169,7 @@ export function createAppRoutes(
 
   return {
     "/api/events/stream": async (req, reply) => {
+      const cookieHeader = req.headers.cookie;
       reply.hijack();
       const raw = reply.raw;
       raw.writeHead(200, {
@@ -173,6 +185,9 @@ export function createAppRoutes(
       );
 
       const unsubscribe = eventBus.subscribe((evt) => {
+        if (!auth.canReceiveEvent(cookieHeader, evt)) {
+          return;
+        }
         try {
           raw.write(`data: ${JSON.stringify(evt)}\n\n`);
         } catch {
@@ -209,30 +224,35 @@ export function createAppRoutes(
       req.raw.on("close", cleanup);
     },
 
-    "/api/app/bootstrap": async (_req, reply) => {
+    "/api/app/bootstrap": async (req, reply) => {
       await sessionManager.syncAccountsWithDriver();
-      const users = store.listUsers().map((u) => toLocalAccountDto(u));
+      const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       const device = resolveDeviceNameInfo(cfg, () => store.getKV("device_name"));
-      const notice = backupCoordinator.consumeLatestNotice();
-      const { activeUploadWxids } = collectActiveUploadState();
-      void inspectStorageTempCache({
-        cfg,
-        store,
-        mediaServer,
-        activeUploadWxids,
-      }).catch(() => null);
+      const hasAdmin = auth.hasAdminAccess(req);
+      const notice = hasAdmin ? backupCoordinator.consumeLatestNotice() : undefined;
+      if (hasAdmin) {
+        const { activeUploadWxids } = collectActiveUploadState();
+        void inspectStorageTempCache({
+          cfg,
+          store,
+          mediaServer,
+          activeUploadWxids,
+        }).catch(() => null);
+      }
       return reply.send({
         code: API_CODE.OK,
         msg: "ok",
         version: cfg.version,
         device,
         bridge_configured: sessionManager.isDriverConfigured(),
+        admin_protected: auth.hasAdminPassword(),
         ...(notice ? { notice } : {}),
         users,
       });
     },
 
     "/api/app/notice/ack": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const body = readBodyObject(req);
       const id = typeof body.id === "string" ? body.id.trim() : "";
       const cleared = backupCoordinator.ackNotice(id || undefined);
@@ -255,7 +275,8 @@ export function createAppRoutes(
       });
     },
 
-    "/api/app/update/check": async (_req, reply) => {
+    "/api/app/update/check": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const result = await selfUpdateManager.checkForUpdates();
       return reply.send({
         code: API_CODE.OK,
@@ -264,32 +285,45 @@ export function createAppRoutes(
       });
     },
 
-    "/api/app/update/status": async (_req, reply) =>
-      reply.send({
+    "/api/app/update/status": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
+      return reply.send({
         code: API_CODE.OK,
         msg: "ok",
         ...selfUpdateManager.getStatus(),
-      }),
+      });
+    },
 
     "/api/app/update/apply": async (req, reply) => {
       if (req.method !== "POST") {
-        return reply.code(405).send({ code: API_CODE.BAD_PARAMS, msg: "Method Not Allowed" });
+        return sendProblem(reply, {
+          status: 405,
+          title: "请求方法不支持",
+          detail: "Method Not Allowed",
+          errorCode: "METHOD_NOT_ALLOWED",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       if (!auth.ensureAdminAccess(req, reply)) return;
       const { started, blocked, reason, state } = await selfUpdateManager.startUpdate();
       if (blocked) {
-        return reply.code(409).send({
-          code: API_CODE.BAD_PARAMS,
-          msg: reason || "当前有备份或整理任务进行中，暂不支持更新",
-          blocked: true,
-          ...state,
+        return sendProblem(reply, {
+          status: 409,
+          title: "更新操作受阻",
+          detail: reason || "当前有备份或整理任务进行中，暂不支持更新",
+          errorCode: "UPDATE_BLOCKED_BY_TASK",
+          legacyCode: API_CODE.BAD_PARAMS,
+          extra: { blocked: true, ...state },
         });
       }
       if (!started && state.phase === "error") {
-        return reply.code(400).send({
-          code: API_CODE.BAD_PARAMS,
-          msg: state.error || state.message || "无法启动更新",
-          ...state,
+        return sendProblem(reply, {
+          status: 400,
+          title: "无法启动更新",
+          detail: state.error || state.message || "无法启动更新",
+          errorCode: "UPDATE_START_FAILED",
+          legacyCode: API_CODE.BAD_PARAMS,
+          extra: { ...state },
         });
       }
       return reply.send({
@@ -301,7 +335,13 @@ export function createAppRoutes(
 
     "/api/app/update/cancel": async (req, reply) => {
       if (req.method !== "POST") {
-        return reply.code(405).send({ code: API_CODE.BAD_PARAMS, msg: "Method Not Allowed" });
+        return sendProblem(reply, {
+          status: 405,
+          title: "请求方法不支持",
+          detail: "Method Not Allowed",
+          errorCode: "METHOD_NOT_ALLOWED",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
       }
       if (!auth.ensureAdminAccess(req, reply)) return;
       const { cancelled, state } = selfUpdateManager.cancelUpdate();
@@ -314,23 +354,25 @@ export function createAppRoutes(
       });
     },
 
-    "/api/app/health": async (_req, reply) =>
-      reply.send({
+    "/api/app/health": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
+      return reply.send({
         code: API_CODE.OK,
         msg: "ok",
         time: Math.floor(Date.now() / 1000),
         ...store.getHealthStats(cfg.mediaCacheDir, mediaServer.getCacheBytes()),
-      }),
+      });
+    },
 
     "/api/app/logs": async (req, reply) => {
       if (!auth.ensureAdminAccess(req, reply)) return;
-      if (req.method === "POST") {
+      if (req.method === "DELETE" || req.method === "POST") {
         appLogStore.clear();
         appLogStore.info("app", "已清空运行日志缓冲区");
         return reply.send({ code: API_CODE.OK, msg: "ok" });
       }
       const q = req.query as Record<string, string | undefined>;
-      const liveAccounts = store.listUsers().map((u) => toLocalAccountDto(u));
+      const liveAccounts = store.listUsers().map((u) => toLocalAccountDto(u, req));
       const logs = appLogStore.query({
         level: q.level,
         source: q.source,
@@ -353,17 +395,29 @@ export function createAppRoutes(
     "/api/app/folders": async (req, reply) => {
       if (!auth.ensureAdminAccess(req, reply)) return;
       const q = req.query as Record<string, string | undefined>;
+      const extraConfiguredDirs = store.getAllConfiguredStorageDirs();
+
       if (req.method === "POST") {
         const body = readBodyObject(req);
         const parent = path.resolve(
-          (typeof body.p === "string" ? body.p : typeof body.path === "string" ? body.path : q.p || "").trim() ||
-            cfg.dataDir
+          (
+            typeof body.p === "string"
+              ? body.p
+              : typeof body.path === "string"
+              ? body.path
+              : q.p || ""
+          ).trim() || cfg.dataDir
         );
-        if (isForbiddenSystemPath(parent, cfg, store.metaDbPath)) {
+        if (
+          await isDisallowedStoragePathAsync(parent, cfg, {
+            metaDbPath: store.metaDbPath,
+            extraConfiguredDirs,
+          })
+        ) {
           return sendProblem(reply, {
             status: 403,
             title: "目录访问受限",
-            detail: "禁止在系统敏感目录或程序内部目录下创建文件夹",
+            detail: "禁止在白名单根目录外或程序内部目录下创建文件夹",
             errorCode: "FORBIDDEN_SYSTEM_PATH",
             legacyCode: API_CODE.BAD_PARAMS,
           });
@@ -380,14 +434,25 @@ export function createAppRoutes(
           name.includes("\0") ||
           name.startsWith("app_update")
         ) {
-          return reply.send({ code: API_CODE.BAD_PARAMS, msg: "目录名称不合法" });
+          return sendProblem(reply, {
+            status: 400,
+            title: "目录名称不合法",
+            detail: "目录名称不合法",
+            errorCode: "INVALID_DIRECTORY_NAME",
+            legacyCode: API_CODE.BAD_PARAMS,
+          });
         }
         const created = path.join(parent, name);
-        if (isForbiddenSystemPath(created, cfg, store.metaDbPath)) {
+        if (
+          await isDisallowedStoragePathAsync(created, cfg, {
+            metaDbPath: store.metaDbPath,
+            extraConfiguredDirs,
+          })
+        ) {
           return sendProblem(reply, {
             status: 403,
             title: "目录访问受限",
-            detail: "禁止创建系统敏感目录或程序内部目录",
+            detail: "禁止创建白名单根目录外或程序内部敏感目录",
             errorCode: "FORBIDDEN_SYSTEM_PATH",
             legacyCode: API_CODE.BAD_PARAMS,
           });
@@ -403,20 +468,37 @@ export function createAppRoutes(
               : code === "EACCES" || code === "EPERM"
               ? "当前目录无写入权限"
               : "创建目录失败";
-          return reply.send({
-            code: API_CODE.BAD_PARAMS,
-            msg: safeMsg,
+          return sendProblem(reply, {
+            status: code === "EEXIST" ? 409 : code === "EACCES" || code === "EPERM" ? 403 : 400,
+            title: "创建目录失败",
+            detail: safeMsg,
+            errorCode: "CREATE_DIRECTORY_FAILED",
+            legacyCode: API_CODE.BAD_PARAMS,
           });
         }
       }
 
+      const roots = await detectBrowseRootsAsync(cfg, store.metaDbPath, extraConfiguredDirs);
       const rawTarget = (q.p || q.path || "").trim();
+      if (rawTarget === "/") {
+        const folds: Record<string, string> = {};
+        for (const r of roots) {
+          folds[r] = r;
+        }
+        return reply.send({ code: API_CODE.OK, msg: "ok", path: "/", folds, roots });
+      }
+
       const target = path.resolve(rawTarget || cfg.dataDir);
-      if (isForbiddenSystemPath(target, cfg, store.metaDbPath, { allowRoot: true })) {
+      if (
+        await isDisallowedStoragePathAsync(target, cfg, {
+          metaDbPath: store.metaDbPath,
+          extraConfiguredDirs,
+        })
+      ) {
         return sendProblem(reply, {
           status: 403,
           title: "目录访问受限",
-          detail: "禁止浏览程序内部目录",
+          detail: "禁止浏览白名单根目录外的宿主机目录或程序内部目录",
           errorCode: "FORBIDDEN_SYSTEM_PATH",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -424,7 +506,13 @@ export function createAppRoutes(
       try {
         const stat = await fs.promises.stat(target);
         if (!stat.isDirectory()) {
-          return reply.send({ code: API_CODE.BAD_PARAMS, msg: "目标路径不是目录" });
+          return sendProblem(reply, {
+            status: 400,
+            title: "目标路径不是目录",
+            detail: "目标路径不是目录",
+            errorCode: "NOT_A_DIRECTORY",
+            legacyCode: API_CODE.BAD_PARAMS,
+          });
         }
         const entries = await fs.promises.readdir(target, { withFileTypes: true });
         const folds: Record<string, string> = {};
@@ -434,12 +522,20 @@ export function createAppRoutes(
           if (!entry.isDirectory()) {
             if (!entry.isSymbolicLink()) continue;
             try {
-              if (!fs.statSync(childPath).isDirectory()) continue;
+              const linkedStat = await fs.promises.stat(childPath);
+              if (!linkedStat.isDirectory()) continue;
             } catch {
               continue;
             }
           }
-          if (isForbiddenSystemPath(childPath, cfg, store.metaDbPath, { allowRoot: true })) continue;
+          if (
+            await isDisallowedStoragePathAsync(childPath, cfg, {
+              metaDbPath: store.metaDbPath,
+              extraConfiguredDirs,
+            })
+          ) {
+            continue;
+          }
           folds[childPath] = entry.name;
         }
         let disk: Record<string, { free?: number; total?: number }> | undefined;
@@ -454,7 +550,6 @@ export function createAppRoutes(
         } catch {
           // statfs unsupported on current platform
         }
-        const roots = detectBrowseRoots(cfg, store.metaDbPath);
         return reply.send({ code: API_CODE.OK, msg: "ok", path: target, folds, roots, disk });
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
@@ -464,14 +559,18 @@ export function createAppRoutes(
             : code === "EACCES" || code === "EPERM"
             ? "目标目录无读取权限"
             : "读取目录失败";
-        return reply.send({
-          code: API_CODE.BAD_PARAMS,
-          msg: safeMsg,
+        return sendProblem(reply, {
+          status: code === "ENOENT" ? 404 : code === "EACCES" || code === "EPERM" ? 403 : 400,
+          title: "读取目录失败",
+          detail: safeMsg,
+          errorCode: "READ_DIRECTORY_FAILED",
+          legacyCode: API_CODE.BAD_PARAMS,
         });
       }
     },
 
     "/api/app/storage_path": async (req, reply) => {
+      const extraConfiguredDirs = store.getAllConfiguredStorageDirs();
       if (req.method === "POST") {
         const q = req.query as Record<string, string | undefined>;
         const body = readBodyObject(req);
@@ -489,11 +588,17 @@ export function createAppRoutes(
             : q.path ?? q.p ?? "";
 
         const trimmed = nextPath.trim();
-        if (trimmed && isForbiddenSystemPath(trimmed, cfg, store.metaDbPath)) {
+        if (
+          trimmed &&
+          (await isDisallowedStoragePathAsync(trimmed, cfg, {
+            metaDbPath: store.metaDbPath,
+            extraConfiguredDirs,
+          }))
+        ) {
           return sendProblem(reply, {
             status: 403,
             title: "目录访问受限",
-            detail: "目标存储目录不合法，禁止选择系统敏感目录或程序内部目录",
+            detail: "目标存储目录不合法，仅允许选择已挂载白名单存储目录下的专用子目录",
             errorCode: "FORBIDDEN_SYSTEM_PATH",
             legacyCode: API_CODE.BAD_PARAMS,
           });
@@ -504,9 +609,12 @@ export function createAppRoutes(
             backupCoordinator.getStatus(w).status === 1 ||
             restoreCoordinator.getStatus(w).restore_status === 1
           ) {
-            return reply.send({
-              code: API_CODE.BAD_PARAMS,
-              msg: "当前账号正在执行备份或传回任务，请完成后再修改存储目录",
+            return sendProblem(reply, {
+              status: 409,
+              title: "账号任务进行中",
+              detail: "当前账号正在执行备份或传回任务，请完成后再修改存储目录",
+              errorCode: "STORAGE_MIGRATION_BUSY",
+              legacyCode: API_CODE.BAD_PARAMS,
             });
           }
           try {
@@ -523,9 +631,12 @@ export function createAppRoutes(
               migrated: migrated.migrated,
             });
           } catch (err) {
-            return reply.send({
-              code: API_CODE.BAD_PARAMS,
-              msg: err instanceof Error ? err.message : "设置账号存储目录失败",
+            return sendProblem(reply, {
+              status: 400,
+              title: "设置账号存储目录失败",
+              detail: err instanceof Error ? err.message : "设置账号存储目录失败",
+              errorCode: "STORAGE_MIGRATION_FAILED",
+              legacyCode: API_CODE.BAD_PARAMS,
             });
           }
         }
@@ -533,7 +644,13 @@ export function createAppRoutes(
         const resolved = trimmed ? path.resolve(trimmed) : "";
         if (resolved) {
           if (resolved === "/" || resolved === path.resolve(store.metaDbPath)) {
-            return reply.send({ code: API_CODE.BAD_PARAMS, msg: "目标存储目录不合法" });
+            return sendProblem(reply, {
+              status: 400,
+              title: "目标存储目录不合法",
+              detail: "目标存储目录不合法",
+              errorCode: "INVALID_STORAGE_PATH",
+              legacyCode: API_CODE.BAD_PARAMS,
+            });
           }
           try {
             let exists = false;
@@ -541,7 +658,13 @@ export function createAppRoutes(
               const st = await fs.promises.stat(resolved);
               exists = true;
               if (!st.isDirectory()) {
-                return reply.send({ code: API_CODE.BAD_PARAMS, msg: "目标路径已存在且不是目录" });
+                return sendProblem(reply, {
+                  status: 400,
+                  title: "目标路径不是目录",
+                  detail: "目标路径已存在且不是目录",
+                  errorCode: "NOT_A_DIRECTORY",
+                  legacyCode: API_CODE.BAD_PARAMS,
+                });
               }
             } catch {
               exists = false;
@@ -551,9 +674,12 @@ export function createAppRoutes(
             }
             await fs.promises.access(resolved, fs.constants.W_OK);
           } catch {
-            return reply.send({
-              code: API_CODE.BAD_PARAMS,
-              msg: "目标目录不可访问或无写入权限",
+            return sendProblem(reply, {
+              status: 403,
+              title: "目录无写入权限",
+              detail: "目标目录不可访问或无写入权限",
+              errorCode: "DIRECTORY_NOT_WRITABLE",
+              legacyCode: API_CODE.BAD_PARAMS,
             });
           }
         }
@@ -574,8 +700,8 @@ export function createAppRoutes(
       }
 
       const w = extractAccountWxid(req).trim();
-      if (w && !auth.ensureAccess(req, reply, w)) return;
       if (w) {
+        if (!auth.ensureAccess(req, reply, w)) return;
         const userScoped = store.getKV(`user_path:${w}`).trim() || store.getKV(`backup_path:${w}`).trim();
         const effectiveDir = store.getAccountStorageDir(w);
         return reply.send({
@@ -588,6 +714,7 @@ export function createAppRoutes(
           is_custom: store.hasCustomAccountStorageDir(w),
         });
       }
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const globalPath = store.getKV("backup_path").trim();
       return reply.send({
         code: API_CODE.OK,
@@ -603,10 +730,10 @@ export function createAppRoutes(
     },
 
     "/api/app/storage/temp_cache": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const { activeUploadWxids, activeWxBackupImportWxids, protection } = collectActiveUploadState();
 
       if (req.method === "POST") {
-        if (!auth.ensureAdminAccess(req, reply)) return;
         const body = readBodyObject(req);
         const includeMediaCache = Boolean(body.include_media_cache);
         const includeEncryptedTemp =
@@ -627,15 +754,21 @@ export function createAppRoutes(
         );
         if (redundantOnlyCleanup) {
           if (activeWxBackupImportWxids.size > 0) {
-            return reply.send({
-              code: API_CODE.BAD_PARAMS,
-              msg: "微备份目录正在导入中，请等待导入完成后再清理原目录",
+            return sendProblem(reply, {
+              status: 409,
+              title: "微备份目录正在导入中",
+              detail: "微备份目录正在导入中，请等待导入完成后再清理原目录",
+              errorCode: "CLEANUP_BUSY",
+              legacyCode: API_CODE.BAD_PARAMS,
             });
           }
         } else if (activeTaskUser || protection.busy) {
-          return reply.send({
-            code: API_CODE.BAD_PARAMS,
-            msg: protection.reason || "当前有备份或迁移任务正在执行，请等待完成后再清理缓存",
+          return sendProblem(reply, {
+            status: 409,
+            title: "备份或迁移任务正在执行",
+            detail: protection.reason || "当前有备份或迁移任务正在执行，请等待完成后再清理缓存",
+            errorCode: "CLEANUP_BUSY",
+            legacyCode: API_CODE.BAD_PARAMS,
           });
         }
         const cleaned = await executeDeepTempCacheCleanup({

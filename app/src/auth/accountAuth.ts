@@ -1,9 +1,12 @@
 import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { readAdminPasswordEnv } from "../core/config.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { sendProblem } from "../errors/appError.js";
+import type { AppEventPayload } from "../events/eventBus.js";
 
 const COOKIE_NAME = "amicite_session";
+export const ADMIN_SCOPE_KEY = "__admin__";
 const SESSION_TTL_SEC = 24 * 3600;
 const RATE_WINDOW_MS = 60_000;
 const MAX_FAILURES_IN_WINDOW = 5;
@@ -40,11 +43,29 @@ function parseCookies(header: string | undefined): Record<string, string> {
 export class AccountAuthManager {
   private readonly secret: string;
   private readonly store: SqliteStore;
+  private readonly configuredAdminPassword: string;
   private readonly failures = new Map<string, number[]>();
 
-  constructor(store: SqliteStore) {
+  constructor(store: SqliteStore, adminPassword?: string) {
     this.store = store;
     this.secret = store.getCookieSecret();
+    this.configuredAdminPassword = (adminPassword ?? "").trim();
+  }
+
+  private getEffectiveAdminPassword(): string {
+    return this.configuredAdminPassword || readAdminPasswordEnv();
+  }
+
+  hasAdminPassword(): boolean {
+    return this.getEffectiveAdminPassword().length > 0;
+  }
+
+  verifyAdminPassword(candidate: string): boolean {
+    const adminPwd = this.getEffectiveAdminPassword();
+    if (!adminPwd || !candidate) return false;
+    const a = crypto.createHash("sha256").update(candidate, "utf8").digest();
+    const b = crypto.createHash("sha256").update(adminPwd, "utf8").digest();
+    return crypto.timingSafeEqual(a, b);
   }
 
   private sign(encodedPayload: string): string {
@@ -97,25 +118,55 @@ export class AccountAuthManager {
     return `${b64}.${sig}`;
   }
 
-  getUnlockedMap(req: FastifyRequest): Record<string, number> {
-    const cookies = parseCookies(req.headers.cookie);
+  getUnlockedMapFromCookieHeader(cookieHeader: string | undefined): Record<string, number> {
+    const cookies = parseCookies(cookieHeader);
     const raw = cookies[COOKIE_NAME];
     if (!raw) return Object.create(null) as Record<string, number>;
     return this.verifyToken(raw)?.unlocked ?? (Object.create(null) as Record<string, number>);
   }
 
-  isUnlocked(req: FastifyRequest, wxid: string): boolean {
-    if (!wxid || RESERVED_OBJECT_KEYS.has(wxid)) return true;
-    if (!this.store.hasPassword(wxid)) return true;
-    const map = this.getUnlockedMap(req);
-    const exp = map[wxid] ?? 0;
-    return exp > Math.floor(Date.now() / 1000);
+  hasValidSessionCookie(cookieHeader: string | undefined): boolean {
+    const cookies = parseCookies(cookieHeader);
+    const raw = cookies[COOKIE_NAME];
+    if (!raw) return false;
+    return this.verifyToken(raw) !== null;
   }
 
-  grantUnlockCookie(req: FastifyRequest, reply: FastifyReply, wxid: string): void {
+  getUnlockedMap(req: FastifyRequest): Record<string, number> {
+    return this.getUnlockedMapFromCookieHeader(req.headers.cookie);
+  }
+
+  isUnlockedInMap(unlockedMap: Record<string, number>, wxid: string): boolean {
+    if (!wxid || RESERVED_OBJECT_KEYS.has(wxid)) return true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if ((unlockedMap[ADMIN_SCOPE_KEY] ?? 0) > nowSec) return true;
+    if (wxid === ADMIN_SCOPE_KEY) {
+      return !this.hasAdminPassword();
+    }
+    if (!this.store.hasPassword(wxid)) return true;
+    const exp = unlockedMap[wxid] ?? 0;
+    return exp > nowSec;
+  }
+
+  isUnlocked(req: FastifyRequest, wxid: string): boolean {
+    return this.isUnlockedInMap(this.getUnlockedMap(req), wxid);
+  }
+
+  grantUnlockCookie(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    wxid: string,
+    extraScopes: string[] = []
+  ): void {
     if (!wxid || RESERVED_OBJECT_KEYS.has(wxid)) return;
     const unlocked = this.getUnlockedMap(req);
-    unlocked[wxid] = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+    const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+    unlocked[wxid] = exp;
+    for (const scope of extraScopes) {
+      if (scope && !RESERVED_OBJECT_KEYS.has(scope)) {
+        unlocked[scope] = exp;
+      }
+    }
     const token = this.encodeSession({ v: 1, unlocked });
     reply.header(
       "Set-Cookie",
@@ -152,7 +203,8 @@ export class AccountAuthManager {
 
   checkRateLimit(ip: string, wxid: string): { allowed: boolean; retryAfterSec: number } {
     const now = Date.now();
-    const ipKey = `${ip}::${wxid}`;
+    const scopeKey = wxid || ADMIN_SCOPE_KEY;
+    const ipKey = `${ip}::${scopeKey}`;
     const ipList = (this.failures.get(ipKey) ?? []).filter((ts) => now - ts < RATE_WINDOW_MS);
     if (ipList.length > 0) this.failures.set(ipKey, ipList);
     else this.failures.delete(ipKey);
@@ -162,7 +214,7 @@ export class AccountAuthManager {
       return { allowed: false, retryAfterSec };
     }
 
-    const acctKey = `__acct__::${wxid}`;
+    const acctKey = `__acct__::${scopeKey}`;
     const acctList = (this.failures.get(acctKey) ?? []).filter(
       (ts) => now - ts < ACCOUNT_RATE_WINDOW_MS
     );
@@ -181,15 +233,16 @@ export class AccountAuthManager {
 
   recordFailure(ip: string, wxid: string): void {
     const now = Date.now();
+    const scopeKey = wxid || ADMIN_SCOPE_KEY;
     if (this.failures.size >= MAX_TRACKED_FAILURE_KEYS) {
       this.pruneFailureEntries(now);
     }
-    const ipKey = `${ip}::${wxid}`;
+    const ipKey = `${ip}::${scopeKey}`;
     const ipList = (this.failures.get(ipKey) ?? []).filter((ts) => now - ts < RATE_WINDOW_MS);
     ipList.push(now);
     this.failures.set(ipKey, ipList);
 
-    const acctKey = `__acct__::${wxid}`;
+    const acctKey = `__acct__::${scopeKey}`;
     const acctList = (this.failures.get(acctKey) ?? []).filter(
       (ts) => now - ts < ACCOUNT_RATE_WINDOW_MS
     );
@@ -198,8 +251,62 @@ export class AccountAuthManager {
   }
 
   clearFailures(ip: string, wxid: string): void {
-    this.failures.delete(`${ip}::${wxid}`);
-    this.failures.delete(`__acct__::${wxid}`);
+    const scopeKey = wxid || ADMIN_SCOPE_KEY;
+    this.failures.delete(`${ip}::${scopeKey}`);
+    this.failures.delete(`__acct__::${scopeKey}`);
+  }
+
+  private evaluateAdminAccess(
+    unlockedMap: Record<string, number>
+  ): { allowed: boolean; missingWxid?: string } {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if ((unlockedMap[ADMIN_SCOPE_KEY] ?? 0) > nowSec) {
+      return { allowed: true };
+    }
+    const lockedUsers = this.store.listUsers().filter((u) => this.store.hasPassword(u.wxid));
+    if (this.hasAdminPassword()) {
+      if (lockedUsers.length > 0 && lockedUsers.every((u) => (unlockedMap[u.wxid] ?? 0) > nowSec)) {
+        return { allowed: true };
+      }
+      const firstMissing = lockedUsers.find((u) => (unlockedMap[u.wxid] ?? 0) <= nowSec);
+      return {
+        allowed: false,
+        missingWxid: firstMissing?.wxid ?? ADMIN_SCOPE_KEY,
+      };
+    }
+    if (lockedUsers.length === 0) {
+      return { allowed: true };
+    }
+    // P0-02 fix: require ALL password-protected accounts to be unlocked when no dedicated WX_ADMIN_PASSWORD is set
+    const firstLockedMissing = lockedUsers.find((u) => (unlockedMap[u.wxid] ?? 0) <= nowSec);
+    if (!firstLockedMissing) {
+      return { allowed: true };
+    }
+    return { allowed: false, missingWxid: firstLockedMissing.wxid };
+  }
+
+  hasAdminAccess(req: FastifyRequest): boolean {
+    return this.evaluateAdminAccess(this.getUnlockedMap(req)).allowed;
+  }
+
+  hasAdminAccessFromCookieHeader(cookieHeader: string | undefined): boolean {
+    return this.evaluateAdminAccess(this.getUnlockedMapFromCookieHeader(cookieHeader)).allowed;
+  }
+
+  /**
+   * Filter SSE broadcast events per connection cookie so locked account activity, messages,
+   * and system notices are never leaked to unauthorized clients.
+   */
+  canReceiveEvent(cookieHeader: string | undefined, evt: AppEventPayload): boolean {
+    const unlockedMap = this.getUnlockedMapFromCookieHeader(cookieHeader);
+    if (evt.type === "notice") {
+      return this.evaluateAdminAccess(unlockedMap).allowed;
+    }
+    const targetWxid = "wxid" in evt && typeof evt.wxid === "string" ? evt.wxid.trim() : "";
+    if (targetWxid) {
+      return this.isUnlockedInMap(unlockedMap, targetWxid);
+    }
+    return this.evaluateAdminAccess(unlockedMap).allowed;
   }
 
   ensureAccess(req: FastifyRequest, reply: FastifyReply, wxid: string): boolean {
@@ -208,8 +315,12 @@ export class AccountAuthManager {
     void sendProblem(reply, {
       status: 401,
       title: "账号访问受限",
-      detail: "账号已开启访问密码保护，请先解锁",
-      errorCode: "ACCOUNT_PASSWORD_REQUIRED",
+      detail:
+        wxid === ADMIN_SCOPE_KEY
+          ? "系统已开启管理员访问口令保护，请先完成验证"
+          : "账号已开启访问密码保护，请先解锁",
+      errorCode:
+        wxid === ADMIN_SCOPE_KEY ? "ADMIN_PASSWORD_REQUIRED" : "ACCOUNT_PASSWORD_REQUIRED",
       legacyCode: 401,
       extra: {
         need_pwd: true,
@@ -220,13 +331,13 @@ export class AccountAuthManager {
   }
 
   /**
-   * 系统级高敏管理路由门禁：若系统内存在已设密账号，要求当前会话至少已解锁任一受保护账号。
+   * 系统级高敏管理路由门禁：
+   * - 若配置了 WX_ADMIN_PASSWORD，要求已通过管理员口令验证（或已解锁全部受保护账号）；
+   * - 若未配置独立管理员口令且存在设密账号，必须已解锁**全部**受保护账号，阻断单账号越权接管宿主机目录与全局设置。
    */
   ensureAdminAccess(req: FastifyRequest, reply: FastifyReply): boolean {
-    const lockedUsers = this.store.listUsers().filter((u) => this.store.hasPassword(u.wxid));
-    if (lockedUsers.length === 0) return true;
-    if (lockedUsers.some((u) => this.isUnlocked(req, u.wxid))) return true;
-    const firstLocked = lockedUsers[0];
-    return firstLocked ? this.ensureAccess(req, reply, firstLocked.wxid) : true;
+    const check = this.evaluateAdminAccess(this.getUnlockedMap(req));
+    if (check.allowed) return true;
+    return this.ensureAccess(req, reply, check.missingWxid ?? ADMIN_SCOPE_KEY);
   }
 }

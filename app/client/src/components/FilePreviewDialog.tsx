@@ -347,13 +347,19 @@ export function FilePreviewDialog({
     }
 
     if (previewKind === "html") {
+      const cspMeta =
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; media-src \'none\'; connect-src \'none\'; form-action \'none\'; base-uri \'none\'">';
+      const rawHtml = data.text ?? "";
+      const sandboxedHtml = /<head[\s>]/i.test(rawHtml)
+        ? rawHtml.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${cspMeta}`)
+        : `${cspMeta}${rawHtml}`;
       return (
         <Tabs defaultValue="sandbox" className="flex flex-col flex-1 min-h-0">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2 shrink-0">
             <TabsList>
               <TabsTrigger value="sandbox" className="text-xs gap-1.5">
                 <Globe className="size-3.5" />
-                交互预览
+                静态预览
               </TabsTrigger>
               <TabsTrigger value="source" className="text-xs gap-1.5">
                 <Code2 className="size-3.5" />
@@ -362,21 +368,21 @@ export function FilePreviewDialog({
             </TabsList>
             <Badge variant="outline" className="text-[10px] gap-1 text-success border-success/40">
               <ShieldCheck className="size-3" />
-              沙箱隔离运行（无同源权限）
+              离线沙箱隔离（禁用脚本与外联）
             </Badge>
           </div>
           <TabsContent value="sandbox" className="flex-1 min-h-0 mt-0 bg-background">
             <iframe
               title={fileName}
-              sandbox="allow-scripts"
+              sandbox=""
               referrerPolicy="no-referrer"
-              srcDoc={data.text ?? ""}
+              srcDoc={sandboxedHtml}
               className="size-full border-0 bg-background"
             />
           </TabsContent>
           <TabsContent value="source" className="flex flex-col flex-1 min-h-0 mt-0">
             <TextCodeView
-              text={data.text ?? ""}
+              text={rawHtml}
               kind="text"
               encoding={data.encoding}
               truncated={data.truncated}

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 统一管理项目版本号（app/package.json、app/client/package.json、lockfile 与 fnOS FPK manifest）
+# 统一管理与校验项目版本号（app/package.json、app/client/package.json、lockfile、fnOS FPK manifest 与 releaseNotes.ts）
 # 用法:
 #   ./scripts/bump-version.sh [patch|minor|major|X.Y.Z]
 #   ./scripts/bump-version.sh --sync-manifest
+#   ./scripts/bump-version.sh --check
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -20,6 +21,7 @@ const clientPkgPath = path.join(rootDir, 'app/client/package.json');
 const appLockPath = path.join(rootDir, 'app/package-lock.json');
 const clientLockPath = path.join(rootDir, 'app/client/package-lock.json');
 const manifestPath = path.join(rootDir, 'deploy/fnos/fpk/manifest');
+const releaseNotesPath = path.join(rootDir, 'app/client/src/lib/releaseNotes.ts');
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -33,6 +35,20 @@ function parseSemver(ver) {
   const m = String(ver).trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function readManifestVersion(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const m = raw.match(/^version\s*=\s*(.+)$/m);
+  return m ? m[1].trim() : null;
+}
+
+function readLatestReleaseNoteVersion(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const m = raw.match(/RELEASE_NOTES[\s\S]*?version:\s*"([^"]+)"/);
+  return m ? m[1].trim() : null;
 }
 
 function updatePackageVersion(filePath, nextVersion) {
@@ -78,6 +94,28 @@ if (!parsed) {
   process.exit(1);
 }
 
+if (arg === '--check') {
+  const mismatches = [];
+  const clientVer = fs.existsSync(clientPkgPath) ? String(readJson(clientPkgPath).version || '').trim() : '(missing)';
+  if (clientVer !== currentVersion) {
+    mismatches.push(`app/client/package.json (${clientVer} !== ${currentVersion})`);
+  }
+  const manifestVer = readManifestVersion(manifestPath) ?? '(missing)';
+  if (manifestVer !== currentVersion) {
+    mismatches.push(`deploy/fnos/fpk/manifest (${manifestVer} !== ${currentVersion})`);
+  }
+  const releaseNoteVer = readLatestReleaseNoteVersion(releaseNotesPath) ?? '(missing)';
+  if (releaseNoteVer !== currentVersion) {
+    mismatches.push(`app/client/src/lib/releaseNotes.ts (${releaseNoteVer} !== ${currentVersion})`);
+  }
+  if (mismatches.length > 0) {
+    console.error(`Version drift detected against app/package.json (${currentVersion}):\n  - ${mismatches.join('\n  - ')}`);
+    process.exit(1);
+  }
+  console.log(`Version check passed: ${currentVersion} aligned across package.json, client/package.json, FPK manifest, and releaseNotes.ts.`);
+  process.exit(0);
+}
+
 if (arg === '--sync-manifest') {
   const updated = [];
   if (updatePackageVersion(clientPkgPath, currentVersion)) updated.push('app/client/package.json');
@@ -102,7 +140,7 @@ if (arg === 'patch') {
 } else if (parseSemver(arg)) {
   nextVersion = arg.trim();
 } else {
-  console.error(`Unsupported version argument: "${arg}". Use patch | minor | major | X.Y.Z | --sync-manifest`);
+  console.error(`Unsupported version argument: "${arg}". Use patch | minor | major | X.Y.Z | --sync-manifest | --check`);
   process.exit(1);
 }
 

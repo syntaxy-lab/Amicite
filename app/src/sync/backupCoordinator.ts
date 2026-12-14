@@ -65,6 +65,7 @@ export class BackupCoordinator {
   private readonly waitingPhoneTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly transferStallWarnMs: number;
+  private readonly transferPauseTimeoutMs: number;
   private readonly orphanChunkMinAgeMs: number;
   private readonly startupCleanupDelayMs: number;
   private readonly startedAt = Date.now();
@@ -97,6 +98,7 @@ export class BackupCoordinator {
       waitingPhoneTimeoutMs?: number;
       pollIntervalMs?: number;
       transferStallWarnMs?: number;
+      transferPauseTimeoutMs?: number;
       orphanChunkMinAgeMs?: number;
       startupCleanupDelayMs?: number;
     }
@@ -109,6 +111,7 @@ export class BackupCoordinator {
     this.waitingPhoneTimeoutMs = Math.max(50, opts?.waitingPhoneTimeoutMs ?? 180_000);
     this.pollIntervalMs = Math.max(10, opts?.pollIntervalMs ?? 800);
     this.transferStallWarnMs = Math.max(50, opts?.transferStallWarnMs ?? 90_000);
+    this.transferPauseTimeoutMs = Math.max(50, opts?.transferPauseTimeoutMs ?? 15 * 60_000);
     this.orphanChunkMinAgeMs = Math.max(
       0,
       opts?.orphanChunkMinAgeMs ?? DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS
@@ -254,6 +257,7 @@ export class BackupCoordinator {
       waitingPhoneTimeoutMs: this.waitingPhoneTimeoutMs,
       pollIntervalMs: this.pollIntervalMs,
       transferStallWarnMs: this.transferStallWarnMs,
+      transferPauseTimeoutMs: this.transferPauseTimeoutMs,
       manualCancelCooldownUntil: this.manualCancelCooldownUntil,
       activeJobs: this.activeJobs,
       emitProgress: (state) => this.emitProgress(state),

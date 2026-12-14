@@ -30,12 +30,12 @@ services:
       - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/data:/data
       - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/shares:/protocol-shares
       - ${FNOS_USER_DIR:-/vol1/1000}:${FNOS_USER_DIR:-/vol1/1000}
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       WX_ADDR: ":${WX_PORT:-20385}"
       WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20365}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-FNOS}"
       WX_HOST_ROOTS: "${FNOS_USER_DIR:-/vol1/1000}"
+      WX_ALLOWED_STORAGE_ROOTS: "${WX_ALLOWED_STORAGE_ROOTS:-/data,/protocol-shares,${FNOS_USER_DIR:-/vol1/1000}}"
       AMICITE_IMAGE: "${IMAGE_REGISTRY:-ghcr.1ms.run/syntaxy-lab}/amicite-app:${IMAGE_TAG:-latest}"
       AMICITE_IMAGE_MIRROR: "${IMAGE_MIRROR:-}"
     labels:

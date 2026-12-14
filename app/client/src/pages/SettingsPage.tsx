@@ -37,6 +37,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { api, extractRestoreReadiness, isAccountOnline } from "@/lib/api";
+import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "@/lib/constants";
 import { getErrorMessage } from "@/lib/utils";
 import type {
   DeviceNameResponse,
@@ -243,8 +244,10 @@ export function SettingsPage({
       toast.warning("请先输入原密码");
       return;
     }
-    if (newPwd.length < 6 || newPwd.length > 64) {
-      toast.error("密码长度需为 6-64 位，建议包含字母、数字或符号");
+    if (newPwd.length < PASSWORD_MIN_LENGTH || newPwd.length > PASSWORD_MAX_LENGTH) {
+      toast.error(
+        `密码长度需为 ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} 位，建议包含字母、数字或符号`
+      );
       return;
     }
     if (newPwd !== confirmPwd) {

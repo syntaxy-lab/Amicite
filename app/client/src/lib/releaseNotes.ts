@@ -14,6 +14,25 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.27",
+    date: "2026-12-14",
+    summary: "全栈安全边界与架构整洁度升级、已导入冗余目录智能识别清理及顶部固定导航体验优化",
+    changes: [
+      {
+        kind: "feat",
+        text: "新增已完整归档的原微备份/冗余媒体目录智能核验与一键安全清理，支持分段式导入进度展示、异常 .xb 抢救解析及国内外最快镜像源自动测速切换。",
+      },
+      {
+        kind: "improve",
+        text: "全面强化多账号访问鉴权、realpath 存储路径沙箱、HTTPS + Ed25519 热更新验签、流式零内存驻留导出与全链路异步非阻塞 I/O，建立零包环单向整洁架构门禁。",
+      },
+      {
+        kind: "fix",
+        text: "固定顶栏面包屑导航并消除外层壳体滚动抖动，统一 RFC 9457 标准错误响应、DELETE 语义接口、跨库星标一致性与离线 CSP 文件预览沙箱。",
+      },
+    ],
+  },
+  {
     version: "1.1.17",
     date: "2026-12-13",
     summary: "全面切换公开 GHCR 镜像直拉与极简部署文档，并精简移除废弃桥接驱动与冗余代码",

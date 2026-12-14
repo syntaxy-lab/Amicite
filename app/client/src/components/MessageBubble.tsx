@@ -32,6 +32,7 @@ import { formatBytes, formatClockOnly, formatUnixTime, resolveEmojiMediaUrl } fr
 import { copyTextWithToast } from "@/lib/browser";
 import { MSG_TYPE } from "@/lib/constants";
 import { VoiceMessageBody } from "@/components/chat/VoiceMessageBody";
+import { renderHighlightedText } from "@/lib/highlightText";
 import { getMessageSenderName } from "@/lib/utils";
 import type { ChatMessage } from "@/types/amicite";
 
@@ -51,32 +52,6 @@ interface MessageBubbleProps {
   onInspectMessage?: (msg: ChatMessage) => void;
   onLocateInContext?: (msg: ChatMessage) => void;
   onPreviewFile?: (msg: ChatMessage) => void;
-}
-
-function renderHighlightedText(text: string, query?: string) {
-  const q = (query ?? "").trim();
-  if (!q) return text;
-  const parts: React.ReactNode[] = [];
-  const lowerText = text.toLowerCase();
-  const lowerQ = q.toLowerCase();
-  let start = 0;
-  let idx = lowerText.indexOf(lowerQ, start);
-  let key = 0;
-  while (idx !== -1) {
-    if (idx > start) parts.push(text.slice(start, idx));
-    parts.push(
-      <mark
-        key={key++}
-        className="rounded bg-highlight/55 dark:bg-highlight/40 px-0.5 text-foreground"
-      >
-        {text.slice(idx, idx + q.length)}
-      </mark>
-    );
-    start = idx + q.length;
-    idx = lowerText.indexOf(lowerQ, start);
-  }
-  if (start < text.length) parts.push(text.slice(start));
-  return parts;
 }
 
 const MESSAGE_CARD_WIDTH_CLASS = "w-72 sm:w-[300px] max-w-full";

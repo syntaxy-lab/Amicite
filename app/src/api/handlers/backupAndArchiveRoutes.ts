@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,9 +5,7 @@ import { pipeline } from "node:stream/promises";
 import {
   exportAccountArchivePackage,
   importAccountArchiveFile,
-  isArchiveHeaderValid,
-  type ArchiveImportPhase,
-  type ImportArchiveResult,
+  isArchiveHeaderValidAsync,
 } from "../../backup/archivePackage.js";
 import {
   ensureWxBackupAccountShell,
@@ -17,14 +14,14 @@ import {
   resolveWxBackupTargetWxid,
   scanWxBackupFolder,
 } from "../../backup/wxBackupImport.js";
-import { API_CODE } from "../../constants.js";
+import { appLogStore } from "../../core/logger.js";
 import { sendProblem } from "../../errors/appError.js";
-import { appLogStore } from "../../logger.js";
+import { API_CODE } from "../../shared/constants.js";
 import { BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { AccountLockedError, extractStringArray } from "./passwordAuthRoutes.js";
 import {
   extractWxidFromBodyOrQuery,
-  isForbiddenSystemPath,
+  isDisallowedStoragePathAsync,
   parseCsvList,
   readBodyObject,
   requireAuthorizedWxid,
@@ -38,49 +35,11 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     store,
     auth,
     mediaServer,
-    eventBus,
+    archiveImportCoordinator,
     sessionManager,
     backupCoordinator,
     restoreCoordinator,
   } = ctx;
-
-  type ArchiveImportJob = {
-    job_id: string;
-    status: "running" | "completed" | "error";
-    phase: ArchiveImportPhase | "completed" | "error";
-    proc: number;
-    msg: string;
-    wxid?: string;
-    nickname?: string;
-    imported?: ImportArchiveResult;
-    error?: string;
-    updated_at: number;
-  };
-  const archiveImportJobs = new Map<string, ArchiveImportJob>();
-
-  const pruneFinishedArchiveJobs = () => {
-    const cutoffSec = Math.floor(Date.now() / 1000) - 3600;
-    for (const [id, job] of archiveImportJobs.entries()) {
-      if (job.status !== "running" && job.updated_at < cutoffSec) {
-        archiveImportJobs.delete(id);
-      }
-    }
-  };
-
-  const emitArchiveJobEvent = (job: ArchiveImportJob) => {
-    eventBus.emit({
-      type: "archive_import_progress",
-      job_id: job.job_id,
-      status: job.status,
-      phase: job.phase,
-      proc: job.proc,
-      msg: job.msg,
-      ...(job.wxid ? { wxid: job.wxid } : {}),
-      ...(job.nickname ? { nickname: job.nickname } : {}),
-      ...(job.imported ? { imported: job.imported } : {}),
-      ...(job.error ? { error: job.error } : {}),
-    });
-  };
 
   const handleBackupQuery: RouteHandler = async (req, reply) => {
     const w = requireAuthorizedWxid(req, reply, auth);
@@ -121,7 +80,15 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     const q = req.query as Record<string, string | undefined>;
     const body = readBodyObject(req);
     const w = extractWxidFromBodyOrQuery(req, body).trim();
-    if (!w) return reply.send({ code: API_CODE.BAD_PARAMS, msg: "参数错误" });
+    if (!w) {
+      return sendProblem(reply, {
+        status: 400,
+        title: "请求参数错误",
+        detail: "参数错误：缺少账号标识",
+        errorCode: "BAD_PARAMS",
+        legacyCode: API_CODE.BAD_PARAMS,
+      });
+    }
     if (!auth.ensureAccess(req, reply, w)) return;
 
     if (body.action === "cancel" || q.action === "cancel") {
@@ -155,13 +122,25 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     const dateEnd = typeof body.dateEnd === "string" ? body.dateEnd : q.date_end;
 
     if (dateStart && dateEnd && dateStart > dateEnd) {
-      return reply.send({ code: API_CODE.BAD_PARAMS, msg: "开始日期不能晚于结束日期" });
+      return sendProblem(reply, {
+        status: 400,
+        title: "日期范围不合法",
+        detail: "开始日期不能晚于结束日期",
+        errorCode: "INVALID_DATE_RANGE",
+        legacyCode: API_CODE.BAD_PARAMS,
+      });
     }
     if (
       (mode === "selective" || hasExplicitSessionIds) &&
       (!rawSessionIds || rawSessionIds.length === 0)
     ) {
-      return reply.send({ code: API_CODE.BAD_PARAMS, msg: "请至少选择一个会话进行备份" });
+      return sendProblem(reply, {
+        status: 400,
+        title: "未选择备份会话",
+        detail: "请至少选择一个会话进行备份",
+        errorCode: "EMPTY_SESSION_SELECTION",
+        legacyCode: API_CODE.BAD_PARAMS,
+      });
     }
 
     const syncExistingOnly =
@@ -213,7 +192,15 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     const q = req.query as Record<string, string | undefined>;
     const body = readBodyObject(req);
     const w = extractWxidFromBodyOrQuery(req, body).trim();
-    if (!w) return reply.send({ code: API_CODE.BAD_PARAMS, msg: "缺少账号标识" });
+    if (!w) {
+      return sendProblem(reply, {
+        status: 400,
+        title: "请求参数错误",
+        detail: "缺少账号标识",
+        errorCode: "MISSING_ACCOUNT_ID",
+        legacyCode: API_CODE.BAD_PARAMS,
+      });
+    }
     if (!auth.ensureAccess(req, reply, w)) return;
 
     if (body.action === "cancel" || q.action === "cancel") {
@@ -231,12 +218,13 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       const state = await restoreCoordinator.startRestore(w, sessionIds);
       return reply.send({ code: API_CODE.OK, msg: state.restore_msg, ...state });
     } catch (err) {
-      return reply.send({
-        code:
-          err instanceof BridgeUnavailableError
-            ? API_CODE.BRIDGE_UNAVAILABLE
-            : API_CODE.BAD_PARAMS,
-        msg: err instanceof Error ? err.message : "发起回传失败",
+      const isBridgeUnavailable = err instanceof BridgeUnavailableError;
+      return sendProblem(reply, {
+        status: isBridgeUnavailable ? 503 : 400,
+        title: "发起回传失败",
+        detail: err instanceof Error ? err.message : "发起回传失败",
+        errorCode: isBridgeUnavailable ? "BRIDGE_UNAVAILABLE" : "RESTORE_START_FAILED",
+        legacyCode: isBridgeUnavailable ? API_CODE.BRIDGE_UNAVAILABLE : API_CODE.BAD_PARAMS,
       });
     }
   };
@@ -255,6 +243,18 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       const w = requireAuthorizedWxid(req, reply, auth, { statusCode: 400 });
       if (!w) return;
       const q = req.query as Record<string, string | undefined>;
+      if (q.check === "1" || q.check === "true") {
+        if (!store.findAccountDb(w)) {
+          return sendProblem(reply, {
+            status: 400,
+            title: "导出迁移包失败",
+            detail: "该账号暂无本地备份数据库，无法导出迁移包",
+            errorCode: "ARCHIVE_EXPORT_FAILED",
+            legacyCode: API_CODE.BAD_PARAMS,
+          });
+        }
+        return reply.send({ code: API_CODE.OK, msg: "ok", ready: true });
+      }
       const includeMedia = q.include_media !== "0";
       try {
         const pkg = await exportAccountArchivePackage(cfg, store, w, {
@@ -282,9 +282,17 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     "/api/backup/import_package": async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
       const overrideWxid = (q.wxid || q.w || "").trim() || undefined;
-      if (overrideWxid && !auth.ensureAccess(req, reply, overrideWxid)) {
+      // P0-04 fix: authenticate BEFORE creating temp files or streaming multi-GB request body to disk!
+      if (overrideWxid) {
+        if (!auth.ensureAccess(req, reply, overrideWxid)) {
+          req.raw.resume();
+          return;
+        }
+      } else if (!auth.ensureAdminAccess(req, reply)) {
+        req.raw.resume();
         return;
       }
+
       const overrideNickname = (q.nickname || "").trim() || undefined;
       const runAsync = q.async === "1" || q.async === "true";
       const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "amicite-upload-"));
@@ -324,7 +332,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           return reply.send({ code: API_CODE.OK, msg: "ok", imported });
         }
 
-        if (!isArchiveHeaderValid(uploadPath)) {
+        if (!(await isArchiveHeaderValidAsync(uploadPath))) {
           return sendProblem(reply, {
             status: 400,
             title: "导入备份文件失败",
@@ -334,90 +342,15 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           });
         }
 
-        pruneFinishedArchiveJobs();
-        const unlockedMap = auth.getUnlockedMap(req);
-        const nowSec = Math.floor(Date.now() / 1000);
-        const jobId = `imp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-        const job: ArchiveImportJob = {
-          job_id: jobId,
-          status: "running",
-          phase: "unpacking",
-          proc: 0.02,
-          msg: "已接收上传文件，准备开始解析...",
-          ...(overrideWxid ? { wxid: overrideWxid } : {}),
-          ...(overrideNickname ? { nickname: overrideNickname } : {}),
-          updated_at: nowSec,
-        };
-        archiveImportJobs.set(jobId, job);
-        emitArchiveJobEvent(job);
+        const job = archiveImportCoordinator.startAsyncImportJob({
+          uploadPath,
+          tmpDir,
+          overrideWxid,
+          overrideNickname,
+          unlockedMap: auth.getUnlockedMap(req),
+        });
         handedOffToAsync = true;
-
-        void (async () => {
-          try {
-            const imported = await importAccountArchiveFile(cfg, store, uploadPath, {
-              overrideWxid,
-              overrideNickname,
-              authorizeAccount: (targetWxid) => {
-                if (store.hasPassword(targetWxid)) {
-                  const exp = unlockedMap[targetWxid] ?? 0;
-                  if (exp <= Math.floor(Date.now() / 1000)) {
-                    throw new AccountLockedError(targetWxid);
-                  }
-                }
-              },
-              onProgress: (p) => {
-                job.phase = p.phase;
-                job.proc = Math.max(0.01, Math.min(0.99, p.proc));
-                job.msg = p.msg;
-                if (p.wxid) job.wxid = p.wxid;
-                if (p.nickname) job.nickname = p.nickname;
-                job.updated_at = Math.floor(Date.now() / 1000);
-                emitArchiveJobEvent(job);
-              },
-            });
-            job.status = "completed";
-            job.phase = "completed";
-            job.proc = 1;
-            job.wxid = imported.wxid;
-            job.nickname = imported.nickname;
-            job.imported = imported;
-            job.msg = `已导入备份账号 ${imported.nickname} (${imported.wxid})`;
-            job.updated_at = Math.floor(Date.now() / 1000);
-            emitArchiveJobEvent(job);
-            eventBus.emit({
-              type: "account_changed",
-              wxid: imported.wxid,
-              reason: "archive_import_completed",
-              status: 1,
-            });
-            appLogStore.info(
-              "backup",
-              `已导入备份账号 ${imported.nickname} (${imported.wxid}) · ${imported.sessions_count} 会话 · ${imported.messages_count} 条消息`
-            );
-          } catch (err) {
-            const errMsg =
-              err instanceof AccountLockedError
-                ? "该账号已设置访问口令，请先解锁后再导入迁移包"
-                : err instanceof Error
-                ? err.message
-                : "导入备份文件失败";
-            job.status = "error";
-            job.phase = "error";
-            job.error = errMsg;
-            job.msg = errMsg;
-            job.updated_at = Math.floor(Date.now() / 1000);
-            emitArchiveJobEvent(job);
-            appLogStore.warn("backup", "导入迁移包失败", errMsg);
-          } finally {
-            try {
-              await fs.promises.rm(tmpDir, { recursive: true, force: true });
-            } catch {
-              // ignore cleanup failure
-            }
-          }
-        })();
-
-        return reply.send({ code: API_CODE.OK, msg: "ok", started: true, job_id: jobId });
+        return reply.send({ code: API_CODE.OK, msg: "ok", started: true, job_id: job.job_id });
       } catch (err) {
         if (err instanceof AccountLockedError) {
           auth.ensureAccess(req, reply, err.wxid);
@@ -432,11 +365,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         });
       } finally {
         if (!handedOffToAsync) {
-          try {
-            await fs.promises.rm(tmpDir, { recursive: true, force: true });
-          } catch {
-            // ignore cleanup failure
-          }
+          await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
         }
       }
     },
@@ -444,8 +373,9 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     "/api/backup/import_job": async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
       const jobId = (q.id || q.job_id || "").trim();
-      const job = jobId ? archiveImportJobs.get(jobId) : undefined;
+      const job = archiveImportCoordinator.getJob(jobId);
       if (!job) {
+        if (!auth.ensureAdminAccess(req, reply)) return;
         return sendProblem(reply, {
           status: 404,
           title: "导入任务不存在",
@@ -454,10 +384,16 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           legacyCode: API_CODE.BAD_PARAMS,
         });
       }
+      if (job.wxid) {
+        if (!auth.ensureAccess(req, reply, job.wxid)) return;
+      } else if (!auth.ensureAdminAccess(req, reply)) {
+        return;
+      }
       return reply.send({ code: API_CODE.OK, msg: "ok", job });
     },
 
     "/api/backup/wxbackup/scan": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const body = readBodyObject(req);
       const q = req.query as Record<string, string | undefined>;
       const folderPath = (
@@ -468,11 +404,17 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           : q.path || ""
       ).trim();
 
-      if (folderPath && isForbiddenSystemPath(folderPath, cfg, store.metaDbPath)) {
+      if (
+        folderPath &&
+        (await isDisallowedStoragePathAsync(folderPath, cfg, {
+          metaDbPath: store.metaDbPath,
+          extraConfiguredDirs: store.getAllConfiguredStorageDirs(),
+        }))
+      ) {
         return sendProblem(reply, {
           status: 403,
           title: "目录访问受限",
-          detail: "禁止扫描系统敏感目录或程序内部目录",
+          detail: "禁止扫描白名单根目录外的系统目录或程序内部目录",
           errorCode: "FORBIDDEN_SYSTEM_PATH",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -493,6 +435,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     },
 
     "/api/backup/wxbackup/import": async (req, reply) => {
+      if (!auth.ensureAdminAccess(req, reply)) return;
       const body = readBodyObject(req);
       const folderPath = (
         typeof body.path === "string"
@@ -505,11 +448,17 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       const mediaMode = body.media_mode === "reference" ? "reference" : "copy";
       const runAsync = body.async === true || body.background === true;
 
-      if (folderPath && isForbiddenSystemPath(folderPath, cfg, store.metaDbPath)) {
+      if (
+        folderPath &&
+        (await isDisallowedStoragePathAsync(folderPath, cfg, {
+          metaDbPath: store.metaDbPath,
+          extraConfiguredDirs: store.getAllConfiguredStorageDirs(),
+        }))
+      ) {
         return sendProblem(reply, {
           status: 403,
           title: "目录访问受限",
-          detail: "禁止从系统敏感目录或程序内部目录导入数据",
+          detail: "禁止从白名单根目录外的系统目录或程序内部目录导入数据",
           errorCode: "FORBIDDEN_SYSTEM_PATH",
           legacyCode: API_CODE.BAD_PARAMS,
         });

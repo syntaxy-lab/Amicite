@@ -1,6 +1,9 @@
 name: Publish Docker Image (GHCR)
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -13,7 +16,39 @@ env:
   IMAGE_NAME: ${{ github.repository_owner }}/amicite-app
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install backend & frontend dependencies
+        run: |
+          npm --prefix app ci --no-audit --no-fund
+          npm --prefix app/client ci --no-audit --no-fund
+
+      - name: Verify version synchronization & architecture fitness
+        run: |
+          bash scripts/bump-version.sh --check
+          npm --prefix app run arch:check
+
+      - name: Run ESLint, TypeScript typecheck, client build & unit tests
+        run: |
+          npm --prefix app run lint
+          npm --prefix app run typecheck
+          make build-client
+          npm --prefix app test
+
   build-and-push:
+    needs: [verify]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -69,6 +104,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release-fpk:
+    needs: [verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -77,10 +113,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Node.js 26
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26"
 
       - name: Build fnOS FPK package
         run: bash scripts/build-fpk.sh

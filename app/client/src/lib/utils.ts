@@ -1,99 +1,25 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import {
+  isDefinitePersonalWxid,
+  isGroupSession,
+  isGroupWxid,
+  isOfficialAccountSession as isOfficialSession,
+  isWecomContact,
+  isWecomWxid,
+} from "@shared/wxidClassifier";
+
+export {
+  isDefinitePersonalWxid,
+  isGroupSession,
+  isGroupWxid,
+  isOfficialSession,
+  isWecomContact,
+  isWecomWxid,
+};
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
-}
-
-const OFFICIAL_SERVICE_ALIASES = new Set([
-  "mphelper",
-  "weixingongzhong",
-  "weixin",
-  "qqmail",
-  "fmessage",
-  "floatbottle",
-  "medianote",
-  "qmessage",
-  "tmessage",
-  "newsapp",
-  "exmail_tool",
-  "brandsessionholder",
-  "officialaccounts",
-]);
-
-export function isGroupWxid(wxid?: string): boolean {
-  const lower = (wxid ?? "").trim().toLowerCase();
-  return lower.endsWith("@chatroom") || lower.endsWith("@im.chatroom");
-}
-
-export function isWecomWxid(wxid?: string): boolean {
-  const lower = (wxid ?? "").trim().toLowerCase();
-  return lower.endsWith("@openim") || lower.endsWith("@kefu.openim");
-}
-
-export function isDefinitePersonalWxid(wxid?: string): boolean {
-  const lower = (wxid ?? "").trim().toLowerCase();
-  if (!lower) return false;
-  if (
-    lower.endsWith("@openim") ||
-    lower.endsWith("@kefu.openim") ||
-    lower.endsWith("@app") ||
-    lower.endsWith("@stranger") ||
-    lower.endsWith("@qqim") ||
-    lower.endsWith("@t.qq.com") ||
-    lower.endsWith("@bottle")
-  ) {
-    return true;
-  }
-  if (lower.startsWith("wxid_") || lower.startsWith("gh_")) return true;
-  return lower === "filehelper" || OFFICIAL_SERVICE_ALIASES.has(lower);
-}
-
-export function isGroupSession(s: {
-  wxid?: string;
-  alias?: string;
-  isgroup?: boolean;
-  contact_type?: number;
-}): boolean {
-  if (isGroupWxid(s.wxid)) return true;
-  if (isDefinitePersonalWxid(s.wxid) || isWecomWxid(s.alias)) return false;
-  return Boolean(s.isgroup);
-}
-
-/**
- * 判断会话是否属于公众号/服务号/内置系统服务号（如 contact_type 3/20、gh_ 前缀或 mphelper 等），
- * 用于与个人好友单聊、群聊 cleanly 分栏展示。
- */
-export function isOfficialSession(s: {
-  wxid?: string;
-  alias?: string;
-  contact_type?: number;
-  isgroup?: boolean;
-}): boolean {
-  if (isGroupSession(s)) return false;
-  if (s.contact_type === 3 || s.contact_type === 20) return true;
-  const wxid = (s.wxid ?? "").trim().toLowerCase();
-  if (wxid.startsWith("gh_") || (wxid.length > 0 && OFFICIAL_SERVICE_ALIASES.has(wxid))) {
-    return true;
-  }
-  const alias = (s.alias ?? "").trim().toLowerCase();
-  return alias.length > 0 && OFFICIAL_SERVICE_ALIASES.has(alias);
-}
-
-/**
- * 判断联系人/会话是否属于企业微信联系人。
- */
-export function isWecomContact(c: {
-  wxid?: string;
-  alias?: string;
-  contact_type?: number;
-  company?: string;
-  isgroup?: boolean;
-}): boolean {
-  if (isGroupSession(c)) return false;
-  if (c.contact_type === 4) return true;
-  if (isWecomWxid(c.wxid) || isWecomWxid(c.alias)) return true;
-  return Boolean((c.company ?? "").trim());
 }
 
 /**

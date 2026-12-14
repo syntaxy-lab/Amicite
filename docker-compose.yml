@@ -29,11 +29,11 @@ services:
     volumes:
       - ./deploy/data:/data
       - ./protocol-bridge/data/shares:/protocol-shares
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       WX_ADDR: ":${WX_PORT:-20385}"
       WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20365}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+      WX_ALLOWED_STORAGE_ROOTS: "${WX_ALLOWED_STORAGE_ROOTS:-/data,/protocol-shares}"
       AMICITE_IMAGE: "${IMAGE_REGISTRY:-ghcr.io/syntaxy-lab}/amicite-app:${IMAGE_TAG:-latest}"
       AMICITE_IMAGE_MIRROR: "${IMAGE_MIRROR:-}"
     labels:
