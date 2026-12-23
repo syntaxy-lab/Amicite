@@ -1,0 +1,55 @@
+name: 📝 提交问题 / 建议
+description: Bug、使用疑问、功能建议均可使用此表单
+title: "[反馈] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！信息越详细，越容易定位问题。
+        ⚠️ 截图、日志中的手机号、微信号、聊天内容等隐私信息请先打码。
+  - type: dropdown
+    id: type
+    attributes:
+      label: 反馈类型
+      options:
+        - Bug / 功能异常
+        - 使用疑问
+        - 功能建议
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题或建议描述
+      description: 发生了什么？你期望的是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / 使用场景
+      placeholder: |
+        1. 进入……
+        2. 点击……
+        3. 出现……
+  - type: textarea
+    id: details
+    attributes:
+      label: 相关细节
+      description: 涉及的功能、操作的文件类型与来源、异常现象的样子（如乱码内容）、文件大小等。
+  - type: input
+    id: version
+    attributes:
+      label: 兰言版本
+      placeholder: 例如 1.1.32
+  - type: input
+    id: env
+    attributes:
+      label: 部署方式与运行环境
+      placeholder: 例如 Docker + 群晖 DSM 7.2；飞牛 fnOS；macOS + Chrome 130
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: Docker 可用 `docker logs <容器名> --tail 200` 获取日志；图片可直接拖拽到此处。
