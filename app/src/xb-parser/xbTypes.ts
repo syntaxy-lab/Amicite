@@ -157,7 +157,14 @@ export function decodeWxBackupHex(raw: string | null | undefined): string {
   for (let i = 0; i < buf.length; i += 1) {
     buf[i] = (buf[i] ?? 0) ^ 0x61;
   }
-  return buf.toString("utf8");
+  const decoded = buf.toString("utf8");
+  // 误判保护：明文恰好是偶数长度纯十六进制（如 "1234"、"abcd"）时，异或后会得到乱码。
+  // 合法解码结果不应含替换字符或 C0 控制字符（\t \n \r 除外），否则按明文原样返回。
+  // eslint-disable-next-line no-control-regex
+  if (decoded.includes("\uFFFD") || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(decoded)) {
+    return raw;
+  }
+  return decoded;
 }
 
 /**
