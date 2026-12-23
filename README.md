@@ -11,7 +11,7 @@
   <a href="https://github.com/syntaxy-lab/Amicite/pkgs/container/amicite-app"><img src="https://img.shields.io/badge/GHCR-amicite--app-2496ED?style=flat-square&logo=docker&logoColor=white" alt="GHCR amicite-app" /></a>
   <a href="https://github.com/syntaxy-lab/Amicite/pkgs/container/amicite-protocol"><img src="https://img.shields.io/badge/GHCR-amicite--protocol-2496ED?style=flat-square&logo=docker&logoColor=white" alt="GHCR amicite-protocol" /></a>
   <a href="deploy/fnos/README.md"><img src="https://img.shields.io/badge/fnOS-.fpk%20%2F%20Compose-10b981?style=flat-square" alt="飞牛 fnOS" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue?style=flat-square" alt="MITNC-1.0" /></a>
 </p>
 
 </div>
@@ -111,4 +111,4 @@ cd app && npm run dev
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc/blob/main/LICENSE) 发布：在 MIT 许可基础上，排除 Anthropic 及其关联方 / Claude 对本项目的任何使用（含训练、评估、抓取等）。详见 [LICENSE](LICENSE)。
