@@ -14,6 +14,25 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.33",
+    date: "2026-12-24",
+    summary: "根除微备份 .xb 异或密钥差异导致的反复乱码，支持旧库原地自动修复与统计重建",
+    changes: [
+      {
+        kind: "fix",
+        text: "彻底解决微备份目录导入及后续正常备份反复出现中文与数字乱码的问题：将原硬编码 0x61 解码升级为按库动态探测真实 XOR 密钥（兼容 0x61、0x32、纯中文库及群聊带前缀 XML），并保护纯文本十六进制与 8 位日期不被误解码。",
+      },
+      {
+        kind: "feat",
+        text: "新增历史乱码库原地自愈能力：升级后执行增量备份或导入时自动识别密钥不匹配并绕过快跳水位，原地修复正文、会话预览、媒体路径与 FTS5 全文检索索引，无需删除账号重导。",
+      },
+      {
+        kind: "improve",
+        text: "自愈期间同步兼容早期短整型与无 new_msgid（h_...）降级主键去重，杜绝重复消息，并在修复完成后自动重建数据分析 daily_stats 与清除统计缓存。",
+      },
+    ],
+  },
+  {
     version: "1.1.32",
     date: "2026-12-15",
     summary: "协议端真实状态机回传手机、.xb 权威入库内核统一与同盘双挂载路径去重修复",
