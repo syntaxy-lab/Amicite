@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownUp,
   ExternalLink,
@@ -10,6 +10,10 @@ import {
 import { toast } from "sonner";
 import { MessageBubble } from "@/components/MessageBubble";
 import { ChatDatePicker } from "@/components/chat/ChatDatePicker";
+import {
+  type ScrollAnchor,
+  useBidirectionalTimelineScroll,
+} from "@/components/chat/hooks/useBidirectionalTimeline";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,6 +49,7 @@ import type {
 
 const DIALOG_PAGE_SIZE = 60;
 const SCROLL_THRESHOLD_PX = 160;
+const DIALOG_MSG_ID_PREFIX = "sess-dlg-msg-";
 
 export interface SessionChatDialogTarget {
   wxid: string;
@@ -106,7 +111,6 @@ export function SessionChatDialog({
   const [syncedOpenKey, setSyncedOpenKey] = useState("");
 
   const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   const totalRef = useRef(0);
   const startPageRef = useRef(1);
@@ -117,9 +121,12 @@ export function SessionChatDialog({
   const reqSeqRef = useRef(0);
   const datesLoadedForSessRef = useRef("");
   const pendingLocateIdRef = useRef<string | null>(null);
+  const pendingLocateScrollRef = useRef(false);
   const pendingScrollBottomRef = useRef(false);
   const pendingScrollTopRef = useRef(false);
-  const scrollAnchorRef = useRef<{ id: string; relTop: number } | null>(null);
+  const pinBottomCleanupRef = useRef<(() => void) | null>(null);
+  const scrolledHighlightIdRef = useRef<string | null>(null);
+  const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const prevOpenSessKeyRef = useRef("");
 
   const sessWxid = session?.wxid ?? "";
@@ -128,10 +135,9 @@ export function SessionChatDialog({
       ? `${sessWxid}::${initialLocateMsgId ?? ""}::${initialDateRange?.start ?? ""}..${initialDateRange?.end ?? ""}`
       : "";
 
-  const setViewportNode = useCallback((node: HTMLDivElement | null) => {
-    viewportRef.current = node;
-    setViewportEl(node);
-  }, []);
+  const totalPages = Math.max(1, Math.ceil(total / DIALOG_PAGE_SIZE));
+  const hasPrev = startPage > 1;
+  const hasMore = messages.length > 0 && endPage < totalPages;
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -142,6 +148,8 @@ export function SessionChatDialog({
 
   useEffect(() => {
     if (!open || !sessWxid) {
+      pinBottomCleanupRef.current?.();
+      pinBottomCleanupRef.current = null;
       prevOpenSessKeyRef.current = "";
       setSyncedOpenKey("");
       return;
@@ -165,6 +173,7 @@ export function SessionChatDialog({
     setSessionDates([]);
     datesLoadedForSessRef.current = "";
     pendingLocateIdRef.current = initialLocateMsgId ?? null;
+    scrolledHighlightIdRef.current = null;
     setHighlightMsgId(initialLocateMsgId ?? null);
     setSyncedOpenKey(currentOpenKey);
   }, [open, sessWxid, currentOpenKey, initialDateRange, initialLocateMsgId]);
@@ -175,23 +184,9 @@ export function SessionChatDialog({
     [sessWxid]
   );
 
-  const captureScrollAnchor = useCallback(
-    (prevList: ChatMessage[]): { id: string; relTop: number } | null => {
-      const vp = viewportRef.current;
-      if (!vp || prevList.length === 0) return null;
-      const vpTop = vp.getBoundingClientRect().top;
-      for (const m of prevList) {
-        const el = document.getElementById(`sess-dlg-msg-${m.id}`);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.bottom >= vpTop) {
-          return { id: String(m.id), relTop: rect.top - vpTop };
-        }
-      }
-      return null;
-    },
-    []
-  );
+  const captureAnchorRef = useRef<
+    ((current: ChatMessage[], keptIds?: Set<string>) => ScrollAnchor | null) | null
+  >(null);
 
   const loadPage = useCallback(
     async (
@@ -258,7 +253,7 @@ export function SessionChatDialog({
           const prefix = nextList.filter((item) => !seen.has(String(item.id)));
           const merged = [...prefix, ...prev];
           if (prefix.length > 0) {
-            scrollAnchorRef.current = captureScrollAnchor(prev);
+            scrollAnchorRef.current = captureAnchorRef.current?.(prev) ?? null;
           }
           const resolvedStart =
             nextList.length === 0 || (cursorOpts && nextList.length < DIALOG_PAGE_SIZE)
@@ -291,12 +286,9 @@ export function SessionChatDialog({
           setMessages(nextList);
           if (locateId) {
             if (res.located || nextList.some((m) => String(m.id) === locateId)) {
+              pendingLocateScrollRef.current = true;
+              scrolledHighlightIdRef.current = null;
               setHighlightMsgId(locateId);
-              requestAnimationFrame(() => {
-                document
-                  .getElementById(`sess-dlg-msg-${locateId}`)
-                  ?.scrollIntoView({ block: "center" });
-              });
             } else {
               toast.info("未在该会话筛选范围中找到该消息");
             }
@@ -322,7 +314,7 @@ export function SessionChatDialog({
         }
       }
     },
-    [accountWxid, sessWxid, debouncedQuery, dateRange, order, attachSess, captureScrollAnchor]
+    [accountWxid, sessWxid, debouncedQuery, dateRange, order, attachSess]
   );
 
   useEffect(() => {
@@ -331,41 +323,6 @@ export function SessionChatDialog({
     pendingLocateIdRef.current = null;
     void loadPage(1, "replace", undefined, locateId);
   }, [open, accountWxid, sessWxid, syncedOpenKey, currentOpenKey, debouncedQuery, dateRange, order, locateNonce, loadPage]);
-
-  useLayoutEffect(() => {
-    const vp = viewportRef.current;
-    if (!vp) return;
-    if (pendingScrollBottomRef.current) {
-      pendingScrollBottomRef.current = false;
-      pendingScrollTopRef.current = false;
-      scrollAnchorRef.current = null;
-      vp.scrollTop = vp.scrollHeight;
-      requestAnimationFrame(() => {
-        if (viewportRef.current === vp) vp.scrollTop = vp.scrollHeight;
-      });
-      return;
-    }
-    if (pendingScrollTopRef.current) {
-      pendingScrollTopRef.current = false;
-      scrollAnchorRef.current = null;
-      vp.scrollTop = 0;
-      return;
-    }
-    const anchor = scrollAnchorRef.current;
-    if (!anchor) return;
-    scrollAnchorRef.current = null;
-    const el = document.getElementById(`sess-dlg-msg-${anchor.id}`);
-    if (!el) return;
-    const nextRelTop = el.getBoundingClientRect().top - vp.getBoundingClientRect().top;
-    const delta = nextRelTop - anchor.relTop;
-    if (Math.abs(delta) > 0.5) {
-      vp.scrollTop += delta;
-    }
-  }, [messages]);
-
-  const totalPages = Math.max(1, Math.ceil(total / DIALOG_PAGE_SIZE));
-  const hasPrev = startPage > 1;
-  const hasMore = messages.length > 0 && endPage < totalPages;
 
   const triggerLoadPrev = useCallback(() => {
     if (loadingRef.current || loadingPrevRef.current || loadingMoreRef.current) return;
@@ -398,25 +355,35 @@ export function SessionChatDialog({
     void loadPage(endPageRef.current + 1, "append", cursor);
   }, [loadPage, order]);
 
-  useEffect(() => {
-    if (!open || !viewportEl || messages.length === 0) return;
-    let lastScrollTop = viewportEl.scrollTop;
-    const onScroll = () => {
-      const { scrollTop, scrollHeight, clientHeight } = viewportEl;
-      const distBottom = scrollHeight - scrollTop - clientHeight;
-      const scrollingUp = scrollTop < lastScrollTop;
-      lastScrollTop = scrollTop;
-      if (hasPrev && scrollTop <= SCROLL_THRESHOLD_PX && (scrollingUp || !hasMore || scrollTop <= distBottom)) {
-        triggerLoadPrev();
-      } else if (hasMore && distBottom <= SCROLL_THRESHOLD_PX) {
-        triggerLoadMore();
-      }
-    };
-    viewportEl.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      viewportEl.removeEventListener("scroll", onScroll);
-    };
-  }, [open, viewportEl, messages.length, hasPrev, hasMore, triggerLoadPrev, triggerLoadMore]);
+  const { msgTopSentinelRef, msgBottomSentinelRef, captureCurrentAnchor } =
+    useBidirectionalTimelineScroll({
+      activeSessWxid: sessWxid,
+      tab: "messages",
+      isActivePage: open,
+      messages,
+      msgViewportEl: viewportEl,
+      hasPrevMsgs: hasPrev,
+      hasMoreMsgs: hasMore,
+      loadingMessages: loading,
+      loadingPrevMsgs: loadingPrev,
+      loadingMoreMsgs: loadingMore,
+      loadingPrevMsgsRef: loadingPrevRef,
+      loadingMoreMsgsRef: loadingMoreRef,
+      scrollAnchorRef,
+      pendingResetScrollTopRef: pendingScrollTopRef,
+      pendingResetScrollBottomRef: pendingScrollBottomRef,
+      pendingLocateScrollRef,
+      pinBottomCleanupRef,
+      highlightMsgId,
+      setHighlightMsgId,
+      scrolledHighlightIdRef,
+      locateNonce,
+      triggerLoadPrev,
+      triggerLoadMore,
+      elementIdPrefix: DIALOG_MSG_ID_PREFIX,
+      scrollThresholdPx: SCROLL_THRESHOLD_PX,
+    });
+  captureAnchorRef.current = captureCurrentAnchor;
 
   useEffect(() => {
     if (!externalStarUpdate || externalStarUpdate.sessWxid !== sessWxid) return;
@@ -630,7 +597,7 @@ export function SessionChatDialog({
         </DialogHeader>
 
         <ScrollArea
-          viewportRef={setViewportNode}
+          viewportRef={setViewportEl}
           className="flex-1 min-h-0 bg-muted/20 px-4 py-3"
         >
           {loading && messages.length === 0 ? (
@@ -676,7 +643,7 @@ export function SessionChatDialog({
               )}
 
               {hasPrev && (
-                <div className="py-1.5 flex justify-center">
+                <div ref={msgTopSentinelRef} className="py-1.5 flex justify-center">
                   {loadingPrev ? (
                     <span className="inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1 text-[11px] text-muted-foreground">
                       <Loader2 className="size-3 animate-spin text-primary" />
@@ -701,7 +668,7 @@ export function SessionChatDialog({
                 const prevDate = idx > 0 ? formatDateOnly(messages[idx - 1].create_time) : "";
                 const showDateSep = curDate !== prevDate;
                 return (
-                  <div key={String(m.id)} id={`sess-dlg-msg-${m.id}`}>
+                  <div key={String(m.id)} id={`${DIALOG_MSG_ID_PREFIX}${m.id}`}>
                     {showDateSep && (
                       <div className="my-3 flex items-center justify-center">
                         <span className="rounded-full border bg-card/90 px-3 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums shadow-2xs">
@@ -737,7 +704,7 @@ export function SessionChatDialog({
               })}
 
               {hasMore && (
-                <div className="py-1.5 flex justify-center">
+                <div ref={msgBottomSentinelRef} className="py-1.5 flex justify-center">
                   {loadingMore ? (
                     <span className="inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1 text-[11px] text-muted-foreground">
                       <Loader2 className="size-3 animate-spin text-primary" />

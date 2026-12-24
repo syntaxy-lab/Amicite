@@ -20,13 +20,6 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const BACKEND_SRC = path.join(ROOT_DIR, "app/src");
 const FRONTEND_SRC = path.join(ROOT_DIR, "app/client/src");
 
-const ROOT_COMPAT_SHIMS = new Set([
-  "constants.ts",
-  "brand.ts",
-  "config.ts",
-  "logger.ts",
-  "runtime.ts",
-]);
 
 /**
  * 后端包严格拓扑分层（数值越小越靠近核心/底层；仅允许同层无环或高层依赖低层）
@@ -171,7 +164,7 @@ function findStronglyConnectedComponents(nodes, edges) {
 function getBackendPackage(filePath) {
   const rel = path.relative(BACKEND_SRC, filePath).split(path.sep);
   if (rel.length === 1) {
-    return ROOT_COMPAT_SHIMS.has(rel[0]) ? "__shim__" : "root";
+    return "root";
   }
   return rel[0];
 }

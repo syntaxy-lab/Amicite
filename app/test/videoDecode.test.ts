@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
-import { inspectMp4VideoCodec } from "../src/media/videoTranscoder.js";
+import { inspectMp4VideoCodecAsync } from "../src/media/videoTranscoder.js";
 
 const tempDirs: string[] = [];
 const prevFfmpegPath = process.env.WX_FFMPEG_PATH;
@@ -51,29 +51,29 @@ function buildHevcSample(tag: "hvc1" | "hev1", padMiddleBytes = 0): Buffer {
 }
 
 describe("videoTranscoder codec inspection", () => {
-  it("distinguishes 8-bit H.264, 10-bit H.264, HEVC (head & tail), and WebM", () => {
+  it("distinguishes 8-bit H.264, 10-bit H.264, HEVC (head & tail), and WebM", async () => {
     const dir = makeTempDir();
 
     const h264Path = path.join(dir, "h264.mp4");
     fs.writeFileSync(h264Path, buildAvcSample(100));
-    assert.equal(inspectMp4VideoCodec(h264Path), "h264");
+    assert.equal(await inspectMp4VideoCodecAsync(h264Path), "h264");
 
     const high10Path = path.join(dir, "high10.mp4");
     fs.writeFileSync(high10Path, buildAvcSample(110));
-    assert.equal(inspectMp4VideoCodec(high10Path), "h264_high10");
+    assert.equal(await inspectMp4VideoCodecAsync(high10Path), "h264_high10");
 
     const hevcHeadPath = path.join(dir, "hevc_head.mp4");
     fs.writeFileSync(hevcHeadPath, buildHevcSample("hvc1"));
-    assert.equal(inspectMp4VideoCodec(hevcHeadPath), "hevc");
+    assert.equal(await inspectMp4VideoCodecAsync(hevcHeadPath), "hevc");
 
     // 验证超过 512KB 时也能探测尾部 moov 中的 hev1
     const hevcTailPath = path.join(dir, "hevc_tail.mp4");
     fs.writeFileSync(hevcTailPath, buildHevcSample("hev1", 600 * 1024));
-    assert.equal(inspectMp4VideoCodec(hevcTailPath), "hevc");
+    assert.equal(await inspectMp4VideoCodecAsync(hevcTailPath), "hevc");
 
     const webmPath = path.join(dir, "clip.webm");
     fs.writeFileSync(webmPath, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]));
-    assert.equal(inspectMp4VideoCodec(webmPath), "other");
+    assert.equal(await inspectMp4VideoCodecAsync(webmPath), "other");
   });
 });
 
@@ -121,7 +121,7 @@ describe("video decode & range streaming HTTP contracts", () => {
       status: 1,
       created_at: "2026-01-01T00:00:00.000Z",
     });
-    store.setPassword(wxid, "", "secret123");
+    await store.setPasswordAsync(wxid, "", "secret123");
 
     const accDb = store.openAccountDb(wxid);
     assert.ok(accDb);

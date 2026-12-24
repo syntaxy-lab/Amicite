@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import { dockerPullImage } from "../src/update/dockerContainerUpdater.js";
 import {
@@ -882,7 +882,7 @@ describe("GHCR mirror resolution and self-update fallback", () => {
     const app = await buildServer(cfg, store, { enableAccessLog: false });
     try {
       store.upsertAccountProfile({ wxid: "wxid_upd_lock", nickname: "Admin", status: 0 });
-      store.setPassword("wxid_upd_lock", "", "updpass123");
+      await store.setPasswordAsync("wxid_upd_lock", "", "updpass123");
 
       const unauthCancel = await app.inject({ method: "POST", url: "/api/app/update/cancel" });
       assert.equal(unauthCancel.statusCode, 401);

@@ -26,8 +26,10 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
   return {
     "/api/wx/list": async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
+      const forceRefresh = q.refresh === "1";
+      store.syncOrphanAccountDbs({ minIntervalMs: forceRefresh ? 0 : 30_000 });
       await sessionManager.syncAccountsWithDriver({
-        force: q.refresh === "1",
+        force: forceRefresh,
       });
       const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       return reply.send({

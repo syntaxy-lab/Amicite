@@ -9,11 +9,11 @@ import { afterEach, describe, it } from "node:test";
 import { buildServer } from "../src/api/server.js";
 import { exportAccountArchivePackage } from "../src/backup/archivePackage.js";
 import { importWxBackupFolder } from "../src/backup/wxBackupImport.js";
+import type { AppConfig } from "../src/core/config.js";
 import {
   collectCopyTasksSkippingEncryptedBlobs,
   copyWxBackupAccountMedia,
-} from "../src/backup/wxBackupMediaCopy.js";
-import type { AppConfig } from "../src/config.js";
+} from "../src/xb-parser/xbMediaCopy.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import type { StoredMessage } from "../src/db/types.js";
 import { MediaServer } from "../src/media/mediaServer.js";
@@ -717,7 +717,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
     }
   });
 
-  it("moves referenced /WeChatFiles and per-account media_cache cleanly in migrateAccountStorage and updates media_root", () => {
+  it("moves referenced /WeChatFiles and per-account media_cache cleanly in migrateAccountStorageAsync and updates media_root", async () => {
     const dir = makeTempDir("amicite-storage-migrate-");
     const cfg = makeConfig(dir);
     const store = SqliteStore.open(cfg.dataDir);
@@ -761,7 +761,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       fs.writeFileSync(preExistingDup, Buffer.from("DUP_BYTES"));
 
       // Step 1: Migrate dataDir -> customDir1
-      const res1 = store.migrateAccountStorage(wxid, customDir1, cfg.mediaCacheDir);
+      const res1 = await store.migrateAccountStorageAsync(wxid, customDir1, cfg.mediaCacheDir);
       assert.equal(res1.migrated, true);
       assert.equal(fs.existsSync(path.join(customDir1, relMedia.slice(1))), true);
       assert.equal(fs.existsSync(srcMedia1), false);
@@ -777,7 +777,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       fs.writeFileSync(oldCacheFile, Buffer.from("CACHED_PIC"));
 
       const customDir2 = path.join(dir, "custom-2");
-      const res2 = store.migrateAccountStorage(wxid, customDir2, cfg.mediaCacheDir);
+      const res2 = await store.migrateAccountStorageAsync(wxid, customDir2, cfg.mediaCacheDir);
       assert.equal(res2.migrated, true);
       assert.equal(fs.existsSync(path.join(customDir2, relMedia.slice(1))), true);
       assert.equal(fs.existsSync(path.join(customDir1, relMedia.slice(1))), false);
@@ -789,7 +789,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
       const externalRef = path.join(dir, "external-ref-root");
       store.setKV(`media_root:${wxid}`, externalRef);
       const customDir3 = path.join(dir, "custom-3");
-      store.migrateAccountStorage(wxid, customDir3, cfg.mediaCacheDir);
+      await store.migrateAccountStorageAsync(wxid, customDir3, cfg.mediaCacheDir);
       assert.equal(store.getKV(`media_root:${wxid}`), externalRef);
     } finally {
       store.close();
@@ -900,7 +900,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
 
       // Lock an account with a password
       store.upsertAccountProfile({ wxid, nickname: "Admin Lock", status: 0 });
-      store.setPassword(wxid, "", "adminpass123");
+      await store.setPasswordAsync(wxid, "", "adminpass123");
 
       // GET remains accessible; POST without unlock cookie returns 401 need_pwd: true
       const getRes = await app.inject({ method: "GET", url: "/api/app/device_name" });
@@ -1051,7 +1051,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
   it("recognizes and safely cleans already-imported WxBackup source dirs and stale default media copies while protecting reference mode", async () => {
     const root = makeTempDir("amicite-redundant-");
     const cfg = makeConfig(root);
-    const store = new SqliteStore(cfg.dataDir);
+    const store = SqliteStore.open(cfg.dataDir);
     const mediaServer = new MediaServer(cfg.localMediaDir ?? "", cfg.mediaCacheDir ?? "", 16);
     try {
       const wxid = "wxid_redundant_1";

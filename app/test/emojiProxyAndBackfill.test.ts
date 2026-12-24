@@ -5,15 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buildServer } from "../src/api/server.js";
+import type { AppConfig } from "../src/core/config.js";
+import { SqliteStore } from "../src/db/sqliteStore.js";
+import { isAllowedExternalEmojiUrl } from "../src/media/mediaServer.js";
+import { backfillMissingEmojiUrlsFromSharedXb } from "../src/sync/localXbFastSync.js";
 import {
   buildXbEmojiMd5Map,
   extractWxBackupEmojiInfo,
   parseWxBackupChatRow,
-} from "../src/backup/wxBackupRowParser.js";
-import type { AppConfig } from "../src/config.js";
-import { SqliteStore } from "../src/db/sqliteStore.js";
-import { isAllowedExternalEmojiUrl } from "../src/media/mediaServer.js";
-import { backfillMissingEmojiUrlsFromSharedXb } from "../src/sync/localXbFastSync.js";
+} from "../src/xb-parser/xbRowParser.js";
 
 const tempDirs: string[] = [];
 

@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
-import { API_CODE, type AccountConnState } from "../src/constants.js";
+import type { AppConfig } from "../src/core/config.js";
+import { API_CODE, type AccountConnState } from "../src/shared/constants.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import type { StoredMessage } from "../src/db/types.js";
 import { BoundedDedupeWindow, EmaThroughputEstimator } from "../src/sync/emaEstimator.js";
@@ -992,7 +992,7 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
       assert.equal(listAfter1103.users[0].conn_state, "reauth_required");
 
       // 4. Logout revokes unlock cookie
-      store.setPassword("wxid_sync1", "", "123456");
+      await store.setPasswordAsync("wxid_sync1", "", "123456");
       const loginPwd = await app.inject({
         method: "POST",
         url: "/api/pwd",

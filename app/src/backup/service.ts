@@ -77,16 +77,7 @@ export class BackupService {
   ) {
     const db = this.resolveAccountDb(wxid);
     if (!db) return { total: 0, sess: [] };
-
-    const res = db.querySessionList(opts);
-    const starredMap = this.store.getStarredCountsByAccount(wxid);
-    return {
-      total: res.total,
-      sess: res.sess.map((s) => ({
-        ...s,
-        starred_count: starredMap.get(s.wxid) ?? s.starred_count,
-      })),
-    };
+    return db.querySessionList(opts);
   }
 
   async getSessionMessages(
@@ -161,10 +152,6 @@ export class BackupService {
     }
 
     const res = db.queryMessages(sessWxid, opts);
-    const starSet = this.store.getStarredSet(wxid, sessWxid);
-    res.chats = res.chats.map((m) =>
-      starSet.has(m.id) ? { ...m, starred: true } : m.starred ? { ...m, starred: undefined } : m
-    );
     return {
       ...res,
       ...(dates !== undefined ? { dates } : {}),

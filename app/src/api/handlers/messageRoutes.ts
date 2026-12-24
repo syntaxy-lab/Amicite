@@ -92,6 +92,27 @@ export function createMessageAndAnalyticsRoutes(
     }
   };
 
+  const buildMediaResolveContext = (wxid: string) => {
+    const accountStorageDir = ctx.store.getAccountStorageDir(wxid);
+    const externalMediaRoot = ctx.store.getKV(`media_root:${wxid}`).trim();
+    const accountCacheDir = ctx.store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
+    const preferredDirs = [accountStorageDir, externalMediaRoot].filter(
+      (d): d is string => Boolean(d && d.trim())
+    );
+    const resolveOpts = {
+      preferredDirs,
+      preferredCacheDir: accountCacheDir || undefined,
+    };
+    return {
+      accountStorageDir,
+      accountCacheDir,
+      resolveReadableMedia: (url: string) =>
+        ctx.mediaServer.resolveReadableLocalOrCachedFilePath(url, resolveOpts),
+      ensureMediaCached: (url: string) =>
+        ctx.mediaServer.ensureCachedFilePath(url, resolveOpts),
+    };
+  };
+
   const sendExportStream = (
     reply: Parameters<RouteHandler>[1],
     exported: Awaited<ReturnType<typeof backupService.generateExportStream>>,
@@ -274,17 +295,17 @@ export function createMessageAndAnalyticsRoutes(
       if (!resolved) return;
       const format: VideoOutputFormat = resolved.q.format === "webm" ? "webm" : "mp4";
       const force = resolved.q.force === "1" || resolved.q.force === "true";
-      const accountStorageDir = ctx.store.getAccountStorageDir(resolved.wxid);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       try {
         const payload = await preparePlayableVideo({
           wxid: resolved.wxid,
           sess: resolved.sess,
           id: resolved.id,
           meta: resolved.meta,
-          localMediaDir: accountStorageDir || cfg.localMediaDir,
-          mediaCacheDir: accountCacheDir,
-          ensureMediaCached: (url) => ctx.mediaServer.ensureCachedFilePath(url),
+          localMediaDir: mediaCtx.accountStorageDir || cfg.localMediaDir,
+          mediaCacheDir: mediaCtx.accountCacheDir,
+          resolveReadableMedia: mediaCtx.resolveReadableMedia,
+          ensureMediaCached: mediaCtx.ensureMediaCached,
           format,
           force,
         });
@@ -314,17 +335,17 @@ export function createMessageAndAnalyticsRoutes(
       const format: VideoOutputFormat = resolved.q.format === "webm" ? "webm" : "mp4";
       const force = resolved.q.force === "1" || resolved.q.force === "true";
       const forceDownload = resolved.q.download === "1" || resolved.q.download === "true";
-      const accountStorageDir = ctx.store.getAccountStorageDir(resolved.wxid);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       try {
         await serveResolvedVideoRaw(req, reply, {
           wxid: resolved.wxid,
           sess: resolved.sess,
           id: resolved.id,
           meta: resolved.meta,
-          localMediaDir: accountStorageDir || cfg.localMediaDir,
-          mediaCacheDir: accountCacheDir,
-          ensureMediaCached: (url) => ctx.mediaServer.ensureCachedFilePath(url),
+          localMediaDir: mediaCtx.accountStorageDir || cfg.localMediaDir,
+          mediaCacheDir: mediaCtx.accountCacheDir,
+          resolveReadableMedia: mediaCtx.resolveReadableMedia,
+          ensureMediaCached: mediaCtx.ensureMediaCached,
           format,
           force,
           forceDownload,
@@ -352,7 +373,7 @@ export function createMessageAndAnalyticsRoutes(
       const fileMeta =
         resolved.meta ??
         (voiceMeta ? backupService.getFileMessageMeta(resolved.wxid, resolved.sess, voiceMeta.id) : null);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       try {
         const payload = await preparePlayableVoice({
           wxid: resolved.wxid,
@@ -360,8 +381,8 @@ export function createMessageAndAnalyticsRoutes(
           id: resolved.id,
           voiceMeta,
           fileMeta,
-          mediaCacheDir: accountCacheDir,
-          resolveReadableMedia: (url) => ctx.mediaServer.resolveReadableLocalOrCachedFilePath(url),
+          mediaCacheDir: mediaCtx.accountCacheDir,
+          resolveReadableMedia: mediaCtx.resolveReadableMedia,
           fetchUpstreamVoiceFallback: ctx.mediaServer.hasUpstream()
             ? (p) => ctx.mediaServer.fetchUpstreamVoiceFallback(p)
             : undefined,
@@ -395,7 +416,7 @@ export function createMessageAndAnalyticsRoutes(
       const fileMeta =
         resolved.meta ??
         (voiceMeta ? backupService.getFileMessageMeta(resolved.wxid, resolved.sess, voiceMeta.id) : null);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       try {
         await serveResolvedVoiceRaw(req, reply, {
           wxid: resolved.wxid,
@@ -403,8 +424,8 @@ export function createMessageAndAnalyticsRoutes(
           id: resolved.id,
           voiceMeta,
           fileMeta,
-          mediaCacheDir: accountCacheDir,
-          resolveReadableMedia: (url) => ctx.mediaServer.resolveReadableLocalOrCachedFilePath(url),
+          mediaCacheDir: mediaCtx.accountCacheDir,
+          resolveReadableMedia: mediaCtx.resolveReadableMedia,
           fetchUpstreamVoiceFallback: ctx.mediaServer.hasUpstream()
             ? (p) => ctx.mediaServer.fetchUpstreamVoiceFallback(p)
             : undefined,
@@ -429,16 +450,16 @@ export function createMessageAndAnalyticsRoutes(
     "/api/msg/file_preview": async (req, reply) => {
       const resolved = resolveAuthorizedMessageMedia(req, reply, auth, backupService);
       if (!resolved) return;
-      const accountStorageDir = ctx.store.getAccountStorageDir(resolved.wxid);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       const payload = await buildFilePreviewPayload({
         wxid: resolved.wxid,
         sess: resolved.sess,
         id: resolved.id,
         meta: resolved.meta,
-        localMediaDir: accountStorageDir || cfg.localMediaDir,
-        mediaCacheDir: accountCacheDir,
-        ensureMediaCached: (url) => ctx.mediaServer.ensureCachedFilePath(url),
+        localMediaDir: mediaCtx.accountStorageDir || cfg.localMediaDir,
+        mediaCacheDir: mediaCtx.accountCacheDir,
+        resolveReadableMedia: mediaCtx.resolveReadableMedia,
+        ensureMediaCached: mediaCtx.ensureMediaCached,
       });
       return reply.send({ code: API_CODE.OK, msg: "ok", ...payload });
     },
@@ -446,16 +467,16 @@ export function createMessageAndAnalyticsRoutes(
     "/api/msg/file_raw": async (req, reply) => {
       const resolved = resolveAuthorizedMessageMedia(req, reply, auth, backupService);
       if (!resolved) return reply;
-      const accountStorageDir = ctx.store.getAccountStorageDir(resolved.wxid);
-      const accountCacheDir = ctx.store.getAccountMediaCacheDir(resolved.wxid, cfg.mediaCacheDir);
+      const mediaCtx = buildMediaResolveContext(resolved.wxid);
       await serveMessageFileRaw(req, reply, {
         wxid: resolved.wxid,
         sess: resolved.sess,
         id: resolved.id,
         meta: resolved.meta,
-        localMediaDir: accountStorageDir || cfg.localMediaDir,
-        mediaCacheDir: accountCacheDir,
-        ensureMediaCached: (url) => ctx.mediaServer.ensureCachedFilePath(url),
+        localMediaDir: mediaCtx.accountStorageDir || cfg.localMediaDir,
+        mediaCacheDir: mediaCtx.accountCacheDir,
+        resolveReadableMedia: mediaCtx.resolveReadableMedia,
+        ensureMediaCached: mediaCtx.ensureMediaCached,
         forceDownload: resolved.q.download === "1" || resolved.q.download === "true",
       });
       return reply;
@@ -568,6 +589,7 @@ export function createMessageAndAnalyticsRoutes(
       }
       if (body.create_ticket === true) {
         pruneExportTickets();
+        const summary = backupService.summarizeExport(opts);
         const ticket = `exp_${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
         exportTickets.set(ticket, {
           wxid: w,
@@ -579,6 +601,9 @@ export function createMessageAndAnalyticsRoutes(
           msg: "ok",
           ticket,
           download_url: `/api/msg/export?ticket=${encodeURIComponent(ticket)}`,
+          filename: summary.filename,
+          session_count: summary.session_count,
+          message_count: summary.message_count,
         });
       }
       const exported = await backupService.generateExportStream(opts);

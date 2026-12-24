@@ -449,10 +449,15 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
           {checkInfo && !checkInfo.supported && (
             <Alert>
               <Terminal className="size-4" />
-              <AlertTitle>当前环境暂不支持页面内直接升级</AlertTitle>
-              <AlertDescription>
-                {checkInfo.unsupported_reason ||
-                  "当前本地数据与更新日志可正常查阅；如需开启应用内一键更新，请在部署配置中启用容器更新权限。"}
+              <AlertTitle>当前环境未挂载容器升级权限，请使用宿主机命令升级</AlertTitle>
+              <AlertDescription className="space-y-2">
+                <p>
+                  {checkInfo.unsupported_reason ||
+                    "当前本地数据与更新日志可正常查阅；请在宿主机部署目录执行以下命令同步拉取完整镜像并重建容器："}
+                </p>
+                <div className="rounded-md border border-border bg-muted/60 px-3 py-2 font-mono text-xs text-foreground select-all">
+                  docker compose pull && docker compose up -d
+                </div>
               </AlertDescription>
             </Alert>
           )}
@@ -462,9 +467,14 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
               <ArrowUpCircle className="size-4 text-primary" />
               <AlertTitle>
                 发现新版本{remoteVersion ? ` v${remoteVersion}` : ""}
+                {checkInfo.update_method === "bundle" ? "（应用层热更新）" : ""}
               </AlertTitle>
               <AlertDescription>
-                {remoteBuildDate
+                {!checkInfo.supported
+                  ? remoteBuildDate
+                    ? `新版本构建于 ${remoteBuildDate}，请在宿主机执行上方 docker compose 命令完成升级，本地备份数据与设置不会丢失。`
+                    : "请在宿主机执行上方 docker compose 命令升级到最新构建，本地备份数据与设置不会丢失。"
+                  : remoteBuildDate
                   ? `新版本构建于 ${remoteBuildDate}，点击右上角「立即更新」即可平滑升级，本地备份数据与设置不会丢失。`
                   : "点击右上角「立即更新」即可平滑升级到最新构建，本地备份数据与设置不会丢失。"}
               </AlertDescription>
@@ -507,7 +517,9 @@ export function HelpPage({ versionInfo }: HelpPageProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>确认更新 {BRAND_NAME}？</AlertDialogTitle>
             <AlertDialogDescription>
-              {BRAND_NAME} 将自动应用最新版本并平滑重启服务（约需 5～15 秒）。更新期间页面会短暂断开，完成后将自动刷新恢复，本地备份数据与设置不会丢失。
+              {checkInfo?.update_method === "bundle"
+                ? `${BRAND_NAME} 将应用已启用验签的应用层热更新包并平滑重启服务（仅更新 Web 与后端应用层，不包含底层系统依赖与协议桥接容器）。更新期间页面会短暂断开，本地备份数据与设置不会丢失。`
+                : `${BRAND_NAME} 将自动拉取完整新镜像并平滑重建容器（约需 5～15 秒）。更新期间页面会短暂断开，完成后将自动刷新恢复，本地备份数据与设置不会丢失。`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

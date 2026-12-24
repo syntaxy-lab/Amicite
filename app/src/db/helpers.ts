@@ -330,21 +330,7 @@ function parseStoredScryptHash(stored: string): {
   return { salt, expected };
 }
 
-export function hashPassword(plain: string): string {
-  if (plain.length > MAX_PASSWORD_INPUT_LENGTH) {
-    throw new Error(`访问密码长度不能超过 ${MAX_PASSWORD_INPUT_LENGTH} 个字符`);
-  }
-  const salt = crypto.randomBytes(32).toString("hex");
-  const derived = crypto
-    .scryptSync(plain, salt, SCRYPT_KEYLEN, {
-      N: SCRYPT_N,
-      r: SCRYPT_R,
-      p: SCRYPT_P,
-      maxmem: SCRYPT_MAXMEM,
-    })
-    .toString("hex");
-  return `scrypt2$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt}$${derived}`;
-}
+
 
 export async function hashPasswordAsync(plain: string): Promise<string> {
   if (plain.length > MAX_PASSWORD_INPUT_LENGTH) {
@@ -360,21 +346,7 @@ export async function hashPasswordAsync(plain: string): Promise<string> {
   return `scrypt2$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt}$${derived.toString("hex")}`;
 }
 
-export function verifyPasswordHash(plain: string, stored: string): boolean {
-  if (plain.length > MAX_PASSWORD_INPUT_LENGTH) {
-    return false;
-  }
-  const parsed = parseStoredScryptHash(stored);
-  if (!parsed) return false;
-  try {
-    const actual = parsed.options
-      ? crypto.scryptSync(plain, parsed.salt, parsed.expected.length, parsed.options)
-      : crypto.scryptSync(plain, parsed.salt, parsed.expected.length);
-    return actual.length === parsed.expected.length && crypto.timingSafeEqual(actual, parsed.expected);
-  } catch {
-    return false;
-  }
-}
+
 
 export async function verifyPasswordHashAsync(plain: string, stored: string): Promise<boolean> {
   if (plain.length > MAX_PASSWORD_INPUT_LENGTH) {

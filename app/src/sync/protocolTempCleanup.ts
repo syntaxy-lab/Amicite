@@ -39,9 +39,10 @@ export interface OrphanChunkCleanupOptions {
 
 export const DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS = 6 * 60 * 60 * 1000;
 
-const ENCRYPTED_TEMP_FILE_RE =
+export const ENCRYPTED_TEMP_FILE_RE =
   /^(?:Backup\.db(?:-(?:shm|wal|journal))?|BAK_\d+(?:_.*)?|.*\.(?:tmp|temp|part|enc_tmp))$/i;
-const CONTAINER_NAMES = ["MigrationFiles", "BackupFiles"] as const;
+export const TRANSFER_BUCKET_NAMES = ["MigrationFiles", "BackupFiles"] as const;
+const CONTAINER_NAMES = TRANSFER_BUCKET_NAMES;
 
 export function formatFreedBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -60,7 +61,7 @@ function isReadOnlyOrPermError(err: unknown): boolean {
   return code === "EROFS" || code === "EACCES" || code === "EPERM";
 }
 
-async function collectAccountDirs(localMediaDir: string): Promise<string[]> {
+export async function collectWeChatAccountDirs(localMediaDir: string): Promise<string[]> {
   const out: string[] = [];
   const candidates = [
     path.join(localMediaDir, "data", "WeChatFiles"),
@@ -83,7 +84,7 @@ async function collectAccountDirs(localMediaDir: string): Promise<string[]> {
   return out;
 }
 
-async function accountHasRecentXbActivity(
+export async function accountHasRecentXbActivity(
   accountDir: string,
   minAgeMs: number,
   nowMs: number
@@ -264,7 +265,7 @@ export async function cleanupOrphanedEncryptedChunks(
     return result;
   }
 
-  const accountDirs = await collectAccountDirs(resolved);
+  const accountDirs = await collectWeChatAccountDirs(resolved);
   const onlyNames = opts?.onlyAccountNames
     ? new Set(Array.from(opts.onlyAccountNames, (n) => n.trim()).filter(Boolean))
     : null;

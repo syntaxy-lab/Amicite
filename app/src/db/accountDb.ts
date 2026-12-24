@@ -10,6 +10,7 @@ import {
   getAllSyncWatermarksRepo,
   getMaxMessageRowidRepo,
   getSyncWatermarkRepo,
+  rebuildDailyStatsForSessionsRepo,
   repairMessagesMetadataBatchRepo,
   sessionNeedsMetadataRepairRepo,
   syncWatermarksFromStoredSessionsRepo,
@@ -27,12 +28,15 @@ import {
   findFileMessageMetaRepo,
   findSessionForRestoreRepo,
   findVoiceMetaRepo,
+  getAllStarredBySessionRepo,
   getBackupHistoryRepo,
+  getStarredCountsBySessionRepo,
   getStarredSetRepo,
   listVoiceCandidatesRepo,
   reconcileStarsWithIndexRepo,
   restoreStarsBatchRepo,
   setMessageStarredRepo,
+  toggleMessageStarRepo,
   updateMessageMediaUrlRepo,
 } from "./accountMaintenanceRepo.js";
 import {
@@ -800,7 +804,11 @@ export class AccountDb {
     accountWxid: string,
     sessWxid: string,
     messages: StoredMessage[],
-    opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+    opts: {
+      replaceStars?: boolean;
+      repairMediaAndMeta?: boolean | "media_only";
+      repairGarbledContent?: boolean;
+    } = {}
   ): number {
     return upsertMessagesBatchRepo(this.getRepoContext(), accountWxid, sessWxid, messages, opts);
   }
@@ -811,7 +819,11 @@ export class AccountDb {
   upsertMessagesMultiSessionBatch(
     accountWxid: string,
     bySession: Map<string, StoredMessage[]> | Iterable<[string, StoredMessage[]]>,
-    opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+    opts: {
+      replaceStars?: boolean;
+      repairMediaAndMeta?: boolean | "media_only";
+      repairGarbledContent?: boolean;
+    } = {}
   ): number {
     return upsertMessagesMultiSessionBatchRepo(this.getRepoContext(), accountWxid, bySession, opts);
   }
@@ -822,6 +834,10 @@ export class AccountDb {
 
   repairMessagesMetadataBatch(sessWxid: string, messages: StoredMessage[]): number {
     return repairMessagesMetadataBatchRepo(this.getRepoContext(), sessWxid, messages);
+  }
+
+  rebuildDailyStatsForSessions(sessionWxids: Iterable<string>): void {
+    rebuildDailyStatsForSessionsRepo(this.getRepoContext(), sessionWxids);
   }
 
   syncGatewayTotalToStoredCount(sessWxid: string): void {
@@ -939,6 +955,10 @@ export class AccountDb {
     return queryFriendsRepo(this.getRepoContext(), opts);
   }
 
+  toggleMessageStar(sessWxid: string, msgId: string): boolean {
+    return toggleMessageStarRepo(this.getRepoContext(), sessWxid, msgId);
+  }
+
   setMessageStarred(sessWxid: string, msgId: string, starred: boolean): boolean {
     return setMessageStarredRepo(this.getRepoContext(), sessWxid, msgId, starred);
   }
@@ -960,6 +980,14 @@ export class AccountDb {
    */
   restoreStarsBatch(stars: Record<string, string[]>): number {
     return restoreStarsBatchRepo(this.getRepoContext(), stars);
+  }
+
+  getAllStarredBySession(): Record<string, string[]> {
+    return getAllStarredBySessionRepo(this.getRepoContext());
+  }
+
+  getStarredCountsBySession(): Map<string, number> {
+    return getStarredCountsBySessionRepo(this.getRepoContext());
   }
 
   getStarredSet(sessWxid: string): Set<string> {

@@ -22,28 +22,7 @@ export function isWxenBuffer(buf: Buffer): boolean {
   );
 }
 
-/**
- * Synchronously inspect the first 4 bytes of a file to check for the `wxen` magic header.
- */
-export function isWxenFileSync(filePath: string): boolean {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(4);
-    const bytesRead = fs.readSync(fd, buf, 0, 4, 0);
-    return bytesRead >= 4 && isWxenBuffer(buf);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-  }
-}
+
 
 /**
  * Asynchronously inspect the first 4 bytes of a file to check for the `wxen` magic header.

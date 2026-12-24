@@ -179,6 +179,61 @@ export function findCanonicalByAliasImpl(
   };
 }
 
+/**
+ * 统一账号身份归一解析 SSOT：
+ * 按 `account_aliases` 映射链 -> 已注册 `accounts.wxid` -> 微信号 `alias` 归并匹配
+ * 的单一权威优先级解析 Canonical Wxid；当 `opts.linkOrMerge` 为 true 时同步建立别名链接或合并重复账号。
+ */
+export function resolveAccountIdentityImpl(
+  ctx: MetaAccountReconcileContext,
+  idOrDirName: string,
+  aliasHint?: string,
+  opts?: { linkOrMerge?: boolean }
+): string {
+  const cleanId = (idOrDirName || "").trim();
+  if (!cleanId) return "";
+
+  let canonical = resolveCanonicalWxidImpl(ctx, cleanId);
+  const cleanAlias = (aliasHint ?? "").trim();
+
+  if (aliasHint !== undefined) {
+    if (opts?.linkOrMerge) {
+      if (canonical === cleanId && cleanAlias) {
+        const matched = findCanonicalByAliasImpl(ctx, cleanAlias);
+        if (matched && matched.wxid !== cleanId) {
+          if (ctx.getUser(cleanId)) {
+            mergeAccountIntoImpl(ctx, cleanId, matched.wxid);
+          } else {
+            linkAccountAliasImpl(ctx, cleanId, matched.wxid, cleanAlias);
+          }
+          canonical = matched.wxid;
+        }
+      }
+      return canonical;
+    }
+    if (ctx.getUser(canonical)) {
+      return canonical;
+    }
+    if (cleanAlias) {
+      const matched = findCanonicalByAliasImpl(ctx, cleanAlias);
+      if (matched) return matched.wxid;
+    }
+    return canonical;
+  }
+
+  if (canonical !== cleanId || ctx.getUser(canonical)) {
+    return canonical;
+  }
+  const matched = findCanonicalByAliasImpl(ctx, cleanId);
+  if (matched) {
+    if (opts?.linkOrMerge && matched.wxid !== cleanId) {
+      linkAccountAliasImpl(ctx, cleanId, matched.wxid, matched.alias || cleanId);
+    }
+    return matched.wxid;
+  }
+  return canonical;
+}
+
 export function mergeAccountIntoImpl(
   ctx: MetaAccountReconcileContext,
   sourceWxid: string,
@@ -275,16 +330,23 @@ export function mergeAccountIntoImpl(
   }
   ctx.deletePassword(src);
 
-  // 4. Merge KV metadata (storage path / media root)
-  for (const prefix of ["media_root:", "user_path:", "backup_path:"]) {
-    const srcVal = ctx.getKV(`${prefix}${src}`);
-    if (srcVal) {
-      if (!ctx.getKV(`${prefix}${dst}`)) {
-        ctx.setKV(`${prefix}${dst}`, srcVal);
-      }
-      ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`${prefix}${src}`);
+  // 4. Merge KV metadata (converge legacy backup_path:<wxid> into single user_path:<wxid>)
+  const srcMediaRoot = ctx.getKV(`media_root:${src}`);
+  if (srcMediaRoot) {
+    if (!ctx.getKV(`media_root:${dst}`)) {
+      ctx.setKV(`media_root:${dst}`, srcMediaRoot);
     }
+    ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`media_root:${src}`);
   }
+  const srcStoragePath = ctx.getKV(`user_path:${src}`) || ctx.getKV(`backup_path:${src}`);
+  if (srcStoragePath) {
+    if (!ctx.getKV(`user_path:${dst}`)) {
+      ctx.setKV(`user_path:${dst}`, srcStoragePath);
+    }
+    ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`user_path:${src}`);
+    ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`backup_path:${src}`);
+  }
+  ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`backup_path:${dst}`);
   ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`last_sync_at:${src}`);
 
   // 5. Merge profile stats, avatar, status & link alias

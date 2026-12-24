@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import {
   exportAccountArchivePackage,
   importAccountArchiveFile,
@@ -464,7 +464,7 @@ describe("Cross-device migration archive & local exports", () => {
     const app = await buildServer(cfgB, storeB, { enableAccessLog: false });
     try {
       storeB.upsertAccountProfile({ wxid, nickname: "Protected Owner", status: 1 });
-      storeB.setPassword(wxid, "", "secret888");
+      await storeB.setPasswordAsync(wxid, "", "secret888");
       const dbB = storeB.openAccountDb(wxid);
       dbB.upsertSessions([{ wxid: "wxid_keep", nickname: "Keep", contact_type: 1, isgroup: false }]);
       dbB.upsertMessagesBatch(wxid, "wxid_keep", [

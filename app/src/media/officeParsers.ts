@@ -1,10 +1,12 @@
+import { decodeXmlEntities } from "../shared/xmlEntities.js";
 import {
-  extractZipEntryBuffer,
   extractZipEntryBufferAsync,
   type InternalZipEntry,
   normalizeZipPath,
   parseZipDirectory,
 } from "./zipReader.js";
+
+export { decodeXmlEntities };
 
 export type DocxPreviewBlock =
   | { type: "heading"; level: 1 | 2 | 3; text: string }
@@ -31,35 +33,6 @@ const MAX_SHEET_COLS = 50;
 const MAX_XLSX_SHEETS = 30;
 const MAX_DOCX_BLOCKS = 800;
 const MAX_PPTX_SLIDES = 200;
-
-export function decodeXmlEntities(input: string): string {
-  if (!input) return "";
-  return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_m, entity: string) => {
-    switch (entity) {
-      case "amp":
-        return "&";
-      case "lt":
-        return "<";
-      case "gt":
-        return ">";
-      case "quot":
-        return '"';
-      case "apos":
-        return "'";
-      default: {
-        if (entity.startsWith("#x") || entity.startsWith("#X")) {
-          const cp = Number.parseInt(entity.slice(2), 16);
-          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
-        }
-        if (entity.startsWith("#")) {
-          const cp = Number.parseInt(entity.slice(1), 10);
-          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
-        }
-        return "";
-      }
-    }
-  });
-}
 
 function getXmlAttr(attrs: string, name: string): string | undefined {
   const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
@@ -304,18 +277,6 @@ function parseDocxXml(xml: string): { blocks: DocxPreviewBlock[]; truncated: boo
   return { blocks, truncated };
 }
 
-export function parseDocxBuffer(buf: Buffer): { blocks: DocxPreviewBlock[]; truncated: boolean } {
-  const zip = parseZipDirectory(buf);
-  if (!zip) throw new Error("无效的 DOCX/ZIP 文件结构");
-  const docEntry =
-    zip.byName.get("word/document.xml") ??
-    zip.entries.find((e) => e.name.toLowerCase() === "word/document.xml");
-  if (!docEntry) throw new Error("DOCX 中未找到 word/document.xml");
-  const docBuf = extractZipEntryBuffer(buf, docEntry);
-  if (!docBuf) throw new Error("DOCX 正文解压失败");
-  return parseDocxXml(docBuf.toString("utf8"));
-}
-
 export async function parseDocxBufferAsync(
   buf: Buffer
 ): Promise<{ blocks: DocxPreviewBlock[]; truncated: boolean }> {
@@ -492,43 +453,6 @@ function resolveWorkbookSheetTargets(
   return sheetsToRead.slice(0, MAX_XLSX_SHEETS);
 }
 
-export function parseXlsxBuffer(buf: Buffer): SpreadsheetPreviewSheet[] {
-  const zip = parseZipDirectory(buf);
-  if (!zip) throw new Error("无效的 XLSX/ZIP 文件结构");
-
-  const sharedEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/sharedstrings.xml");
-  let sharedStrings: string[] = [];
-  if (sharedEntry) {
-    const ssBuf = extractZipEntryBuffer(buf, sharedEntry);
-    if (ssBuf) sharedStrings = parseSharedStringsXml(ssBuf.toString("utf8"));
-  }
-
-  const relsEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/_rels/workbook.xml.rels");
-  const relsXml = relsEntry ? (extractZipEntryBuffer(buf, relsEntry)?.toString("utf8") ?? null) : null;
-
-  const wbEntry = zip.entries.find((e) => e.name.toLowerCase() === "xl/workbook.xml");
-  const wbXml = wbEntry ? (extractZipEntryBuffer(buf, wbEntry)?.toString("utf8") ?? null) : null;
-
-  const sheetsToRead = resolveWorkbookSheetTargets(zip, relsXml, wbXml);
-  const result: SpreadsheetPreviewSheet[] = [];
-  for (const item of sheetsToRead) {
-    const entry =
-      zip.byName.get(item.entryName) ??
-      zip.entries.find((e) => e.name.toLowerCase() === item.entryName.toLowerCase());
-    if (!entry) continue;
-    const sheetBuf = extractZipEntryBuffer(buf, entry);
-    if (!sheetBuf) continue;
-    const parsed = parseWorksheetXml(sheetBuf.toString("utf8"), sharedStrings);
-    parsed.name = item.name;
-    result.push(parsed);
-  }
-
-  if (result.length === 0) {
-    throw new Error("XLSX 中未找到可读取的工作表");
-  }
-  return result;
-}
-
 export async function parseXlsxBufferAsync(buf: Buffer): Promise<SpreadsheetPreviewSheet[]> {
   const zip = parseZipDirectory(buf);
   if (!zip) throw new Error("无效的 XLSX/ZIP 文件结构");
@@ -636,32 +560,6 @@ function parseSlideXml(xml: string, index: number): PptxPreviewSlide {
     paragraphs,
     tables,
   };
-}
-
-export function parsePptxBuffer(buf: Buffer): PptxPreviewSlide[] {
-  const zip = parseZipDirectory(buf);
-  if (!zip) throw new Error("无效的 PPTX/ZIP 文件结构");
-
-  const slideEntries = zip.entries
-    .map((e) => {
-      const m = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(e.name);
-      return m ? { entry: e, index: Number.parseInt(m[1] ?? "0", 10) } : null;
-    })
-    .filter((v): v is { entry: InternalZipEntry; index: number } => Boolean(v))
-    .sort((a, b) => a.index - b.index);
-
-  if (slideEntries.length === 0) {
-    throw new Error("PPTX 中未找到幻灯片页面");
-  }
-
-  const slides: PptxPreviewSlide[] = [];
-  for (const { entry, index } of slideEntries.slice(0, MAX_PPTX_SLIDES)) {
-    const slideBuf = extractZipEntryBuffer(buf, entry);
-    if (!slideBuf) continue;
-    slides.push(parseSlideXml(slideBuf.toString("utf8"), index));
-  }
-
-  return slides;
 }
 
 export async function parsePptxBufferAsync(buf: Buffer): Promise<PptxPreviewSlide[]> {

@@ -12,6 +12,11 @@ import type {
  */
 export interface AccountAliasDirectoryPort {
   resolveCanonicalWxid(wxid: string): string;
+  resolveAccountIdentity(
+    idOrDirName: string,
+    aliasHint?: string,
+    opts?: { linkOrMerge?: boolean }
+  ): string;
   findCanonicalByAlias(alias: string): User | null | undefined;
   getUser(wxid: string): User | null | undefined;
   mergeAccountInto(sourceWxid: string, targetWxid: string): boolean;
@@ -33,6 +38,11 @@ export interface AccountSummaryPort {
  */
 export interface XbAccountLookupPort {
   resolveCanonicalWxid(wxid: string): string;
+  resolveAccountIdentity(
+    idOrDirName: string,
+    aliasHint?: string,
+    opts?: { linkOrMerge?: boolean }
+  ): string;
   findCanonicalByAlias(alias: string): User | null | undefined;
   getUser(wxid: string): User | null | undefined;
   findAccountDb(wxid: string): AccountSummaryPort | null | undefined;
@@ -53,7 +63,7 @@ export interface AccountIngestPort extends AccountSummaryPort {
     accountWxid: string,
     sessWxid: string,
     messages: StoredMessage[],
-    opts?: { repairMediaAndMeta?: boolean | "media_only" }
+    opts?: { repairMediaAndMeta?: boolean | "media_only"; repairGarbledContent?: boolean }
   ): number;
   setMetaEntries(entries: Record<string, string | undefined>): void;
   addBackupHistory(item: BackupHistoryItem): void;

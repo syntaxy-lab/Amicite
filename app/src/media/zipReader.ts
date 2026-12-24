@@ -159,22 +159,7 @@ function locateCompressedSlice(
   return archiveBuf.subarray(dataStart, dataEnd);
 }
 
-export function extractZipEntryBuffer(
-  archiveBuf: Buffer,
-  entry: InternalZipEntry,
-  maxOutputBytes = MAX_OFFICE_ENTRY_BYTES
-): Buffer | null {
-  if (entry.isDir) return Buffer.alloc(0);
-  const slice = locateCompressedSlice(archiveBuf, entry, maxOutputBytes);
-  if (!slice) return null;
-  if (entry.method === 0) {
-    return slice.length > maxOutputBytes ? null : Buffer.from(slice);
-  }
-  if (entry.method === 8) {
-    return zlib.inflateRawSync(slice, { maxOutputLength: maxOutputBytes });
-  }
-  return null;
-}
+
 
 /**
  * 异步解压单个 ZIP 条目（通过 libuv 线程池执行 zlib.inflateRaw，不阻塞 Node 主线程事件循环）。

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Eye,
@@ -9,7 +9,6 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { toast } from "sonner";
 import { RichMessageText } from "@/components/RichMessageText";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -46,14 +45,13 @@ import {
 import { api, formatUnixTime } from "@/lib/api";
 import type { CalendarDateFilter } from "@/lib/calendar";
 import { MSG_TYPE } from "@/lib/constants";
+import { useDebouncedMessageSearch } from "@/lib/useDebouncedMessageSearch";
 import { useDownwardScrollLoad } from "@/lib/useDownwardScrollLoad";
 import {
-  getErrorMessage,
   getMessageSenderName,
   isGroupSession,
   isOfficialSession,
   isScrollNearBottom,
-  mergeUniqueByKey,
 } from "@/lib/utils";
 import type { ChatMessage, ChatSession, SessionDateCount } from "@/types/amicite";
 import { ChatDatePicker } from "@/components/chat/ChatDatePicker";
@@ -98,12 +96,6 @@ export function GlobalSearchDialog({
   const [dateRange, setDateRange] = useState<CalendarDateFilter | null>(initialDateRange);
   const [availableDates, setAvailableDates] = useState<SessionDateCount[]>([]);
   const [loadingDates, setLoadingDates] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [results, setResults] = useState<ChatMessage[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const reqSeqRef = useRef(0);
   const [resultsViewportEl, setResultsViewportEl] = useState<HTMLDivElement | null>(null);
   const [resultsSentinelEl, setResultsSentinelEl] = useState<HTMLDivElement | null>(null);
   const SEARCH_PAGE_SIZE = 50;
@@ -111,6 +103,23 @@ export function GlobalSearchDialog({
   const hasSearchCriteria = Boolean(
     trimmedQuery || category !== "all" || sessFilter !== "all" || dateRange
   );
+  const {
+    results,
+    total,
+    loading,
+    loadingMore,
+    loadMore: loadMoreResults,
+  } = useDebouncedMessageSearch({
+    enabled: Boolean(open && wxid && hasSearchCriteria),
+    wxid,
+    query: trimmedQuery,
+    category: category === "all" ? undefined : category,
+    sess: sessFilter === "all" ? undefined : sessFilter,
+    dateStart: dateRange?.start,
+    dateEnd: dateRange?.end,
+    pageSize: SEARCH_PAGE_SIZE,
+    debounceMs: 150,
+  });
 
   useEffect(() => {
     if (open) {
@@ -145,112 +154,6 @@ export function GlobalSearchDialog({
       active = false;
     };
   }, [open, wxid, sessFilter, hideDatePicker]);
-
-  useEffect(() => {
-    if (!open || !wxid) return;
-    if (!hasSearchCriteria) {
-      reqSeqRef.current += 1;
-      setLoading(false);
-      setLoadingMore(false);
-      setResults([]);
-      setTotal(0);
-      setPage(1);
-      return;
-    }
-    const controller = new AbortController();
-    const seq = ++reqSeqRef.current;
-
-    const t = window.setTimeout(async () => {
-      setLoading(true);
-      setLoadingMore(false);
-      setPage(1);
-      try {
-        const res = await api.searchMessages(wxid, {
-          q: trimmedQuery || undefined,
-          category: category === "all" ? undefined : category,
-          sess: sessFilter === "all" ? undefined : sessFilter,
-          dateStart: dateRange?.start,
-          dateEnd: dateRange?.end,
-          page: 1,
-          size: SEARCH_PAGE_SIZE,
-          signal: controller.signal,
-        });
-        if (reqSeqRef.current === seq) {
-          setResults(res.chats ?? []);
-          setTotal(res.total ?? 0);
-        }
-      } catch {
-        if (!controller.signal.aborted && reqSeqRef.current === seq) {
-          setResults([]);
-          setTotal(0);
-        }
-      } finally {
-        if (reqSeqRef.current === seq) {
-          setLoading(false);
-        }
-      }
-    }, 150);
-
-    return () => {
-      controller.abort();
-      window.clearTimeout(t);
-    };
-  }, [open, wxid, hasSearchCriteria, trimmedQuery, category, sessFilter, dateRange]);
-
-  const loadMoreResults = useCallback(async () => {
-    if (
-      !open ||
-      !wxid ||
-      !hasSearchCriteria ||
-      loading ||
-      loadingMore ||
-      results.length >= total
-    ) {
-      return;
-    }
-    const seq = reqSeqRef.current;
-    const nextPage = page + 1;
-    setLoadingMore(true);
-    try {
-      const res = await api.searchMessages(wxid, {
-        q: trimmedQuery || undefined,
-        category: category === "all" ? undefined : category,
-        sess: sessFilter === "all" ? undefined : sessFilter,
-        dateStart: dateRange?.start,
-        dateEnd: dateRange?.end,
-        page: nextPage,
-        size: SEARCH_PAGE_SIZE,
-      });
-      if (reqSeqRef.current !== seq) return;
-      const more = res.chats ?? [];
-      setResults((prev) =>
-        mergeUniqueByKey(prev, more, (item) => `${item.session_wxid}::${item.id}`)
-      );
-      setTotal(res.total ?? total);
-      setPage(nextPage);
-    } catch (err) {
-      if (reqSeqRef.current === seq) {
-        toast.error(getErrorMessage(err, "加载更多搜索结果失败"));
-      }
-    } finally {
-      if (reqSeqRef.current === seq) {
-        setLoadingMore(false);
-      }
-    }
-  }, [
-    open,
-    wxid,
-    hasSearchCriteria,
-    loading,
-    loadingMore,
-    results.length,
-    total,
-    page,
-    trimmedQuery,
-    category,
-    sessFilter,
-    dateRange,
-  ]);
 
   useDownwardScrollLoad({
     viewportEl: resultsViewportEl,

@@ -4,6 +4,7 @@ import { resolveDeviceNameInfo, type AppConfig } from "../../core/config.js";
 import { appLogStore } from "../../core/logger.js";
 import { sendProblem } from "../../errors/appError.js";
 import { API_CODE } from "../../shared/constants.js";
+import { DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS } from "../../sync/protocolTempCleanup.js";
 import {
   executeDeepTempCacheCleanup,
   inspectStorageTempCache,
@@ -731,6 +732,20 @@ export function createAppRoutes(
 
     "/api/app/storage/temp_cache": async (req, reply) => {
       if (!auth.ensureAdminAccess(req, reply)) return;
+      const q = req.query as Record<string, string | undefined>;
+      const force = q.force === "1" || q.force === "true";
+      const bridgeConfigured = sessionManager.isDriverConfigured();
+      if (bridgeConfigured && (req.method === "POST" || force)) {
+        await sessionManager
+          .syncAccountsWithDriver({ blocking: true, respectRecentDisconnect: true })
+          .catch(() => undefined);
+      }
+      const bridgeReachable =
+        bridgeConfigured && ctx.driver
+          ? await ctx.driver.isAvailable().catch(() => false)
+          : false;
+      const fallbackMinEncryptedAgeMs =
+        bridgeConfigured && !bridgeReachable ? DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS : 0;
       const { activeUploadWxids, activeWxBackupImportWxids, protection } = collectActiveUploadState();
 
       if (req.method === "POST") {
@@ -782,6 +797,7 @@ export function createAppRoutes(
           cleanupImportedDirs,
           activeUploadWxids,
           activeWxBackupImportWxids,
+          minEncryptedAgeMs: fallbackMinEncryptedAgeMs,
         });
         return reply.send({
           code: API_CODE.OK,
@@ -790,8 +806,6 @@ export function createAppRoutes(
         });
       }
 
-      const q = req.query as Record<string, string | undefined>;
-      const force = q.force === "1" || q.force === "true";
       const report = await inspectStorageTempCache({
         cfg,
         store,
@@ -799,6 +813,7 @@ export function createAppRoutes(
         force,
         activeUploadWxids,
         activeWxBackupImportWxids,
+        minEncryptedAgeMs: fallbackMinEncryptedAgeMs,
       });
       return reply.send({
         code: API_CODE.OK,

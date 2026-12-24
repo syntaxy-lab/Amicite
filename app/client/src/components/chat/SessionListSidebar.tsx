@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+
 import {
   FileArchive,
   Loader2,
@@ -39,14 +39,15 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { api, formatDateOnly } from "@/lib/api";
+import { formatDateOnly } from "@/lib/api";
+import { useDebouncedMessageSearch } from "@/lib/useDebouncedMessageSearch";
 import {
   getMessageSenderName,
   isGroupSession,
   isScrollNearBottom,
   isWecomContact,
 } from "@/lib/utils";
-import type { ChatMessage, ChatSession } from "@/types/amicite";
+import type { ChatSession } from "@/types/amicite";
 import type { SessionSortOrder, SessionTypeFilter } from "./chatTypes";
 
 interface SessionListSidebarProps {
@@ -107,53 +108,17 @@ export function SessionListSidebar({
   setSessionsSentinelEl,
 }: SessionListSidebarProps) {
   const trimmedQuery = sessionSearch.trim();
-  const [msgResults, setMsgResults] = useState<ChatMessage[]>([]);
-  const [msgTotal, setMsgTotal] = useState(0);
-  const [searchingMsgs, setSearchingMsgs] = useState(false);
-  const msgReqSeqRef = useRef(0);
-
-  useEffect(() => {
-    if (!accountWxid || !trimmedQuery) {
-      msgReqSeqRef.current += 1;
-      setSearchingMsgs(false);
-      setMsgResults([]);
-      setMsgTotal(0);
-      return;
-    }
-
-    const controller = new AbortController();
-    const seq = ++msgReqSeqRef.current;
-    setSearchingMsgs(true);
-
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await api.searchMessages(accountWxid, {
-          q: trimmedQuery,
-          page: 1,
-          size: 20,
-          signal: controller.signal,
-        });
-        if (msgReqSeqRef.current === seq) {
-          setMsgResults(res.chats ?? []);
-          setMsgTotal(res.total ?? 0);
-        }
-      } catch {
-        if (!controller.signal.aborted && msgReqSeqRef.current === seq) {
-          setMsgResults([]);
-          setMsgTotal(0);
-        }
-      } finally {
-        if (msgReqSeqRef.current === seq) {
-          setSearchingMsgs(false);
-        }
-      }
-    }, 200);
-
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [accountWxid, trimmedQuery]);
+  const {
+    results: msgResults,
+    total: msgTotal,
+    loading: searchingMsgs,
+  } = useDebouncedMessageSearch({
+    enabled: Boolean(accountWxid && trimmedQuery),
+    wxid: accountWxid,
+    query: trimmedQuery,
+    pageSize: 20,
+    debounceMs: 200,
+  });
 
   const showUnifiedMessageSearch = Boolean(accountWxid && trimmedQuery);
   const hasAnyMatches =

@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import { guessMime, MediaServer } from "../src/media/mediaServer.js";
 import {
@@ -13,7 +13,6 @@ import {
   detectWxenPayloadOffsetAsync,
   isWxenBuffer,
   isWxenFileAsync,
-  isWxenFileSync,
 } from "../src/media/wxenFormat.js";
 
 const tempDirs: string[] = [];
@@ -137,7 +136,6 @@ describe("wxen transparent unwrapping and MIME sniffing", () => {
     const filePath = path.join(dir, "sample.jpg");
     const { wrapped, offset } = makeWxenWrapped(jpegJfif);
     fs.writeFileSync(filePath, wrapped);
-    assert.equal(isWxenFileSync(filePath), true);
     assert.equal(await isWxenFileAsync(filePath), true);
     assert.deepEqual(await detectWxenPayloadOffsetAsync(filePath), { offset, mime: "image/jpeg" });
   });

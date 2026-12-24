@@ -5,9 +5,9 @@ export interface RouteDef {
 }
 
 /**
- * 精简统一后的纯本地归档服务 HTTP 路由表（REST 资源化 + RFC 9110 DELETE 语义支持）。
+ * 权威主路由表（遵循 REST 资源化与 IETF RFC 9110 方法语义）。
  */
-export const ROUTES: RouteDef[] = [
+export const PRIMARY_ROUTES: RouteDef[] = [
   // 实时事件推送 (SSE)
   { method: "GET", path: "/api/events/stream", handler: "eventsStreamHandle" },
 
@@ -20,18 +20,14 @@ export const ROUTES: RouteDef[] = [
   { method: "POST", path: "/api/wx/logout", handler: "wxLogoutHandle" },
   { method: "POST", path: "/api/wx/disconnect", handler: "wxDisconnectHandle" },
   { method: "DELETE", path: "/api/wx/del", handler: "wxDelHandle" },
-  { method: "POST", path: "/api/wx/del", handler: "wxDelHandle" },
 
   // 统一备份资源：GET 查询状态/可选会话/历史，POST 执行或取消 (action)
   { method: "GET", path: "/api/wx/backup", handler: "backupQueryHandle" },
   { method: "POST", path: "/api/wx/backup", handler: "backupActionHandle" },
-  { method: "GET", path: "/api/wx/backup_status", handler: "backupQueryHandle" },
 
   // 统一传回手机资源：GET 查询状态/就绪度/可选会话，POST 启动或取消 (action)
   { method: "GET", path: "/api/wx/restore", handler: "restoreQueryHandle" },
   { method: "POST", path: "/api/wx/restore", handler: "restoreActionHandle" },
-  { method: "GET", path: "/api/wx/restore_status", handler: "restoreQueryHandle" },
-  { method: "GET", path: "/api/wx/restore_readiness", handler: "restoreQueryHandle" },
 
   // 跨设备迁移包与微备份目录导入导出
   { method: "GET", path: "/api/backup/export_package", handler: "backupExportPackageHandle" },
@@ -43,14 +39,12 @@ export const ROUTES: RouteDef[] = [
   // 统一账号访问口令：GET 查询/校验，POST 校验/修改/关闭
   { method: "GET", path: "/api/pwd", handler: "pwdHandle" },
   { method: "POST", path: "/api/pwd", handler: "pwdHandle" },
-  { method: "GET", path: "/api/pwd/valid", handler: "pwdHandle" },
 
   // 会话、消息、通讯录、多媒体与统一导出
   { method: "GET", path: "/api/msg/friend_list", handler: "friendListHandle" },
   { method: "GET", path: "/api/msg/sess_list", handler: "sessListHandle" },
   { method: "GET", path: "/api/msg/sess_chat", handler: "msgChatHandle" },
   { method: "DELETE", path: "/api/msg/delete", handler: "msgDeleteHandle" },
-  { method: "POST", path: "/api/msg/delete", handler: "msgDeleteHandle" },
   { method: "GET", path: "/api/msg/search", handler: "searchHandle" },
   { method: "GET", path: "/api/msg/export", handler: "exportChatHandle" },
   { method: "POST", path: "/api/msg/export", handler: "exportChatHandle" },
@@ -79,7 +73,6 @@ export const ROUTES: RouteDef[] = [
   { method: "GET", path: "/api/app/health", handler: "appHealthHandle" },
   { method: "GET", path: "/api/app/logs", handler: "appLogsHandle" },
   { method: "DELETE", path: "/api/app/logs", handler: "appLogsHandle" },
-  { method: "POST", path: "/api/app/logs", handler: "appLogsHandle" },
   { method: "GET", path: "/api/app/folders", handler: "foldersHandle" },
   { method: "POST", path: "/api/app/folders", handler: "foldersHandle" },
   { method: "GET", path: "/api/app/storage_path", handler: "storagePathHandle" },
@@ -94,3 +87,18 @@ export const ROUTES: RouteDef[] = [
   { method: "GET", path: "/index", handler: "indexHandle" },
   { method: "GET", path: "/*", handler: "func1" },
 ];
+
+/**
+ * @deprecated 历史兼容路由别名表（仅保留向后兼容，新客户端与测试应优先调用 `PRIMARY_ROUTES`）。
+ */
+export const LEGACY_COMPAT_ROUTES: RouteDef[] = [
+  { method: "POST", path: "/api/wx/del", handler: "wxDelHandle" },
+  { method: "GET", path: "/api/wx/backup_status", handler: "backupQueryHandle" },
+  { method: "GET", path: "/api/wx/restore_status", handler: "restoreQueryHandle" },
+  { method: "GET", path: "/api/wx/restore_readiness", handler: "restoreQueryHandle" },
+  { method: "GET", path: "/api/pwd/valid", handler: "pwdHandle" },
+  { method: "POST", path: "/api/msg/delete", handler: "msgDeleteHandle" },
+  { method: "POST", path: "/api/app/logs", handler: "appLogsHandle" },
+];
+
+export const ROUTES: RouteDef[] = [...PRIMARY_ROUTES, ...LEGACY_COMPAT_ROUTES];

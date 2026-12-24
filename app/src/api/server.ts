@@ -434,7 +434,7 @@ export async function buildServer(
         }
         const parts = decoded.split("/").filter(Boolean);
         const candidate = parts[0] === "WeChatFiles" ? (parts[1] ?? "") : (parts[0] ?? "");
-        const resolvedCandidate = store.resolveCanonicalWxid(candidate);
+        const resolvedCandidate = store.resolveAccountIdentity(candidate);
         if (resolvedCandidate && store.hasPassword(resolvedCandidate)) {
           scopedWxid = resolvedCandidate;
         } else if (candidate && store.hasPassword(candidate)) {

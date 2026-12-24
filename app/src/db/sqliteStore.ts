@@ -6,10 +6,8 @@ import { readCookieSecretEnv } from "../core/config.js";
 import { SQLITE_BUSY_TIMEOUT_MS } from "../shared/constants.js";
 import { AccountDb, isSqliteBusyError } from "./accountDb.js";
 import {
-  hashPassword,
   hashPasswordAsync,
   safeAccountDbRelativePath,
-  verifyPasswordHash,
   verifyPasswordHashAsync,
   withTransaction,
 } from "./helpers.js";
@@ -21,6 +19,7 @@ import {
   type MetaAccountReconcileContext,
   mergeAccountIntoImpl,
   reconcileDuplicateAccountsByAliasImpl,
+  resolveAccountIdentityImpl,
   resolveCanonicalWxidImpl,
   upsertAccountProfileImpl,
 } from "./metaAccountReconciler.js";
@@ -28,7 +27,6 @@ import {
   getHealthStatsImpl,
   type MetaStorageContext,
   migrateAccountStorageAsyncImpl,
-  migrateAccountStorageImpl,
   syncOrphanAccountDbsImpl,
 } from "./metaStorageOps.js";
 import type { DbHealthInfo, User } from "./types.js";
@@ -51,6 +49,7 @@ export class SqliteStore {
   private readonly migratingAccounts = new Set<string>();
   private readonly migratingDbAccounts = new Set<string>();
   private readonly maxOpenAccounts: number;
+  private lastOrphanSyncAt = 0;
 
   private constructor(dataDir: string, maxOpenAccounts = DEFAULT_MAX_OPEN_ACCOUNTS) {
     this.dataDir = path.resolve(dataDir);
@@ -174,7 +173,7 @@ export class SqliteStore {
 
   getAccountStorageDir(wxid: string): string {
     const userScoped = wxid ? this.getKV(`user_path:${wxid}`).trim() : "";
-    const legacyBackup = wxid ? this.getKV(`backup_path:${wxid}`).trim() : "";
+    const legacyBackup = wxid && !userScoped ? this.getKV(`backup_path:${wxid}`).trim() : "";
     const globalPath = this.getKV("backup_path").trim();
     const raw = userScoped || legacyBackup || globalPath;
     return raw ? path.resolve(raw) : "";
@@ -236,27 +235,6 @@ export class SqliteStore {
     return this.resolveDbLocationForDir(wxid, this.getAccountStorageDir(wxid)).absPath;
   }
 
-  migrateAccountStorage(
-    wxid: string,
-    rawNextDir: string,
-    defaultMediaCacheDir?: string
-  ): { path: string; dbPath: string; mediaCacheDir: string; migrated: boolean } {
-    if (this.migratingAccounts.has(wxid)) {
-      throw new Error("账号存储目录正在迁移中，请稍后再试");
-    }
-    this.migratingAccounts.add(wxid);
-    try {
-      return migrateAccountStorageImpl(
-        this.getStorageCtx(),
-        wxid,
-        rawNextDir,
-        defaultMediaCacheDir
-      );
-    } finally {
-      this.migratingAccounts.delete(wxid);
-    }
-  }
-
   async migrateAccountStorageAsync(
     wxid: string,
     rawNextDir: string,
@@ -312,6 +290,35 @@ export class SqliteStore {
     handle.lastUsedAt = Date.now();
   }
 
+  private readStarsIndexByAccount(wxid: string): Record<string, string[]> {
+    const rows = this.metaStmt(
+      "SELECT sess_wxid, msg_id FROM stars_index WHERE account_wxid = ?"
+    ).all(wxid) as Array<{ sess_wxid: string; msg_id: string }>;
+    const grouped: Record<string, string[]> = {};
+    for (const r of rows) {
+      (grouped[r.sess_wxid] ??= []).push(r.msg_id);
+    }
+    return grouped;
+  }
+
+  private syncStarsIndexFromAccountDb(wxid: string, accDb: AccountDb): void {
+    if (!wxid) return;
+    const grouped = accDb.getAllStarredBySession();
+    const deleteAll = this.metaStmt("DELETE FROM stars_index WHERE account_wxid = ?");
+    const insertOne = this.metaStmt(
+      "INSERT OR IGNORE INTO stars_index (account_wxid, sess_wxid, msg_id) VALUES (?, ?, ?)"
+    );
+    withTransaction(this.metaDb, () => {
+      deleteAll.run(wxid);
+      for (const [sessWxid, msgIds] of Object.entries(grouped)) {
+        if (!sessWxid) continue;
+        for (const msgId of msgIds) {
+          if (msgId) insertOne.run(wxid, sessWxid, msgId);
+        }
+      }
+    });
+  }
+
   private openNewAccountHandle(wxid: string, dbPath: string): AccountDb {
     if (this.accountPool.size >= this.maxOpenAccounts) {
       const oldestKey = this.accountPool.keys().next().value as string | undefined;
@@ -322,6 +329,7 @@ export class SqliteStore {
       }
     }
     const accDb = new AccountDb(dbPath);
+    this.accountPool.set(wxid, accDb);
     const profile = this.getUser(wxid);
     if (profile) {
       accDb.setMetaEntries({
@@ -333,8 +341,8 @@ export class SqliteStore {
     } else {
       accDb.setMetaEntries({ account_wxid: wxid });
     }
-    accDb.reconcileStarsWithIndex(this.getAllStarredByAccount(wxid));
-    this.accountPool.set(wxid, accDb);
+    accDb.reconcileStarsWithIndex(this.readStarsIndexByAccount(wxid));
+    this.syncStarsIndexFromAccountDb(wxid, accDb);
     return accDb;
   }
 
@@ -366,15 +374,6 @@ export class SqliteStore {
     return Boolean(row);
   }
 
-  verifyPassword(wxid: string, password: string): boolean {
-    if (!this.hasPassword(wxid)) return true;
-    const row = this.metaStmt("SELECT pwd_hash FROM account_passwords WHERE wxid = ?").get(wxid) as
-      | { pwd_hash: string }
-      | undefined;
-    if (!row) return true;
-    return verifyPasswordHash(password, row.pwd_hash);
-  }
-
   async verifyPasswordAsync(wxid: string, password: string): Promise<boolean> {
     if (!this.hasPassword(wxid)) return true;
     const row = this.metaStmt("SELECT pwd_hash FROM account_passwords WHERE wxid = ?").get(wxid) as
@@ -382,20 +381,6 @@ export class SqliteStore {
       | undefined;
     if (!row) return true;
     return verifyPasswordHashAsync(password, row.pwd_hash);
-  }
-
-  setPassword(wxid: string, oldPassword: string, newPassword: string): void {
-    if (!wxid) return;
-    if (this.hasPassword(wxid) && !this.verifyPassword(wxid, oldPassword)) {
-      throw new OldPasswordError();
-    }
-    if (newPassword === "") {
-      this.metaStmt("DELETE FROM account_passwords WHERE wxid = ?").run(wxid);
-    } else {
-      this.metaStmt(
-        "INSERT OR REPLACE INTO account_passwords (wxid, pwd_hash, updated_at) VALUES (?, ?, ?)"
-      ).run(wxid, hashPassword(newPassword), Math.floor(Date.now() / 1000));
-    }
   }
 
   async setPasswordAsync(wxid: string, oldPassword: string, newPassword: string): Promise<void> {
@@ -431,7 +416,13 @@ export class SqliteStore {
     );
   }
 
-  syncOrphanAccountDbs(): void {
+  syncOrphanAccountDbs(opts?: { minIntervalMs?: number }): void {
+    const minIntervalMs = Math.max(0, opts?.minIntervalMs ?? 0);
+    const now = Date.now();
+    if (minIntervalMs > 0 && this.lastOrphanSyncAt > 0 && now - this.lastOrphanSyncAt < minIntervalMs) {
+      return;
+    }
+    this.lastOrphanSyncAt = now;
     syncOrphanAccountDbsImpl({
       dataDir: this.dataDir,
       metaStmt: (sql) => this.metaStmt(sql),
@@ -440,7 +431,6 @@ export class SqliteStore {
   }
 
   listUsers(): User[] {
-    this.syncOrphanAccountDbs();
     const rows = this.metaStmt(
       "SELECT wxid, nickname, alias, head, status, created_at FROM accounts ORDER BY created_at ASC"
     ).all() as Array<{
@@ -463,6 +453,14 @@ export class SqliteStore {
 
   resolveCanonicalWxid(wxid: string): string {
     return resolveCanonicalWxidImpl(this.getReconcileCtx(), wxid);
+  }
+
+  resolveAccountIdentity(
+    idOrDirName: string,
+    aliasHint?: string,
+    opts?: { linkOrMerge?: boolean }
+  ): string {
+    return resolveAccountIdentityImpl(this.getReconcileCtx(), idOrDirName, aliasHint, opts);
   }
 
   getRemoteAliasesForCanonical(canonicalWxid: string): string[] {
@@ -530,14 +528,19 @@ export class SqliteStore {
     });
 
     const accDb = this.findAccountDb(wxid);
-    accDb?.restoreStarsBatch(stars);
+    if (accDb) {
+      accDb.restoreStarsBatch(stars);
+      this.syncStarsIndexFromAccountDb(wxid, accDb);
+    }
   }
 
   reconcileAccountStars(wxid: string): number {
     if (!wxid) return 0;
     const accDb = this.findAccountDb(wxid);
     if (!accDb) return 0;
-    return accDb.reconcileStarsWithIndex(this.getAllStarredByAccount(wxid));
+    const added = accDb.reconcileStarsWithIndex(this.readStarsIndexByAccount(wxid));
+    this.syncStarsIndexFromAccountDb(wxid, accDb);
+    return added;
   }
 
   setUserStatus(wxid: string, status: number): boolean {
@@ -592,6 +595,10 @@ export class SqliteStore {
   }
 
   getStarredCountsByAccount(wxid: string): Map<string, number> {
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      return db.getStarredCountsBySession();
+    }
     const rows = this.metaStmt(
       "SELECT sess_wxid, COUNT(*) AS cnt FROM stars_index WHERE account_wxid = ? GROUP BY sess_wxid"
     ).all(wxid) as Array<{ sess_wxid: string; cnt: number }>;
@@ -603,17 +610,18 @@ export class SqliteStore {
   }
 
   getAllStarredByAccount(wxid: string): Record<string, string[]> {
-    const rows = this.metaStmt(
-      "SELECT sess_wxid, msg_id FROM stars_index WHERE account_wxid = ?"
-    ).all(wxid) as Array<{ sess_wxid: string; msg_id: string }>;
-    const grouped: Record<string, string[]> = {};
-    for (const r of rows) {
-      (grouped[r.sess_wxid] ??= []).push(r.msg_id);
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      return db.getAllStarredBySession();
     }
-    return grouped;
+    return this.readStarsIndexByAccount(wxid);
   }
 
   getStarredSet(wxid: string, sessWxid: string): Set<string> {
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      return db.getStarredSet(sessWxid);
+    }
     const rows = this.metaStmt(
       "SELECT msg_id FROM stars_index WHERE account_wxid = ? AND sess_wxid = ?"
     ).all(wxid, sessWxid) as Array<{ msg_id: string }>;
@@ -621,26 +629,33 @@ export class SqliteStore {
   }
 
   toggleStar(wxid: string, sessWxid: string, msgId: string): boolean {
+    const db = this.findAccountDb(wxid);
+    if (db) {
+      const starred = db.toggleMessageStar(sessWxid, msgId);
+      if (starred) {
+        this.metaStmt(
+          "INSERT OR IGNORE INTO stars_index (account_wxid, sess_wxid, msg_id) VALUES (?, ?, ?)"
+        ).run(wxid, sessWxid, msgId);
+      } else {
+        this.metaStmt(
+          "DELETE FROM stars_index WHERE account_wxid = ? AND sess_wxid = ? AND msg_id = ?"
+        ).run(wxid, sessWxid, msgId);
+      }
+      return starred;
+    }
     const exists = this.metaStmt(
       "SELECT 1 FROM stars_index WHERE account_wxid = ? AND sess_wxid = ? AND msg_id = ?"
     ).get(wxid, sessWxid, msgId);
-    let starred = false;
     if (exists) {
       this.metaStmt(
         "DELETE FROM stars_index WHERE account_wxid = ? AND sess_wxid = ? AND msg_id = ?"
       ).run(wxid, sessWxid, msgId);
-      starred = false;
-    } else {
-      this.metaStmt(
-        "INSERT OR IGNORE INTO stars_index (account_wxid, sess_wxid, msg_id) VALUES (?, ?, ?)"
-      ).run(wxid, sessWxid, msgId);
-      starred = true;
+      return false;
     }
-    const db = this.findAccountDb(wxid);
-    if (db) {
-      db.setMessageStarred(sessWxid, msgId, starred);
-    }
-    return starred;
+    this.metaStmt(
+      "INSERT OR IGNORE INTO stars_index (account_wxid, sess_wxid, msg_id) VALUES (?, ?, ?)"
+    ).run(wxid, sessWxid, msgId);
+    return true;
   }
 
   removeStar(wxid: string, sessWxid: string, msgId: string): void {

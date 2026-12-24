@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
 import type { AccountDb } from "./accountDb.js";
+import { inferAccountProfileFromDb } from "./accountDbInspector.js";
 import { safeAccountDbRelativePath } from "./helpers.js";
 import type { DbHealthInfo, User } from "./types.js";
 
@@ -126,166 +127,7 @@ function collectUniqueMediaHashes(refUrls: string[]): string[] {
   );
 }
 
-export function migrateAccountStorageImpl(
-  ctx: MetaStorageContext,
-  wxid: string,
-  rawNextDir: string,
-  defaultMediaCacheDir?: string
-): { path: string; dbPath: string; mediaCacheDir: string; migrated: boolean } {
-  const resolvedDir = validateTargetDirPath(ctx, rawNextDir);
-  if (resolvedDir) {
-    if (fs.existsSync(resolvedDir)) {
-      const st = fs.statSync(resolvedDir);
-      if (!st.isDirectory()) {
-        throw new Error("目标路径已存在且不是目录");
-      }
-    } else {
-      fs.mkdirSync(resolvedDir, { recursive: true });
-    }
-    fs.accessSync(resolvedDir, fs.constants.W_OK);
-  }
 
-  const {
-    oldCustomDir,
-    oldDbPath,
-    oldMediaCacheDir,
-    oldDb,
-    uniqueRefUrls,
-    nextDbPath,
-    storedDbFile,
-    oldMediaBase,
-    nextMediaBase,
-  } = prepareStorageMigrationPlan(ctx, wxid, resolvedDir, defaultMediaCacheDir);
-
-  let movedDb = false;
-  ctx.beginDbMove?.(wxid);
-  try {
-    if (path.resolve(oldDbPath) !== path.resolve(nextDbPath)) {
-      if (oldDb) {
-        oldDb.checkpointWal("TRUNCATE");
-      }
-      ctx.closeAccountDbHandle(wxid);
-
-      if (fs.existsSync(oldDbPath)) {
-        fs.mkdirSync(path.dirname(nextDbPath), { recursive: true });
-        if (!fs.existsSync(nextDbPath)) {
-          moveFileCrossDevice(oldDbPath, nextDbPath);
-          movedDb = true;
-        }
-        for (const suffix of ["-wal", "-shm"]) {
-          const oldSide = `${oldDbPath}${suffix}`;
-          if (fs.existsSync(oldSide)) {
-            try {
-              fs.unlinkSync(oldSide);
-            } catch {
-              // ignore stale wal/shm cleanup
-            }
-          }
-        }
-      }
-    }
-
-    ctx.metaStmt("UPDATE accounts SET db_file = ? WHERE wxid = ?").run(storedDbFile, wxid);
-    ctx.setKV(`user_path:${wxid}`, resolvedDir);
-    ctx.setKV(`backup_path:${wxid}`, resolvedDir);
-  } finally {
-    ctx.endDbMove?.(wxid);
-  }
-
-  const nextMediaCacheDir = ctx.getAccountMediaCacheDir(wxid, defaultMediaCacheDir);
-  const moveOldMediaCache =
-    Boolean(oldCustomDir) &&
-    (!defaultMediaCacheDir || path.resolve(oldMediaCacheDir) !== path.resolve(defaultMediaCacheDir));
-  if (
-    oldMediaCacheDir &&
-    nextMediaCacheDir &&
-    path.resolve(oldMediaCacheDir) !== path.resolve(nextMediaCacheDir) &&
-    uniqueRefUrls.length > 0 &&
-    fs.existsSync(oldMediaCacheDir)
-  ) {
-    fs.mkdirSync(nextMediaCacheDir, { recursive: true });
-    for (const hash of collectUniqueMediaHashes(uniqueRefUrls)) {
-      for (const ext of [".bin", ".json"]) {
-        const src = path.join(oldMediaCacheDir, `${hash}${ext}`);
-        const dst = path.join(nextMediaCacheDir, `${hash}${ext}`);
-        if (!fs.existsSync(src)) continue;
-        try {
-          if (!fs.existsSync(dst)) {
-            if (moveOldMediaCache) {
-              moveFileCrossDevice(src, dst);
-            } else {
-              fs.copyFileSync(src, dst);
-            }
-          } else if (moveOldMediaCache) {
-            const srcStat = fs.statSync(src);
-            const dstStat = fs.statSync(dst);
-            if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
-              fs.unlinkSync(src);
-            }
-          }
-        } catch {
-          // ignore individual media cache migrate failure
-        }
-      }
-    }
-  }
-
-  if (oldMediaBase !== nextMediaBase && uniqueRefUrls.length > 0) {
-    for (const rawUrl of uniqueRefUrls) {
-      const pair = resolveWeChatMediaMovePair(rawUrl, oldMediaBase, nextMediaBase);
-      if (!pair || !fs.existsSync(pair.src)) continue;
-      try {
-        if (!fs.existsSync(pair.dst)) {
-          fs.mkdirSync(path.dirname(pair.dst), { recursive: true });
-          moveFileCrossDevice(pair.src, pair.dst);
-        } else {
-          const srcStat = fs.statSync(pair.src);
-          const dstStat = fs.statSync(pair.dst);
-          if (srcStat.isFile() && dstStat.isFile() && srcStat.size === dstStat.size) {
-            fs.unlinkSync(pair.src);
-          }
-        }
-      } catch {
-        // ignore attachment move failure
-      }
-    }
-
-    const oldWeChatFilesRoot = path.join(oldMediaBase, "WeChatFiles");
-    const pruneEmptyDirs = (dirPath: string): void => {
-      if (path.resolve(dirPath) === oldMediaBase) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dirPath, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          pruneEmptyDirs(path.join(dirPath, entry.name));
-        }
-      }
-      try {
-        if (fs.readdirSync(dirPath).length === 0) {
-          fs.rmdirSync(dirPath);
-        }
-      } catch {
-        // ignore prune failure
-      }
-    };
-    if (fs.existsSync(oldWeChatFilesRoot)) {
-      pruneEmptyDirs(oldWeChatFilesRoot);
-    }
-  }
-
-  updateMediaRootAfterMigration(ctx, wxid, oldMediaBase, nextMediaBase);
-
-  return {
-    path: resolvedDir,
-    dbPath: nextDbPath,
-    mediaCacheDir: nextMediaCacheDir,
-    migrated: movedDb,
-  };
-}
 
 async function moveFileCrossDeviceAsync(src: string, dst: string): Promise<void> {
   try {
@@ -413,7 +255,7 @@ export async function migrateAccountStorageAsyncImpl(
 
     ctx.metaStmt("UPDATE accounts SET db_file = ? WHERE wxid = ?").run(storedDbFile, wxid);
     ctx.setKV(`user_path:${wxid}`, resolvedDir);
-    ctx.setKV(`backup_path:${wxid}`, resolvedDir);
+    ctx.metaStmt("DELETE FROM kv WHERE k = ?").run(`backup_path:${wxid}`);
   } finally {
     ctx.endDbMove?.(wxid);
   }
@@ -538,85 +380,28 @@ export function syncOrphanAccountDbsImpl(
     }
     if (ctx.ignoredOrphanFiles.get(absPath) === fileMtimeMs) continue;
     try {
-      const probe = new DatabaseSync(absPath, { readOnly: true });
-      try {
-        const tableRows = probe
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all() as Array<{ name: string }>;
-        const tables = new Set(tableRows.map((r) => r.name));
-        if (!tables.has("sessions") || !tables.has("messages")) {
-          ctx.ignoredOrphanFiles.set(absPath, fileMtimeMs);
-          continue;
-        }
-
-        const meta = new Map<string, string>();
-        if (tables.has("account_meta")) {
-          for (const r of probe.prepare("SELECT k, v FROM account_meta").all() as Array<{
-            k: string;
-            v: string;
-          }>) {
-            meta.set(r.k, r.v);
-          }
-        }
-        let wxid = (meta.get("account_wxid") || meta.get("wxid") || "").trim();
-        if (!wxid) {
-          const guess = probe
-            .prepare(`
-              SELECT sub.speak AS wxid, COUNT(*) AS cnt
-              FROM (
-                SELECT m.speak
-                FROM messages m
-                INNER JOIN sessions s ON s.wxid = m.sess_wxid
-                WHERE s.isgroup = 0 AND m.speak != '' AND m.speak != 'system' AND m.speak != m.sess_wxid
-                LIMIT 2000
-              ) sub
-              GROUP BY sub.speak
-              ORDER BY cnt DESC
-              LIMIT 1
-            `)
-            .get() as { wxid?: string } | undefined;
-          wxid = (guess?.wxid || "").trim();
-        }
-        if (!wxid) {
-          ctx.ignoredOrphanFiles.set(absPath, fileMtimeMs);
-          continue;
-        }
-
-        const stats = probe
-          .prepare(
-            "SELECT MAX(last_msg_time) AS max_t, COALESCE(SUM(size_bytes), 0) AS total_sz FROM sessions"
-          )
-          .get() as { max_t: number | null; total_sz: number };
-        const nickname = (meta.get("account_nickname") || "").trim() || wxid;
-        const alias = (meta.get("account_alias") || "").trim();
-        const head = (meta.get("account_head") || "").trim();
-        const lastTime = Number(meta.get("last_time") || stats.max_t || 0) || 0;
-        const lastSize = Number(meta.get("last_size") || stats.total_sz || 0) || 0;
-
-        const expectedRel = safeAccountDbRelativePath(wxid);
-        const expectedAbs = path.resolve(ctx.dataDir, expectedRel);
-        if (absPath !== expectedAbs && !fs.existsSync(expectedAbs)) {
-          fs.renameSync(absPath, expectedAbs);
-        }
-
-        ctx.metaStmt(`
-          INSERT OR IGNORE INTO accounts (wxid, nickname, alias, head, status, last_backup_time, last_backup_size, db_file, created_at)
-          VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
-        `).run(
-          wxid,
-          nickname,
-          alias,
-          head,
-          lastTime,
-          lastSize,
-          fs.existsSync(expectedAbs) ? expectedRel : path.relative(ctx.dataDir, absPath),
-          new Date().toISOString()
-        );
-        ctx.ignoredOrphanFiles.delete(absPath);
-        knownFiles.add(absPath);
-      } finally {
-        probe.close();
+      const inferred = inferAccountProfileFromDb(absPath, { runQuickCheck: false });
+      const expectedRel = safeAccountDbRelativePath(inferred.wxid);
+      const expectedAbs = path.resolve(ctx.dataDir, expectedRel);
+      if (absPath !== expectedAbs && !fs.existsSync(expectedAbs)) {
+        fs.renameSync(absPath, expectedAbs);
       }
+
+      ctx.metaStmt(`
+        INSERT OR IGNORE INTO accounts (wxid, nickname, alias, head, status, last_backup_time, last_backup_size, db_file, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+      `).run(
+        inferred.wxid,
+        inferred.nickname,
+        inferred.alias,
+        inferred.head,
+        inferred.lastBackupTime,
+        inferred.lastBackupSize,
+        fs.existsSync(expectedAbs) ? expectedRel : path.relative(ctx.dataDir, absPath),
+        new Date().toISOString()
+      );
+      ctx.ignoredOrphanFiles.delete(absPath);
+      knownFiles.add(absPath);
     } catch {
       ctx.ignoredOrphanFiles.set(absPath, fileMtimeMs);
     }

@@ -222,11 +222,17 @@ export class SelfUpdateManager {
 
     const localVcsRef = env.vcsRef || "dev";
     const localBuildDate = env.buildDate || selfInfo?.image?.Created || "unknown";
+    const publicKeyPem = (this.options.bundlePublicKeyPem ?? env.updatePublicKeyPem).trim();
+    const allowBundle = Boolean(
+      this.options.allowBundleUpdate ?? (env.allowBundleUpdate || Boolean(publicKeyPem))
+    );
 
     const updateMethod: UpdateCheckResult["update_method"] = resolveUpdateMethod({
       hasSelfContainer: Boolean(selfInfo),
       hasWatchtower: Boolean(watchtowerUrl),
+      allowBundle,
     });
+    const supported = updateMethod !== "none";
 
     let remote: UpdateCheckResult["remote"] = null;
     let hasUpdate = false;
@@ -276,9 +282,9 @@ export class SelfUpdateManager {
     }
 
     return {
-      supported: true,
+      supported,
       update_method: updateMethod,
-      unsupported_reason: undefined,
+      unsupported_reason: supported ? undefined : UNSUPPORTED_SELF_UPDATE_REASON,
       auth_required: authRequired,
       has_saved_auth: hasSavedAuth,
       current: {
@@ -295,6 +301,14 @@ export class SelfUpdateManager {
       ...(resolvedRegistry ? { resolved_registry: resolvedRegistry } : {}),
       ...(typeof registryLatencyMs === "number" ? { registry_latency_ms: registryLatencyMs } : {}),
     };
+  }
+
+  private isBundleUpdateAllowed(): boolean {
+    const env = readUpdateRuntimeEnv();
+    const publicKeyPem = (this.options.bundlePublicKeyPem ?? env.updatePublicKeyPem).trim();
+    return Boolean(
+      this.options.allowBundleUpdate ?? (env.allowBundleUpdate || Boolean(publicKeyPem))
+    );
   }
 
   async startUpdate(): Promise<{
@@ -321,6 +335,27 @@ export class SelfUpdateManager {
           state: this.getStatus(),
         };
       }
+    }
+
+    const watchtowerUrl = this.getWatchtowerUrl();
+    const selfInfo = await this.resolveSelfContainer();
+    const method = resolveUpdateMethod({
+      hasSelfContainer: Boolean(selfInfo),
+      hasWatchtower: Boolean(watchtowerUrl),
+      allowBundle: this.isBundleUpdateAllowed(),
+    });
+    if (method === "none") {
+      this.setState({
+        phase: "error",
+        progress: 0,
+        message: "当前环境未启用页面内直接升级",
+        error: UNSUPPORTED_SELF_UPDATE_REASON,
+      });
+      return {
+        started: false,
+        reason: UNSUPPORTED_SELF_UPDATE_REASON,
+        state: this.getStatus(),
+      };
     }
 
     const runId = ++this.activeRunId;
@@ -389,6 +424,7 @@ export class SelfUpdateManager {
     const method = resolveUpdateMethod({
       hasSelfContainer: Boolean(selfInfo),
       hasWatchtower: Boolean(watchtowerUrl),
+      allowBundle: this.isBundleUpdateAllowed(),
     });
 
     if (method === "docker_socket" && selfInfo) {
@@ -399,7 +435,11 @@ export class SelfUpdateManager {
       await this.runWatchtowerUpdate(watchtowerUrl, runId, signal);
       return;
     }
-    await this.runBundleUpdate(undefined, runId, signal);
+    if (method === "bundle") {
+      await this.runBundleUpdate(undefined, runId, signal);
+      return;
+    }
+    throw new Error(UNSUPPORTED_SELF_UPDATE_REASON);
   }
 
   private async runBundleUpdate(
@@ -796,7 +836,10 @@ export class SelfUpdateManager {
             }
             const retryMsg =
               retryErr instanceof Error ? retryErr.message : String(retryErr);
-            if (shouldFallbackToBundleOnPullError(retryMsg, candidateParsed.scheme, isFinalCandidate)) {
+            if (
+              this.isBundleUpdateAllowed() &&
+              shouldFallbackToBundleOnPullError(retryMsg, candidateParsed.scheme, isFinalCandidate)
+            ) {
               this.setRunState(runId, signal, {
                 phase: "pulling",
                 progress: 15,
@@ -808,7 +851,10 @@ export class SelfUpdateManager {
             }
             lastPullErr = retryErr;
           }
-        } else if (shouldFallbackToBundleOnPullError(msg, candidateParsed.scheme, isFinalCandidate)) {
+        } else if (
+          this.isBundleUpdateAllowed() &&
+          shouldFallbackToBundleOnPullError(msg, candidateParsed.scheme, isFinalCandidate)
+        ) {
           this.setRunState(runId, signal, {
             phase: "pulling",
             progress: 15,

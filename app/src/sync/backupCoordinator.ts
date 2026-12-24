@@ -465,11 +465,7 @@ export class BackupCoordinator {
         onlyAccountNames,
         ignoreXbMtime: Boolean(options?.wxid) || context === "completed_sync",
         isAccountSafeToClean: async (accountDirName, accountDirPath) => {
-          const resolvedByWxid = this.store.resolveCanonicalWxid(accountDirName);
-          const canonicalWxid =
-            resolvedByWxid !== accountDirName || this.store.getUser(resolvedByWxid)
-              ? resolvedByWxid
-              : this.store.findCanonicalByAlias(accountDirName)?.wxid || resolvedByWxid;
+          const canonicalWxid = this.store.resolveAccountIdentity(accountDirName);
           const idCandidates =
             canonicalWxid && canonicalWxid !== accountDirName
               ? [canonicalWxid, accountDirName]

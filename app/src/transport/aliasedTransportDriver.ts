@@ -44,21 +44,9 @@ export function createAliasedTransportDriver(
     const cleanRemote = (remoteWxid || "").trim();
     if (!cleanRemote) return "";
 
-    let canonical = store.resolveCanonicalWxid(cleanRemote);
-    const cleanAlias = (alias || "").trim();
-
-    if (canonical === cleanRemote && cleanAlias) {
-      const matched = store.findCanonicalByAlias(cleanAlias);
-      if (matched && matched.wxid !== cleanRemote) {
-        if (store.getUser(cleanRemote)) {
-          store.mergeAccountInto(cleanRemote, matched.wxid);
-        } else {
-          store.linkAccountAlias(cleanRemote, matched.wxid, cleanAlias);
-        }
-        canonical = matched.wxid;
-      }
-    }
-
+    const canonical = store.resolveAccountIdentity(cleanRemote, alias ?? "", {
+      linkOrMerge: true,
+    });
     recordRemoteMapping(canonical, cleanRemote, isOnline);
     return canonical;
   };

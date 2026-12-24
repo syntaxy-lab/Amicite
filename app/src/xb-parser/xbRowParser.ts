@@ -6,7 +6,9 @@ import {
 } from "../domain/messagePrimitives.js";
 import { MSG_TYPE } from "../shared/constants.js";
 import {
+  DEFAULT_XB_XOR_KEY,
   decodeWxBackupHex,
+  detectXbXorKey,
   normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,
   toSafeNumber,
@@ -172,16 +174,18 @@ export function extractWxBackupEmojiInfo(
 
 export function buildXbEmojiMd5Map(
   xbDb: DatabaseSync,
-  accountWxid?: string
+  accountWxid?: string,
+  xorKey?: number
 ): Map<string, string> {
   const map = new Map<string, string>();
   try {
+    const effectiveXorKey = xorKey ?? detectXbXorKey(xbDb);
     const rows = xbDb
       .prepare("SELECT content, xml FROM wx_chat WHERE msg_type = 47")
       .all() as Array<{ content?: string; xml?: string }>;
     for (const r of rows) {
-      const decContent = decodeWxBackupHex(r.content);
-      const decXml = decodeWxBackupHex(r.xml);
+      const decContent = decodeWxBackupHex(r.content, effectiveXorKey);
+      const decXml = decodeWxBackupHex(r.xml, effectiveXorKey);
       const { md5, cdnUrl } = extractWxBackupEmojiInfo(decContent, decXml, accountWxid);
       if (md5 && cdnUrl && !map.has(md5)) {
         map.set(md5, cdnUrl);
@@ -202,7 +206,8 @@ export function parseWxBackupChatRow(
   friendsMap: Map<string, WxBackupFriendRecord>,
   groupMembersMap: Map<string, Map<string, WxBackupGroupMemberRecord>>,
   sourceSelfWxid?: string,
-  emojiMd5CdnMap?: Map<string, string>
+  emojiMd5CdnMap?: Map<string, string>,
+  xorKey = DEFAULT_XB_XOR_KEY
 ): StoredMessage {
   const sessWxid = (row.session || "").trim();
   const rawSpeak = (row.speak || "").trim();
@@ -238,8 +243,8 @@ export function parseWxBackupChatRow(
   const speakHead =
     normalizeWxBackupMediaUrl(rawHead, mediaFallbackAccount) || rawHead || undefined;
 
-  const decodedContent = decodeWxBackupHex(row.content);
-  const decodedXml = decodeWxBackupHex(row.xml);
+  const decodedContent = decodeWxBackupHex(row.content, xorKey);
+  const decodedXml = decodeWxBackupHex(row.xml, xorKey);
   const json = tryParseJson<ParsedWxBackupJson>(decodedContent);
   const mediaList = parseMediaList(row.mutable_media_id_list);
   const createTime = normalizeWxBackupTimestamp(row.create_time);

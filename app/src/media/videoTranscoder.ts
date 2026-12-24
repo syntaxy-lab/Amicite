@@ -122,14 +122,29 @@ function detectCodecInBuffer(buf: Buffer): DetectedVideoCodec | null {
   return null;
 }
 
+async function readExactSliceAsync(
+  fh: fs.promises.FileHandle,
+  position: number,
+  length: number
+): Promise<Buffer> {
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buf, offset, length - offset, position + offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return offset === length ? buf : buf.subarray(0, offset);
+}
+
 /**
- * 轻量探测 MP4/MOV 视频轨编码（仅读取文件首尾片段，无需全量读入内存）。
+ * 异步轻量探测 MP4/MOV 视频轨编码（仅读取文件首尾片段，不阻塞 Node.js 主线程事件循环）。
  * 微信导出视频大多为 HEVC (hvc1/hev1) 或 H.264 (avc1)。
  */
-export function inspectMp4VideoCodec(filePath: string): DetectedVideoCodec {
-  let fd: number | null = null;
+export async function inspectMp4VideoCodecAsync(filePath: string): Promise<DetectedVideoCodec> {
+  let fh: fs.promises.FileHandle | undefined;
   try {
-    const stat = fs.statSync(filePath);
+    const stat = await fs.promises.stat(filePath);
     if (!stat.isFile() || stat.size <= 0) return "unknown";
 
     const ext = path.extname(filePath).toLowerCase();
@@ -137,10 +152,9 @@ export function inspectMp4VideoCodec(filePath: string): DetectedVideoCodec {
       return "other";
     }
 
-    fd = fs.openSync(filePath, "r");
+    fh = await fs.promises.open(filePath, "r");
     const headLen = Math.min(stat.size, HEAD_TAIL_SCAN_BYTES);
-    const headBuf = Buffer.allocUnsafe(headLen);
-    fs.readSync(fd, headBuf, 0, headLen, 0);
+    const headBuf = await readExactSliceAsync(fh, 0, headLen);
 
     if (
       headBuf.length >= 4 &&
@@ -159,8 +173,7 @@ export function inspectMp4VideoCodec(filePath: string): DetectedVideoCodec {
       const tailOffset = Math.max(headLen, stat.size - HEAD_TAIL_SCAN_BYTES);
       const tailLen = stat.size - tailOffset;
       if (tailLen > 0) {
-        const tailBuf = Buffer.allocUnsafe(tailLen);
-        fs.readSync(fd, tailBuf, 0, tailLen, tailOffset);
+        const tailBuf = await readExactSliceAsync(fh, tailOffset, tailLen);
         const tailCodec = detectCodecInBuffer(tailBuf);
         if (tailCodec) return tailCodec;
       }
@@ -170,12 +183,8 @@ export function inspectMp4VideoCodec(filePath: string): DetectedVideoCodec {
   } catch {
     return "unknown";
   } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
+    if (fh !== undefined) {
+      await fh.close().catch(() => undefined);
     }
   }
 }
@@ -308,7 +317,7 @@ async function resolvePlayableVideo(ctx: VideoResolutionContext): Promise<Resolv
   const sourcePath = srcResult.filePath;
   const srcStat = await fs.promises.stat(sourcePath);
   const sourceExt = path.extname(meta.file_name || sourcePath).toLowerCase();
-  const codec = inspectMp4VideoCodec(sourcePath);
+  const codec = await inspectMp4VideoCodecAsync(sourcePath);
 
   const canPlayDirect =
     !force &&

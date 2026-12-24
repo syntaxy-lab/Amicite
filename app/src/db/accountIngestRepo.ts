@@ -82,7 +82,11 @@ export function upsertMessagesBatchRepo(
   accountWxid: string,
   sessWxid: string,
   messages: StoredMessage[],
-  opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+  opts: {
+    replaceStars?: boolean;
+    repairMediaAndMeta?: boolean | "media_only";
+    repairGarbledContent?: boolean;
+  } = {}
 ): number {
   if (!sessWxid || messages.length === 0) return 0;
   return upsertMessagesMultiSessionBatchRepo(ctx, accountWxid, [[sessWxid, messages]], opts);
@@ -97,7 +101,11 @@ export function upsertMessagesMultiSessionBatchRepo(
   ctx: AccountRepoContext,
   accountWxid: string,
   bySession: Map<string, StoredMessage[]> | Iterable<[string, StoredMessage[]]>,
-  opts: { replaceStars?: boolean; repairMediaAndMeta?: boolean | "media_only" } = {}
+  opts: {
+    replaceStars?: boolean;
+    repairMediaAndMeta?: boolean | "media_only";
+    repairGarbledContent?: boolean;
+  } = {}
 ): number {
   const sessionEntries: Array<[string, StoredMessage[]]> = [];
   let totalIncoming = 0;
@@ -139,6 +147,32 @@ export function upsertMessagesMultiSessionBatchRepo(
       AND msg_id GLOB '[0-9]*'
     LIMIT 1
   `);
+  const findLegacyRowIdMatchRelaxed = opts.repairGarbledContent
+    ? ctx.stmt(`
+        SELECT rowid, msg_id
+        FROM messages
+        WHERE sess_wxid = ?
+          AND create_time = ?
+          AND msg_type = ?
+          AND speak = ?
+          AND length(msg_id) <= 9
+          AND msg_id GLOB '[0-9]*'
+        LIMIT 1
+      `)
+    : null;
+  const findFallbackHashMatchForRepair = opts.repairGarbledContent
+    ? ctx.stmt(`
+        SELECT rowid, msg_id
+        FROM messages
+        WHERE sess_wxid = ?
+          AND create_time = ?
+          AND msg_type = ?
+          AND speak = ?
+          AND (msg_id LIKE 'h_%' OR msg_id LIKE ?)
+          AND msg_id != ?
+        LIMIT 1
+      `)
+    : null;
   const upgradeLegacyMsgId = ctx.stmt(`
     UPDATE OR IGNORE messages SET msg_id = ? WHERE rowid = ?
   `);
@@ -154,9 +188,11 @@ export function upsertMessagesMultiSessionBatchRepo(
     LIMIT 1
   `);
 
-  const selectExistingForRepair = opts.repairMediaAndMeta
+  const enableExistingRepair = Boolean(opts.repairMediaAndMeta || opts.repairGarbledContent);
+  const selectExistingForRepair = enableExistingRepair
     ? ctx.stmt(`
-        SELECT m.rowid, m.sub_type, m.speak_name, m.speak_head, m.media_url, m.thumb_url,
+        SELECT m.rowid, m.sub_type, m.category, m.content, m.search_text,
+               m.speak_name, m.speak_head, m.media_url, m.thumb_url,
                m.file_name, m.file_size, m.has_extra, e.extra_json
         FROM messages m
         LEFT JOIN messages_extra e ON e.msg_rowid = m.rowid
@@ -165,10 +201,13 @@ export function upsertMessagesMultiSessionBatchRepo(
       `)
     : null;
 
-  const updateExistingRepair = opts.repairMediaAndMeta
+  const updateExistingRepair = enableExistingRepair
     ? ctx.stmt(`
         UPDATE messages
         SET sub_type = ?,
+            category = ?,
+            content = ?,
+            search_text = ?,
             speak_name = ?,
             speak_head = ?,
             media_url = ?,
@@ -177,6 +216,22 @@ export function upsertMessagesMultiSessionBatchRepo(
             file_size = ?,
             has_extra = ?
         WHERE rowid = ?
+      `)
+    : null;
+
+  const refreshSessionLatestPreview = opts.repairGarbledContent
+    ? ctx.stmt(`
+        UPDATE sessions
+        SET last_msg_content = COALESCE(
+              (SELECT content FROM messages WHERE sess_wxid = ? ORDER BY create_time DESC, rowid DESC LIMIT 1),
+              last_msg_content
+            ),
+            last_msg_type = COALESCE(
+              (SELECT msg_type FROM messages WHERE sess_wxid = ? ORDER BY create_time DESC, rowid DESC LIMIT 1),
+              last_msg_type
+            ),
+            updated_at = ?
+        WHERE wxid = ?
       `)
     : null;
 
@@ -286,13 +341,19 @@ export function upsertMessagesMultiSessionBatchRepo(
           const isCanonicalIncoming = /^\d{10,}$/.test(msgId) || /^h_[0-9a-f]{20}$/.test(msgId);
           const isShortNumericIncoming = !isCanonicalIncoming && /^\d{1,9}$/.test(msgId);
           if (isCanonicalIncoming && (!inBulkScope || (ctx.hasBulkLegacyShortIds?.() ?? true))) {
-            const legacy = findLegacyRowIdMatch.get(
+            const legacy = (findLegacyRowIdMatch.get(
               sessWxid,
               m.create_time,
               m.msg_type,
               m.speak ?? "",
               m.content ?? ""
-            ) as { rowid: number; msg_id: string } | undefined;
+            ) ??
+              findLegacyRowIdMatchRelaxed?.get(
+                sessWxid,
+                m.create_time,
+                m.msg_type,
+                m.speak ?? ""
+              )) as { rowid: number; msg_id: string } | undefined;
             if (legacy && legacy.msg_id !== msgId) {
               upgradeLegacyMsgId.run(msgId, Number(legacy.rowid));
             }
@@ -309,6 +370,19 @@ export function upsertMessagesMultiSessionBatchRepo(
             ) as { rowid: number; msg_id: string } | undefined;
             if (canonical?.msg_id) {
               effectiveMsgId = canonical.msg_id;
+            }
+          }
+          if (findFallbackHashMatchForRepair && effectiveMsgId.startsWith("h_")) {
+            const prevFallback = findFallbackHashMatchForRepair.get(
+              sessWxid,
+              m.create_time,
+              m.msg_type,
+              m.speak ?? "",
+              `${m.create_time}|%`,
+              effectiveMsgId
+            ) as { rowid: number; msg_id: string } | undefined;
+            if (prevFallback && prevFallback.msg_id !== effectiveMsgId) {
+              upgradeLegacyMsgId.run(effectiveMsgId, Number(prevFallback.rowid));
             }
           }
 
@@ -405,7 +479,8 @@ export function upsertMessagesMultiSessionBatchRepo(
             if (opts.replaceStars && m.starred !== undefined) {
               upsertStar.run(starred, sessWxid, effectiveMsgId);
             }
-            if (opts.repairMediaAndMeta && selectExistingForRepair && updateExistingRepair) {
+            if (enableExistingRepair && selectExistingForRepair && updateExistingRepair) {
+              const incomingContent = m.content ?? "";
               const incomingMedia = m.media_url ?? "";
               const incomingThumb = m.thumb_url ?? "";
               const incomingSpeakName = m.speak_name ?? "";
@@ -413,29 +488,33 @@ export function upsertMessagesMultiSessionBatchRepo(
               const incomingFileName = m.file_name ?? "";
               const incomingFileSize = m.file_size ?? 0;
               const incomingSubType = m.sub_type ?? "";
-              const shouldCheckRepair =
-                opts.repairMediaAndMeta === "media_only"
-                  ? Boolean(
-                      incomingMedia ||
-                        incomingThumb ||
-                        incomingFileName ||
-                        incomingFileSize > 0
-                    )
-                  : Boolean(
-                      incomingMedia ||
-                        incomingThumb ||
-                        incomingSpeakName ||
-                        incomingSpeakHead ||
-                        incomingFileName ||
-                        incomingFileSize > 0 ||
-                        incomingSubType ||
-                        extraJson
-                    );
+              const shouldCheckRepair = opts.repairGarbledContent
+                ? true
+                : opts.repairMediaAndMeta === "media_only"
+                ? Boolean(
+                    incomingMedia ||
+                      incomingThumb ||
+                      incomingFileName ||
+                      incomingFileSize > 0
+                  )
+                : Boolean(
+                    incomingMedia ||
+                      incomingThumb ||
+                      incomingSpeakName ||
+                      incomingSpeakHead ||
+                      incomingFileName ||
+                      incomingFileSize > 0 ||
+                      incomingSubType ||
+                      extraJson
+                  );
               if (shouldCheckRepair) {
                 const ex = selectExistingForRepair.get(sessWxid, effectiveMsgId) as
                   | {
                       rowid: number;
                       sub_type: string;
+                      category: string;
+                      content: string;
+                      search_text: string;
                       speak_name: string;
                       speak_head: string;
                       media_url: string;
@@ -447,12 +526,23 @@ export function upsertMessagesMultiSessionBatchRepo(
                     }
                   | undefined;
                 if (ex) {
+                  const nextContent = opts.repairGarbledContent
+                    ? incomingContent
+                    : ex.content;
+                  const nextSearchText = opts.repairGarbledContent
+                    ? searchText
+                    : ex.search_text;
+                  const nextCategory = opts.repairGarbledContent
+                    ? cat
+                    : ex.category;
                   const nextMedia =
-                    !hasValidLocalOrHttpMediaUrl(ex.media_url) && incomingMedia
+                    (!hasValidLocalOrHttpMediaUrl(ex.media_url) || opts.repairGarbledContent) &&
+                    incomingMedia
                       ? incomingMedia
                       : ex.media_url;
                   const nextThumb =
-                    !hasValidLocalOrHttpMediaUrl(ex.thumb_url) && incomingThumb
+                    (!hasValidLocalOrHttpMediaUrl(ex.thumb_url) || opts.repairGarbledContent) &&
+                    incomingThumb
                       ? incomingThumb
                       : ex.thumb_url;
                   const nextSpeakName =
@@ -462,16 +552,24 @@ export function upsertMessagesMultiSessionBatchRepo(
                       ? incomingSpeakHead
                       : ex.speak_head;
                   const nextFileName =
-                    !ex.file_name && incomingFileName ? incomingFileName : ex.file_name;
+                    (!ex.file_name || opts.repairGarbledContent) && incomingFileName
+                      ? incomingFileName
+                      : ex.file_name;
                   const nextFileSize =
-                    ex.file_size <= 0 && incomingFileSize > 0 ? incomingFileSize : ex.file_size;
+                    (ex.file_size <= 0 || opts.repairGarbledContent) && incomingFileSize > 0
+                      ? incomingFileSize
+                      : ex.file_size;
                   const nextSubType =
-                    !ex.sub_type && incomingSubType ? incomingSubType : ex.sub_type;
+                    (!ex.sub_type || opts.repairGarbledContent) && incomingSubType
+                      ? incomingSubType
+                      : ex.sub_type;
 
                   let nextExtraJson: string | null = null;
                   if (extraJson) {
-                    if (!ex.extra_json) {
-                      nextExtraJson = extraJson;
+                    if (!ex.extra_json || opts.repairGarbledContent) {
+                      if (extraJson !== ex.extra_json) {
+                        nextExtraJson = extraJson;
+                      }
                     } else {
                       try {
                         const prevObj = JSON.parse(ex.extra_json) as Record<string, unknown>;
@@ -502,6 +600,9 @@ export function upsertMessagesMultiSessionBatchRepo(
                   }
                   const nextHasExtra = nextExtraJson ? 1 : ex.has_extra;
                   if (
+                    nextContent !== ex.content ||
+                    nextSearchText !== ex.search_text ||
+                    nextCategory !== ex.category ||
                     nextMedia !== ex.media_url ||
                     nextThumb !== ex.thumb_url ||
                     nextSpeakName !== ex.speak_name ||
@@ -513,6 +614,9 @@ export function upsertMessagesMultiSessionBatchRepo(
                   ) {
                     updateExistingRepair.run(
                       nextSubType,
+                      nextCategory,
+                      nextContent,
+                      nextSearchText,
                       nextSpeakName,
                       nextSpeakHead,
                       nextMedia,
@@ -574,6 +678,10 @@ export function upsertMessagesMultiSessionBatchRepo(
           );
         } else if (opts.replaceStars) {
           recalculateSessionStarCountRepo(ctx, sessWxid);
+        }
+
+        if (sessRepaired > 0 && refreshSessionLatestPreview) {
+          refreshSessionLatestPreview.run(sessWxid, sessWxid, nowSec, sessWxid);
         }
 
         totalInserted += sessInserted;
@@ -997,4 +1105,149 @@ export function collectUnmirroredMediaUrlsRepo(
       : lastMatchedRowid;
 
   return { urls, maxRowid };
+}
+
+/**
+ * 乱码原地自愈后重建指定会话的 `daily_stats` 聚合表，确保数据分析页的字数与消息分类统计与修复后的正文完全一致。
+ */
+export function rebuildDailyStatsForSessionsRepo(
+  ctx: AccountRepoContext,
+  sessionWxids: Iterable<string>
+): void {
+  const uniqueSessions = [...new Set([...sessionWxids].map((s) => s.trim()).filter(Boolean))];
+  if (uniqueSessions.length === 0) return;
+
+  const delDaily = ctx.stmt("DELETE FROM daily_stats WHERE sess_wxid = ?");
+  const selectMsgs = ctx.stmt(`
+    SELECT m.category, m.msg_type, m.create_time, m.is_sent, m.speak, m.content, m.file_size, e.extra_json
+    FROM messages m
+    LEFT JOIN messages_extra e ON e.msg_rowid = m.rowid
+    WHERE m.sess_wxid = ?
+  `);
+  const upsertDaily = ctx.stmt(`
+    INSERT INTO daily_stats (
+      sess_wxid, ymd, year, ym, hour, weekday, category, msg_type,
+      total_count, sent_count, received_count, char_count, media_bytes,
+      sent_char_count, sent_media_bytes, min_time, max_time
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  withTransaction(ctx.db, () => {
+    for (const sessWxid of uniqueSessions) {
+      delDaily.run(sessWxid);
+      const rows = selectMsgs.all(sessWxid) as Array<{
+        category: string;
+        msg_type: number;
+        create_time: number;
+        is_sent: number;
+        speak: string;
+        content: string;
+        file_size: number;
+        extra_json: string | null;
+      }>;
+      const buckets = new Map<
+        string,
+        {
+          ymd: string;
+          year: number;
+          ym: string;
+          hour: number;
+          weekday: number;
+          category: string;
+          msgType: number;
+          total: number;
+          sent: number;
+          received: number;
+          chars: number;
+          mediaBytes: number;
+          sentChars: number;
+          sentMediaBytes: number;
+          minTime: number;
+          maxTime: number;
+        }
+      >();
+      for (const r of rows) {
+        const createTime = Number(r.create_time);
+        const parts = getBjtParts(createTime);
+        const msgType = Number(r.msg_type);
+        const isSent = Number(r.is_sent) ? 1 : 0;
+        const isReceived = !isSent && r.speak !== "system" ? 1 : 0;
+        let duration: number | undefined;
+        if (r.extra_json) {
+          try {
+            const parsed = JSON.parse(r.extra_json) as { duration?: unknown };
+            if (typeof parsed.duration === "number") duration = parsed.duration;
+          } catch {
+            // ignore malformed extra_json
+          }
+        }
+        const estSize = estimateMessageSize({
+          msg_type: msgType,
+          content: r.content ?? "",
+          file_size: Number(r.file_size || 0),
+          duration,
+        });
+        const key = `${parts.ymd}|${parts.hour}|${r.category}|${msgType}`;
+        let b = buckets.get(key);
+        if (!b) {
+          b = {
+            ymd: parts.ymd,
+            year: parts.year,
+            ym: parts.ym,
+            hour: parts.hour,
+            weekday: parts.weekday,
+            category: r.category,
+            msgType,
+            total: 0,
+            sent: 0,
+            received: 0,
+            chars: 0,
+            mediaBytes: 0,
+            sentChars: 0,
+            sentMediaBytes: 0,
+            minTime: createTime,
+            maxTime: createTime,
+          };
+          buckets.set(key, b);
+        }
+        b.total += 1;
+        b.sent += isSent;
+        b.received += isReceived;
+        if (msgType === 1) {
+          const len = (r.content ?? "").length;
+          b.chars += len;
+          if (isSent) b.sentChars += len;
+        }
+        if (msgType !== 1 && msgType !== 10000) {
+          b.mediaBytes += estSize;
+          if (isSent) b.sentMediaBytes += estSize;
+        }
+        if (createTime < b.minTime) b.minTime = createTime;
+        if (createTime > b.maxTime) b.maxTime = createTime;
+      }
+      for (const b of buckets.values()) {
+        upsertDaily.run(
+          sessWxid,
+          b.ymd,
+          b.year,
+          b.ym,
+          b.hour,
+          b.weekday,
+          b.category,
+          b.msgType,
+          b.total,
+          b.sent,
+          b.received,
+          b.chars,
+          b.mediaBytes,
+          b.sentChars,
+          b.sentMediaBytes,
+          b.minTime,
+          b.maxTime
+        );
+      }
+    }
+    ctx.db.exec("DELETE FROM analytics_cache");
+    ctx.bumpDataVersion();
+  });
 }

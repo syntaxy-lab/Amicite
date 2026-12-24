@@ -86,6 +86,26 @@ export function findSessionForRestoreRepo(
 }
 
 /** Toggle starred flag on a message and atomically adjust session starred_count. */
+export function toggleMessageStarRepo(
+  ctx: AccountRepoContext,
+  sessWxid: string,
+  msgId: string
+): boolean {
+  const row = ctx
+    .stmt("SELECT rowid, starred FROM messages WHERE sess_wxid = ? AND msg_id = ?")
+    .get(sessWxid, msgId) as { rowid: number; starred: number } | undefined;
+  if (!row) return false;
+  const next = Number(row.starred) === 1 ? 0 : 1;
+  withTransaction(ctx.db, () => {
+    ctx.stmt("UPDATE messages SET starred = ? WHERE rowid = ?").run(next, row.rowid);
+    ctx
+      .stmt("UPDATE sessions SET starred_count = MAX(0, starred_count + ?) WHERE wxid = ?")
+      .run(next ? 1 : -1, sessWxid);
+  });
+  return next === 1;
+}
+
+/** Set starred flag on a message and atomically adjust session starred_count. */
 export function setMessageStarredRepo(
   ctx: AccountRepoContext,
   sessWxid: string,
@@ -127,51 +147,37 @@ export function clearAllStarsRepo(ctx: AccountRepoContext): void {
 }
 
 /**
- * Reconcile `AccountDb` message star flags and `sessions.starred_count` against the authoritative
- * `stars_index` map in `meta.db` (zero writes when already consistent).
+ * 以 `AccountDb` (`messages.starred = 1`) 为单一权威事实源（SSOT）执行增量并集对账与计数自愈：
+ * - 保留 `AccountDb` 内已有的全部星标（防止裸 `.db` 导入或孤立库挂载时因 `meta.db:stars_index` 为空而误抹除星标）
+ * - 将 `stars` 索引中额外记录的星标并集提升至 `messages.starred = 1`
+ * - 自动校准任何发生漂移的 `sessions.starred_count`
  */
 export function reconcileStarsWithIndexRepo(
   ctx: AccountRepoContext,
   stars: Record<string, string[]>
 ): number {
-  const expectedPairs = new Set<string>();
-  const expectedSessions = new Set<string>();
+  const incomingPairs = new Set<string>();
+  const incomingSessions = new Set<string>();
   for (const [sessWxid, msgIds] of Object.entries(stars)) {
     if (!sessWxid || !Array.isArray(msgIds)) continue;
     for (const msgId of msgIds) {
       if (!msgId) continue;
-      expectedPairs.add(`${sessWxid}\0${msgId}`);
-      expectedSessions.add(sessWxid);
+      incomingPairs.add(`${sessWxid}\0${msgId}`);
+      incomingSessions.add(sessWxid);
     }
   }
 
-  const currentStarRows = ctx
-    .stmt("SELECT sess_wxid, msg_id FROM messages WHERE starred = 1")
-    .all() as Array<{ sess_wxid: string; msg_id: string }>;
-  const currentPairs = new Set<string>();
-  const currentSessions = new Set<string>();
-  let needsUpdate = false;
-  for (const r of currentStarRows) {
-    const key = `${r.sess_wxid}\0${r.msg_id}`;
-    currentPairs.add(key);
-    currentSessions.add(r.sess_wxid);
-    if (!expectedPairs.has(key)) {
-      needsUpdate = true;
-    }
-  }
-
-  if (!needsUpdate && expectedPairs.size !== currentPairs.size) {
-    // Check if any expected message actually exists in messages with starred = 0
+  let needsPromote = false;
+  if (incomingPairs.size > 0) {
     const checkUnstarred = ctx.stmt(
       "SELECT 1 AS hit FROM messages WHERE sess_wxid = ? AND msg_id = ? AND starred = 0 LIMIT 1"
     );
-    for (const pair of expectedPairs) {
-      if (currentPairs.has(pair)) continue;
+    for (const pair of incomingPairs) {
       const sep = pair.indexOf("\0");
       const s = pair.slice(0, sep);
       const m = pair.slice(sep + 1);
       if (checkUnstarred.get(s, m)) {
-        needsUpdate = true;
+        needsPromote = true;
         break;
       }
     }
@@ -187,31 +193,28 @@ export function reconcileStarsWithIndexRepo(
        LIMIT 1`
     )
     .get();
-  if (!needsUpdate && !countDrift) {
+  if (!needsPromote && !countDrift) {
     return 0;
   }
 
   let changed = 0;
-  const unstarStmt = ctx.stmt(
-    "UPDATE messages SET starred = 0 WHERE sess_wxid = ? AND msg_id = ? AND starred = 1"
-  );
   const starStmt = ctx.stmt(
     "UPDATE messages SET starred = 1 WHERE sess_wxid = ? AND msg_id = ? AND starred = 0"
   );
-  const touchedSessions = new Set<string>([...currentSessions, ...expectedSessions]);
+  const touchedSessions = new Set<string>(incomingSessions);
 
   withTransaction(ctx.db, () => {
-    for (const r of currentStarRows) {
-      if (!expectedPairs.has(`${r.sess_wxid}\0${r.msg_id}`)) {
-        changed += Number(unstarStmt.run(r.sess_wxid, r.msg_id).changes ?? 0);
+    if (needsPromote) {
+      for (const pair of incomingPairs) {
+        const sep = pair.indexOf("\0");
+        const s = pair.slice(0, sep);
+        const m = pair.slice(sep + 1);
+        const diff = Number(starStmt.run(s, m).changes ?? 0);
+        if (diff > 0) {
+          changed += diff;
+          touchedSessions.add(s);
+        }
       }
-    }
-    for (const pair of expectedPairs) {
-      if (currentPairs.has(pair)) continue;
-      const sep = pair.indexOf("\0");
-      const s = pair.slice(0, sep);
-      const m = pair.slice(sep + 1);
-      changed += Number(starStmt.run(s, m).changes ?? 0);
     }
     if (countDrift) {
       const driftedRows = ctx
@@ -271,6 +274,30 @@ export function restoreStarsBatchRepo(
   });
 
   return updated;
+}
+
+/** Return all starred message IDs grouped by session directly from authoritative `AccountDb`. */
+export function getAllStarredBySessionRepo(ctx: AccountRepoContext): Record<string, string[]> {
+  const rows = ctx
+    .stmt("SELECT sess_wxid, msg_id FROM messages WHERE starred = 1")
+    .all() as Array<{ sess_wxid: string; msg_id: string }>;
+  const grouped: Record<string, string[]> = {};
+  for (const r of rows) {
+    (grouped[r.sess_wxid] ??= []).push(r.msg_id);
+  }
+  return grouped;
+}
+
+/** Return per-session starred message counts directly from authoritative `AccountDb`. */
+export function getStarredCountsBySessionRepo(ctx: AccountRepoContext): Map<string, number> {
+  const rows = ctx
+    .stmt("SELECT sess_wxid, COUNT(*) AS cnt FROM messages WHERE starred = 1 GROUP BY sess_wxid")
+    .all() as Array<{ sess_wxid: string; cnt: number }>;
+  const map = new Map<string, number>();
+  for (const r of rows) {
+    map.set(r.sess_wxid, Number(r.cnt ?? 0));
+  }
+  return map;
 }
 
 /** Return the set of starred message IDs for a session. */

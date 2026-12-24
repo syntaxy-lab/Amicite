@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { BJT_OFFSET_SECONDS, MSG_TYPE } from "../shared/constants.js";
+import { decodeXmlEntities as decodeSharedXmlEntities } from "../shared/xmlEntities.js";
 import type { MediaCategory, StoredMessage } from "./entities.js";
 
 export const MSG_TYPE_META: Record<number, { key: MediaCategory; label: string }> = {
@@ -145,36 +146,8 @@ export function parseDateEnd(raw: string | undefined): number | null {
   return parseDateBoundInternal(raw, true);
 }
 
-const XML_ENTITY_MAP: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: "\"",
-  apos: "'",
-  nbsp: " ",
-};
-
 function decodeXmlEntities(input: string): string {
-  const unwrapped = input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
-  return unwrapped.replace(
-    /&#x([0-9a-fA-F]+);|&#(\d+);|&(amp|lt|gt|quot|apos|nbsp);/g,
-    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
-      if (hex) {
-        const cp = Number.parseInt(hex, 16);
-        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
-          ? String.fromCodePoint(cp)
-          : match;
-      }
-      if (dec) {
-        const cp = Number.parseInt(dec, 10);
-        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
-          ? String.fromCodePoint(cp)
-          : match;
-      }
-      if (named) return XML_ENTITY_MAP[named] ?? match;
-      return match;
-    }
-  );
+  return decodeSharedXmlEntities(input, { unwrapCdata: true, preserveUnknown: true });
 }
 
 function extractXmlTag(xml: string, tagName: string): string {

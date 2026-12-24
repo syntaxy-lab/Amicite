@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 
 const tempDirs: string[] = [];
@@ -37,7 +37,7 @@ function makeConfig(rootDir: string): AppConfig {
   };
 }
 
-function seedAccount(store: SqliteStore, wxid: string, opts?: { alias?: string; password?: string }) {
+async function seedAccount(store: SqliteStore, wxid: string, opts?: { alias?: string; password?: string }) {
   store.upsertAccountProfile({
     wxid,
     nickname: `Nick_${wxid}`,
@@ -46,7 +46,7 @@ function seedAccount(store: SqliteStore, wxid: string, opts?: { alias?: string; 
     status: 0,
   });
   if (opts?.password) {
-    store.setPassword(wxid, "", opts.password);
+    await store.setPasswordAsync(wxid, "", opts.password);
   }
   const db = store.openAccountDb(wxid);
   db.upsertSessions([
@@ -86,7 +86,7 @@ describe("Account deletion (/api/wx/del)", () => {
     const app = await buildServer(cfg, store, { enableAccessLog: false });
 
     const wxid = "wxid_hash_123456";
-    seedAccount(store, wxid, { alias: "AliceAlias", password: "1234" });
+    await seedAccount(store, wxid, { alias: "AliceAlias", password: "1234" });
 
     try {
       // GET /api/pwd/valid with plaintext pwd in query must be rejected
@@ -162,7 +162,7 @@ describe("Account deletion (/api/wx/del)", () => {
     const app = await buildServer(cfg, store, { enableAccessLog: false });
 
     const wxid = "wxid_keep_account";
-    seedAccount(store, wxid, { password: "5678" });
+    await seedAccount(store, wxid, { password: "5678" });
     const dbPath = store.getAccountDbPath(wxid);
     assert.equal(fs.existsSync(dbPath), true);
 
@@ -203,7 +203,7 @@ describe("Account deletion (/api/wx/del)", () => {
     const app = await buildServer(cfg, store, { enableAccessLog: false });
 
     const wxid = "wxid_local_delete";
-    seedAccount(store, wxid, { alias: "local_alias" });
+    await seedAccount(store, wxid, { alias: "local_alias" });
     const dbPath = store.getAccountDbPath(wxid);
 
     try {

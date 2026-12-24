@@ -24,7 +24,9 @@ import {
 } from "../xb-parser/xbScanner.js";
 import {
   BATCH_CHUNK_SIZE,
+  DEFAULT_XB_XOR_KEY,
   decodeWxBackupHex,
+  detectXbXorKey,
   normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,
   type WxBackupFriendRecord,
@@ -38,7 +40,9 @@ import {
 } from "../xb-parser/xbTypes.js";
 
 export {
+  DEFAULT_XB_XOR_KEY,
   decodeWxBackupHex,
+  detectXbXorKey,
   ensureWxBackupAccountShell,
   normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,

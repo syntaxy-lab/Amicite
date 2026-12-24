@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { encode as encodeSilkPcm } from "silk-wasm";
 import { buildServer } from "../src/api/server.js";
-import { parseWxBackupChatRow } from "../src/backup/wxBackupRowParser.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
+import { parseWxBackupChatRow } from "../src/xb-parser/xbRowParser.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import {
   buildWavBufferFromPcmS16le,
@@ -249,7 +249,7 @@ describe("HTTP /api/msg/convert_voice & /api/msg/voice_raw contracts", () => {
       status: 1,
       created_at: "2026-01-01T00:00:00.000Z",
     });
-    store.setPassword(wxid, "", "secret123");
+    await store.setPasswordAsync(wxid, "", "secret123");
 
     const accDb = store.openAccountDb(wxid);
     assert.ok(accDb);

@@ -10,7 +10,7 @@ import {
 import type { ChatSubTab } from "@/lib/router";
 import type { ChatMessage } from "@/types/amicite";
 
-const MSG_SCROLL_LOAD_THRESHOLD = 800;
+const DEFAULT_MSG_SCROLL_LOAD_THRESHOLD = 800;
 
 export interface ScrollAnchor {
   id: string;
@@ -20,7 +20,7 @@ export interface ScrollAnchor {
 export function captureMessageScrollAnchor(
   viewport: HTMLDivElement | null,
   current: ChatMessage[],
-  keptIds: Set<string>,
+  keptIds?: Set<string>,
   elementIdPrefix = "msg-"
 ): ScrollAnchor | null {
   if (!viewport || current.length === 0) return null;
@@ -28,7 +28,7 @@ export function captureMessageScrollAnchor(
   let fallback: ScrollAnchor | null = null;
   for (const item of current) {
     const id = String(item.id);
-    if (!keptIds.has(id)) continue;
+    if (keptIds && !keptIds.has(id)) continue;
     const el = document.getElementById(`${elementIdPrefix}${id}`);
     if (!el) continue;
     const rect = el.getBoundingClientRect();
@@ -65,6 +65,8 @@ interface UseBidirectionalTimelineScrollOptions {
   locateNonce: number;
   triggerLoadPrev: () => void;
   triggerLoadMore: () => void;
+  elementIdPrefix?: string;
+  scrollThresholdPx?: number;
 }
 
 export function useBidirectionalTimelineScroll({
@@ -91,6 +93,8 @@ export function useBidirectionalTimelineScroll({
   locateNonce,
   triggerLoadPrev,
   triggerLoadMore,
+  elementIdPrefix = "msg-",
+  scrollThresholdPx = DEFAULT_MSG_SCROLL_LOAD_THRESHOLD,
 }: UseBidirectionalTimelineScrollOptions) {
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -171,7 +175,7 @@ export function useBidirectionalTimelineScroll({
     const anchor = scrollAnchorRef.current;
     if (!anchor) return;
     scrollAnchorRef.current = null;
-    const el = document.getElementById(`msg-${anchor.id}`);
+    const el = document.getElementById(`${elementIdPrefix}${anchor.id}`);
     if (!el) return;
     const nextRelTop = el.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
     const delta = nextRelTop - anchor.relTop;
@@ -180,6 +184,7 @@ export function useBidirectionalTimelineScroll({
     }
   }, [
     messages,
+    elementIdPrefix,
     loadingMoreMsgsRef,
     loadingPrevMsgsRef,
     pendingResetScrollBottomRef,
@@ -201,11 +206,11 @@ export function useBidirectionalTimelineScroll({
       lastScrollTop = scrollTop;
       if (
         hasPrevMsgs &&
-        scrollTop <= MSG_SCROLL_LOAD_THRESHOLD &&
+        scrollTop <= scrollThresholdPx &&
         (scrollingUp || !hasMoreMsgs || scrollTop <= distBottom)
       ) {
         triggerLoadPrev();
-      } else if (hasMoreMsgs && distBottom <= MSG_SCROLL_LOAD_THRESHOLD) {
+      } else if (hasMoreMsgs && distBottom <= scrollThresholdPx) {
         triggerLoadMore();
       }
     };
@@ -233,7 +238,7 @@ export function useBidirectionalTimelineScroll({
         },
         {
           root: msgViewportEl,
-          rootMargin: `${MSG_SCROLL_LOAD_THRESHOLD}px 0px`,
+          rootMargin: `${scrollThresholdPx}px 0px`,
           threshold: 0,
         }
       );
@@ -259,6 +264,7 @@ export function useBidirectionalTimelineScroll({
     loadingMessages,
     loadingPrevMsgs,
     loadingMoreMsgs,
+    scrollThresholdPx,
     triggerLoadMore,
     triggerLoadPrev,
   ]);
@@ -274,7 +280,7 @@ export function useBidirectionalTimelineScroll({
     let settleTimer: number | undefined;
     const tryScroll = () => {
       if (scrolledHighlightIdRef.current === highlightMsgId) return;
-      const el = document.getElementById(`msg-${highlightMsgId}`);
+      const el = document.getElementById(`${elementIdPrefix}${highlightMsgId}`);
       if (el) {
         scrolledHighlightIdRef.current = highlightMsgId;
         el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -305,15 +311,16 @@ export function useBidirectionalTimelineScroll({
     highlightMsgId,
     messages,
     locateNonce,
+    elementIdPrefix,
     pendingLocateScrollRef,
     scrolledHighlightIdRef,
     setHighlightMsgId,
   ]);
 
   const captureCurrentAnchor = useCallback(
-    (current: ChatMessage[], keptIds: Set<string>) =>
-      captureMessageScrollAnchor(msgViewportElRef.current, current, keptIds, "msg-"),
-    []
+    (current: ChatMessage[], keptIds?: Set<string>) =>
+      captureMessageScrollAnchor(msgViewportElRef.current, current, keptIds, elementIdPrefix),
+    [elementIdPrefix]
   );
 
   return {

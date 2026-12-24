@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDisallowedStoragePathAsync } from "../src/api/handlers/shared.js";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 
 const tempDirs: string[] = [];
@@ -39,7 +39,7 @@ function makeConfig(rootDir: string): AppConfig {
   };
 }
 
-function seedAccount(
+async function seedAccount(
   store: SqliteStore,
   wxid: string,
   opts?: { alias?: string; password?: string }
@@ -52,7 +52,7 @@ function seedAccount(
     status: 0,
   });
   if (opts?.password) {
-    store.setPassword(wxid, "", opts.password);
+    await store.setPasswordAsync(wxid, "", opts.password);
   }
   const db = store.openAccountDb(wxid);
   db.upsertSessions([
@@ -90,8 +90,8 @@ describe("Security & Architecture Audit Regression Suite", () => {
     const store = SqliteStore.open(cfg.dataDir, { maxOpenAccounts: 4 });
     const app = await buildServer(cfg, store, { enableAccessLog: false });
 
-    seedAccount(store, "wxid_a", { alias: "secret_alias_a", password: "PasswordA1" });
-    seedAccount(store, "wxid_b", { alias: "secret_alias_b", password: "PasswordB2" });
+    await seedAccount(store, "wxid_a", { alias: "secret_alias_a", password: "PasswordA1" });
+    await seedAccount(store, "wxid_b", { alias: "secret_alias_b", password: "PasswordB2" });
 
     try {
       // Locked accounts redact alias & sizes in bootstrap
@@ -210,7 +210,7 @@ describe("Security & Architecture Audit Regression Suite", () => {
     const app = await buildServer(cfg, store, { enableAccessLog: false });
 
     const wxid = "wxid_open_audit";
-    seedAccount(store, wxid);
+    await seedAccount(store, wxid);
 
     try {
       // P1-05: Two-way star sync across meta.db and AccountDb

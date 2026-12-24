@@ -26,9 +26,12 @@ import {
   resolveWxBackupTargetWxid,
   scanWxBackupFolder,
 } from "../xb-parser/xbScanner.js";
+import { appLogStore } from "../core/logger.js";
 import {
   BATCH_CHUNK_SIZE,
+  DEFAULT_XB_XOR_KEY,
   decodeWxBackupHex,
+  detectXbXorKey,
   normalizeWxBackupTimestamp,
   sqliteCursorValue,
   toSafeNumber,
@@ -57,6 +60,7 @@ export interface XbBoundsInspection {
   maxRid: bigint | number | null;
   firstFp: string;
   lastFp: string;
+  xorKey: number;
 }
 
 function safeRealpath(targetPath: string): string {
@@ -174,6 +178,7 @@ export function inspectXbBoundsCached(
           maxRid: null,
           firstFp: "",
           lastFp: "",
+          xorKey: DEFAULT_XB_XOR_KEY,
         };
       } else {
         const bounds = xbDb
@@ -190,7 +195,8 @@ export function inspectXbBoundsCached(
         const maxRid = sqliteCursorValue(bounds?.max_rid);
         const firstFp = minRid !== null ? readXbRowFingerprint(xbDb, minRid) : "";
         const lastFp = maxRid !== null ? readXbRowFingerprint(xbDb, maxRid) : "";
-        inspected = { statKey, totalInXb, minRid, maxRid, firstFp, lastFp };
+        const xorKey = totalInXb > 0 ? detectXbXorKey(xbDb) : DEFAULT_XB_XOR_KEY;
+        inspected = { statKey, totalInXb, minRid, maxRid, firstFp, lastFp, xorKey };
       }
       xbInspectStatCache.set(realXbPath, inspected);
       return inspected;
@@ -223,6 +229,13 @@ export function evaluateXbSyncCoverage(opts: {
   const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
   const prevFirstFp = accountDb.getMetaString("xb_fast_first_fp");
   const prevLastFp = accountDb.getMetaString("xb_fast_last_fp");
+
+  const prevXorKeyStr = accountDb.getMetaString("xb_xor_key");
+  const expectedXorKeyStr = String(inspected.xorKey);
+  const xorKeyMismatch =
+    (prevXorKeyStr !== "" && prevXorKeyStr !== expectedXorKeyStr) ||
+    (prevXorKeyStr === "" && inspected.xorKey !== DEFAULT_XB_XOR_KEY);
+  if (xorKeyMismatch) return false;
 
   if (
     prevCount === inspected.totalInXb &&
@@ -342,14 +355,16 @@ function backfillEmojiUrlsFromOpenedXb(
   xbDb: DatabaseSync,
   canonicalWxid: string,
   targetWxid: string,
-  prebuiltMd5Map?: Map<string, string>
+  prebuiltMd5Map?: Map<string, string>,
+  xorKey?: number
 ): number {
   if (accountDb.getMetaString("emoji_md5_backfill_v1") === "1") return 0;
   if (accountDb.countMissingEmojiUrls() === 0) {
     accountDb.setMetaString("emoji_md5_backfill_v1", "1");
     return 0;
   }
-  const md5Map = prebuiltMd5Map ?? buildXbEmojiMd5Map(xbDb, targetWxid);
+  const resolvedXorKey = xorKey ?? detectXbXorKey(xbDb);
+  const md5Map = prebuiltMd5Map ?? buildXbEmojiMd5Map(xbDb, targetWxid, resolvedXorKey);
   if (md5Map.size === 0) {
     accountDb.setMetaString("emoji_md5_backfill_v1", "1");
     return 0;
@@ -381,8 +396,8 @@ function backfillEmojiUrlsFromOpenedXb(
   for (const r of rows) {
     const sessWxid = (r.session || "").trim();
     if (!sessWxid) continue;
-    const decContent = decodeWxBackupHex(r.content);
-    const decXml = decodeWxBackupHex(r.xml);
+    const decContent = decodeWxBackupHex(r.content, resolvedXorKey);
+    const decXml = decodeWxBackupHex(r.xml, resolvedXorKey);
     const info = extractWxBackupEmojiInfo(decContent, decXml, targetWxid);
     const mediaUrl = info.cdnUrl || (info.md5 ? md5Map.get(info.md5) : undefined);
     if (!mediaUrl) continue;
@@ -598,12 +613,29 @@ export async function ingestOpenedXbDatabase(
     };
   }
 
+  const xorKey = detectXbXorKey(xbDb);
+  const currentXorKeyStr = String(xorKey);
+  const prevXorKeyStr = accountDb.getMetaString("xb_xor_key");
+  const needsXorContentRepair =
+    (prevXorKeyStr !== "" && prevXorKeyStr !== currentXorKeyStr) ||
+    (prevXorKeyStr === "" &&
+      xorKey !== DEFAULT_XB_XOR_KEY &&
+      accountDb.getSummary().messages_count > 0);
+
+  if (xorKey !== DEFAULT_XB_XOR_KEY || needsXorContentRepair) {
+    appLogStore.info(
+      "backup",
+      `检测到非默认 .xb 异或密钥 0x${xorKey.toString(16).padStart(2, "0")}`,
+      `xbPath=${realXbPath} prevXorKey=${prevXorKeyStr || "legacy(0x61)"} repair=${needsXorContentRepair}`
+    );
+  }
+
   const firstFp = readXbRowFingerprint(xbDb, minRid);
   const lastFp = readXbRowFingerprint(xbDb, maxRid);
   let lastRowid: bigint | number | null = null;
   let remainingEstimate = totalInXb;
 
-  if (isUnfiltered && mode !== "full") {
+  if (isUnfiltered && mode !== "full" && !needsXorContentRepair) {
     const prevPath = accountDb.getMetaString("xb_fast_path");
     const prevCount = accountDb.getMetaNumber("xb_fast_count");
     const prevMaxRidStr = accountDb.getMetaString("xb_fast_max_rowid");
@@ -626,7 +658,17 @@ export async function ingestOpenedXbDatabase(
             totalInXb === prevCount &&
             accountDb.getSummary().messages_count >= totalInXb
           ) {
-            backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, canonicalWxid, targetWxid);
+            if (!prevXorKeyStr) {
+              accountDb.setMetaString("xb_xor_key", currentXorKeyStr);
+            }
+            backfillEmojiUrlsFromOpenedXb(
+              accountDb,
+              xbDb,
+              canonicalWxid,
+              targetWxid,
+              undefined,
+              xorKey
+            );
             accountDb.reconcileSessionTypes();
             return {
               hasRows: true,
@@ -678,7 +720,7 @@ export async function ingestOpenedXbDatabase(
   const selectNextChunk = xbDb.prepare(
     `SELECT ${chatColumns} FROM wx_chat WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`
   );
-  const emojiMd5CdnMap = buildXbEmojiMd5Map(xbDb, targetWxid);
+  const emojiMd5CdnMap = buildXbEmojiMd5Map(xbDb, targetWxid, xorKey);
 
   const touchedSessions = new Set<string>();
   const referencedMediaUrls = new Set<string>();
@@ -715,7 +757,8 @@ export async function ingestOpenedXbDatabase(
           metadata.friendsMap,
           metadata.groupMembersMap,
           targetWxid,
-          emojiMd5CdnMap
+          emojiMd5CdnMap,
+          xorKey
         );
         if (
           (minTimeSec !== null && minTimeSec !== undefined && parsed.create_time < minTimeSec) ||
@@ -741,7 +784,8 @@ export async function ingestOpenedXbDatabase(
 
       if (bySession.size > 0) {
         const added = accountDb.upsertMessagesMultiSessionBatch(canonicalWxid, bySession, {
-          repairMediaAndMeta: mode === "full" ? true : "media_only",
+          repairMediaAndMeta: mode === "full" || needsXorContentRepair ? true : "media_only",
+          repairGarbledContent: needsXorContentRepair,
         });
         if (added > 0) {
           addedMessages += added;
@@ -815,10 +859,21 @@ export async function ingestOpenedXbDatabase(
     }
   }
 
+  if (needsXorContentRepair && touchedSessions.size > 0) {
+    accountDb.rebuildDailyStatsForSessions(touchedSessions);
+  }
+
   accountDb.reconcileSessionTypes();
 
   if (isUnfiltered) {
-    backfillEmojiUrlsFromOpenedXb(accountDb, xbDb, canonicalWxid, targetWxid, emojiMd5CdnMap);
+    backfillEmojiUrlsFromOpenedXb(
+      accountDb,
+      xbDb,
+      canonicalWxid,
+      targetWxid,
+      emojiMd5CdnMap,
+      xorKey
+    );
     accountDb.setMetaEntries({
       xb_fast_path: realXbPath,
       xb_fast_count: String(totalInXb),
@@ -828,6 +883,7 @@ export async function ingestOpenedXbDatabase(
       xb_fast_in_progress: "0",
       xb_fast_cursor_rowid: "",
       xb_fast_cursor_fp: "",
+      xb_xor_key: currentXorKeyStr,
       emoji_md5_backfill_v1: "1",
     });
   }

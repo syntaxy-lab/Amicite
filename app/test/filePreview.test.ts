@@ -5,14 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { buildServer } from "../src/api/server.js";
-import type { AppConfig } from "../src/config.js";
+import type { AppConfig } from "../src/core/config.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import {
   decodeTextSmart,
   parseDelimitedText,
-  parseDocxBuffer,
-  parsePptxBuffer,
-  parseXlsxBuffer,
+  parseDocxBufferAsync,
+  parsePptxBufferAsync,
+  parseXlsxBufferAsync,
   parseZipDirectory,
 } from "../src/media/filePreview.js";
 
@@ -112,7 +112,7 @@ describe("filePreview parsers & text decoding", () => {
     assert.equal(resBin.isBinary, true);
   });
 
-  it("parses DOCX headings, lists, tables, and ignores deleted text", () => {
+  it("parses DOCX headings, lists, tables, and ignores deleted text", async () => {
     const docXml = `<?xml version="1.0" encoding="UTF-8"?>
       <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:body>
@@ -139,7 +139,7 @@ describe("filePreview parsers & text decoding", () => {
       </w:document>`;
 
     const zipBuf = buildTestZip([{ name: "word/document.xml", content: Buffer.from(docXml, "utf8") }]);
-    const { blocks, truncated } = parseDocxBuffer(zipBuf);
+    const { blocks, truncated } = await parseDocxBufferAsync(zipBuf);
     assert.equal(truncated, false);
     assert.deepEqual(blocks, [
       { type: "heading", level: 1, text: "项目总结报告" },
@@ -154,7 +154,7 @@ describe("filePreview parsers & text decoding", () => {
     ]);
   });
 
-  it("parses XLSX sheets, shared strings (excluding phonetic runs), and sparse columns", () => {
+  it("parses XLSX sheets, shared strings (excluding phonetic runs), and sparse columns", async () => {
     const wbXml = `<workbook><sheets><sheet name="销售数据" sheetId="1" r:id="rId1"/></sheets></workbook>`;
     const relsXml = `<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`;
     const ssXml = `<sst><si><t>城市</t><rPh><t>chengshi</t></rPh></si><si><t>营收</t></si></sst>`;
@@ -177,7 +177,7 @@ describe("filePreview parsers & text decoding", () => {
       { name: "xl/worksheets/sheet1.xml", content: Buffer.from(sheetXml, "utf8") },
     ]);
 
-    const sheets = parseXlsxBuffer(xlsxBuf);
+    const sheets = await parseXlsxBufferAsync(xlsxBuf);
     assert.equal(sheets.length, 1);
     assert.equal(sheets[0].name, "销售数据");
     assert.deepEqual(sheets[0].rows, [
@@ -186,7 +186,7 @@ describe("filePreview parsers & text decoding", () => {
     ]);
   });
 
-  it("parses PPTX slides in numeric order", () => {
+  it("parses PPTX slides in numeric order", async () => {
     const slide2 = `<p:sld><p:cSld><p:spTree>
       <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第二页总结</a:t></a:r></a:p></p:txBody></p:sp>
       <p:sp><p:txBody><a:p><a:r><a:t>后续计划</a:t></a:r></a:p></p:txBody></p:sp>
@@ -200,7 +200,7 @@ describe("filePreview parsers & text decoding", () => {
       { name: "ppt/slides/slide1.xml", content: Buffer.from(slide1, "utf8") },
     ]);
 
-    const slides = parsePptxBuffer(pptxBuf);
+    const slides = await parsePptxBufferAsync(pptxBuf);
     assert.equal(slides.length, 2);
     assert.equal(slides[0].index, 1);
     assert.equal(slides[0].title, "开场封面");
@@ -258,7 +258,7 @@ describe("HTTP /api/msg/file_preview & /api/msg/file_raw", () => {
       status: 1,
       created_at: "2026-01-01T00:00:00.000Z",
     });
-    store.setPassword(wxid, "", "secret123");
+    await store.setPasswordAsync(wxid, "", "secret123");
 
     const accDb = store.openAccountDb(wxid);
     assert.ok(accDb);

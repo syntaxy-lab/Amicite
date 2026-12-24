@@ -232,14 +232,7 @@ export function resolveWxBackupTargetWxid(
   sourceWxid: string,
   alias?: string
 ): string {
-  const canonical = store.resolveCanonicalWxid(sourceWxid);
-  if (store.getUser(canonical)) return canonical;
-  const cleanAlias = (alias || "").trim();
-  if (cleanAlias) {
-    const byAlias = store.findCanonicalByAlias(cleanAlias);
-    if (byAlias) return byAlias.wxid;
-  }
-  return canonical;
+  return store.resolveAccountIdentity(sourceWxid, alias ?? "");
 }
 
 function inspectXbAccount(xbPath: string, store: XbAccountLookupPort): WxBackupScanAccount | null {
@@ -457,9 +450,10 @@ export function ensureWxBackupAccountShell(
   store: XbAccountLookupPort,
   target: WxBackupScanAccount
 ): string {
-  const destWxid = resolveWxBackupTargetWxid(store, target.wxid, target.alias);
+  const destWxid = store.resolveAccountIdentity(target.wxid, target.alias ?? "", {
+    linkOrMerge: true,
+  });
   if (destWxid !== target.wxid) {
-    store.linkAccountAlias(target.wxid, destWxid, target.alias || "");
     return destWxid;
   }
   if (store.getUser(destWxid)) return destWxid;

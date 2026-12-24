@@ -4,13 +4,14 @@ import type { AppConfig } from "../core/config.js";
 import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { MediaServer } from "../media/mediaServer.js";
-import { openWxBackupDbReadOnly } from "../xb-parser/xbScanner.js";
-import { normalizeWxBackupTimestamp, sqliteCursorValue, toSafeNumber } from "../xb-parser/xbTypes.js";
 import { inspectSharedXbSyncState, isXbFileSyncedToAccountDb } from "./localXbFastSync.js";
+import {
+  accountHasRecentXbActivity,
+  collectWeChatAccountDirs,
+  ENCRYPTED_TEMP_FILE_RE,
+  TRANSFER_BUCKET_NAMES,
+} from "./protocolTempCleanup.js";
 
-const ENCRYPTED_OR_TEMP_FILE_RE =
-  /^(?:Backup\.db(?:-(?:shm|wal|journal))?|BAK_\d+(?:_.*)?|.*\.(?:tmp|temp|part|enc_tmp))$/i;
-const BUCKET_NAMES = ["MigrationFiles", "BackupFiles"] as const;
 const LOW_DISK_FREE_BYTES = 12 * 1024 * 1024 * 1024;
 const LOW_DISK_FREE_RATIO = 0.06;
 const LOW_DISK_CACHE_WARN_BYTES = 64 * 1024 * 1024;
@@ -78,11 +79,18 @@ function buildTempCacheBaseKey(cfg: AppConfig, store: SqliteStore): string {
 function buildTempCacheKey(
   cfg: AppConfig,
   store: SqliteStore,
-  activeUploadSet: Set<string>
+  activeUploadSet: Set<string>,
+  minEncryptedAgeMs = 0
 ): string {
   const base = buildTempCacheBaseKey(cfg, store);
-  if (activeUploadSet.size === 0) return base;
-  return `${base}|active:${[...activeUploadSet].sort().join(",")}`;
+  const parts = [base];
+  if (activeUploadSet.size > 0) {
+    parts.push(`active:${[...activeUploadSet].sort().join(",")}`);
+  }
+  if (minEncryptedAgeMs > 0) {
+    parts.push(`age:${minEncryptedAgeMs}`);
+  }
+  return parts.join("|");
 }
 
 export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore): void {
@@ -379,27 +387,6 @@ async function resolveUniqueRoots(cfg: AppConfig, store: SqliteStore): Promise<s
   return [...byInode.values()].map((item) => item.path);
 }
 
-async function findAccountDirsInRoot(root: string): Promise<string[]> {
-  const out: string[] = [];
-  for (const base of [
-    path.join(root, "data", "WeChatFiles"),
-    path.join(root, "WeChatFiles"),
-  ]) {
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(base, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.name.startsWith(".") && entry.isDirectory()) {
-        out.push(path.join(base, entry.name));
-      }
-    }
-  }
-  return out;
-}
-
 const SKIP_DIRECT_ACCOUNT_DIRS = new Set([
   "WeChatFiles",
   "data",
@@ -504,12 +491,16 @@ async function scanSubtreeTargets(params: {
   collectUnreferencedMigrationFiles: boolean;
   encryptedOut: Array<{ path: string; size: number }>;
   migrationCandidatesOut: MigrationCandidate[];
+  minEncryptedAgeMs?: number;
+  nowMs?: number;
   depth?: number;
   counter?: { walked: number };
 }): Promise<void> {
   const depth = params.depth ?? 0;
   if (depth > 5) return;
   const counter = params.counter ?? { walked: 0 };
+  const minEncryptedAgeMs = Math.max(0, params.minEncryptedAgeMs ?? 0);
+  const nowMs = params.nowMs ?? Date.now();
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(params.dirPath, { withFileTypes: true });
@@ -543,7 +534,7 @@ async function scanSubtreeTargets(params: {
     ) {
       continue;
     }
-    if (!params.collectUnreferencedMigrationFiles && !ENCRYPTED_OR_TEMP_FILE_RE.test(entry.name)) {
+    if (!params.collectUnreferencedMigrationFiles && !ENCRYPTED_TEMP_FILE_RE.test(entry.name)) {
       continue;
     }
     fileEntries.push({ name: entry.name, full, nextRel });
@@ -554,25 +545,28 @@ async function scanSubtreeTargets(params: {
     const stats = await Promise.all(
       batch.map(async (f) => {
         try {
-          return (await fs.promises.stat(f.full)).size;
+          return await fs.promises.stat(f.full);
         } catch {
-          return -1;
+          return null;
         }
       })
     );
     for (let j = 0; j < batch.length; j += 1) {
-      const size = stats[j] ?? -1;
-      if (size < 0) continue;
+      const st = stats[j];
+      if (!st) continue;
       const item = batch[j]!;
-      if (ENCRYPTED_OR_TEMP_FILE_RE.test(item.name)) {
-        params.encryptedOut.push({ path: item.full, size });
+      if (ENCRYPTED_TEMP_FILE_RE.test(item.name)) {
+        if (minEncryptedAgeMs > 0 && nowMs - st.mtimeMs < minEncryptedAgeMs) {
+          continue;
+        }
+        params.encryptedOut.push({ path: item.full, size: st.size });
       } else if (params.collectUnreferencedMigrationFiles && params.bucketName === "MigrationFiles") {
         const bucketRel = `${params.bucketName}/${item.nextRel}`;
         const accountRel = `${params.accountDirName}/${bucketRel}`;
         const fullWeChatRel = `WeChatFiles/${accountRel}`;
         params.migrationCandidatesOut.push({
           path: item.full,
-          size,
+          size: st.size,
           keys: [bucketRel, accountRel, fullWeChatRel],
         });
       }
@@ -600,11 +594,7 @@ async function scanSubtreeTargets(params: {
 }
 
 function resolveAccountCanonicalWxid(store: SqliteStore, accountDirName: string): string {
-  const resolved = store.resolveCanonicalWxid(accountDirName);
-  if (resolved !== accountDirName || store.getUser(resolved)) {
-    return resolved;
-  }
-  return store.findCanonicalByAlias(accountDirName)?.wxid || resolved;
+  return store.resolveAccountIdentity(accountDirName);
 }
 
 function isAccountDirActiveUpload(
@@ -703,79 +693,7 @@ function verifyXbCoverageAgainstDb(
     canonicalWxid,
     useCache: false,
   });
-  if (fastSynced.synced) {
-    return { synced: true, hasRows: fastSynced.hasRows };
-  }
-
-  // 2. 回退校验：读取 .xb 头部计数与首/中/末样本消息是否存在于当前 AccountDb
-  try {
-    const { db: xbDb, close } = openWxBackupDbReadOnly(xbPath);
-    try {
-      const hasChat = xbDb
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wx_chat' LIMIT 1")
-        .get() as { name?: string } | undefined;
-      if (!hasChat?.name) return { synced: true, hasRows: false };
-
-      const bounds = xbDb
-        .prepare("SELECT COUNT(*) AS cnt, MIN(rowid) AS min_rid, MAX(rowid) AS max_rid FROM wx_chat")
-        .get() as {
-        cnt: number | bigint;
-        min_rid: number | bigint | null;
-        max_rid: number | bigint | null;
-      };
-      const totalInXb = toSafeNumber(bounds?.cnt);
-      if (totalInXb <= 0) return { synced: true, hasRows: false };
-
-      const summary = accountDb.getSummary();
-      if (summary.messages_count < totalInXb) {
-        return { synced: false, hasRows: true };
-      }
-
-      const prevFastPath = accountDb.getMetaString("xb_fast_path");
-      if (
-        prevFastPath &&
-        safeRealpathSync(prevFastPath) === safeRealpathSync(xbPath) &&
-        accountDb.getMetaNumber("xb_fast_count") === totalInXb &&
-        accountDb.getMetaString("xb_fast_max_rowid") === String(sqliteCursorValue(bounds?.max_rid) ?? "")
-      ) {
-        return { synced: true, hasRows: true };
-      }
-
-      const sampleRows: Array<{ session?: string; create_time?: number | bigint | string }> = [];
-      const firstRow = xbDb
-        .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid ASC LIMIT 1")
-        .get() as { session?: string; create_time?: number | bigint | string } | undefined;
-      if (firstRow) sampleRows.push(firstRow);
-      if (totalInXb > 2) {
-        const midRow = xbDb
-          .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid ASC LIMIT 1 OFFSET ?")
-          .get(Math.floor(totalInXb / 2)) as
-          | { session?: string; create_time?: number | bigint | string }
-          | undefined;
-        if (midRow) sampleRows.push(midRow);
-      }
-      const lastRow = xbDb
-        .prepare("SELECT session, create_time FROM wx_chat WHERE session != '' ORDER BY rowid DESC LIMIT 1")
-        .get() as { session?: string; create_time?: number | bigint | string } | undefined;
-      if (lastRow) sampleRows.push(lastRow);
-
-      let checkedSamples = 0;
-      for (const sample of sampleRows) {
-        const sess = (sample.session || "").trim();
-        const ts = normalizeWxBackupTimestamp(sample.create_time);
-        if (!sess || ts <= 0) continue;
-        checkedSamples += 1;
-        if (!accountDb.hasMessageAtTime(sess, ts)) {
-          return { synced: false, hasRows: true };
-        }
-      }
-      return { synced: checkedSamples > 0, hasRows: true };
-    } finally {
-      close();
-    }
-  } catch {
-    return { synced: false, hasRows: true };
-  }
+  return { synced: fastSynced.synced, hasRows: fastSynced.hasRows };
 }
 
 async function targetHasMatchingFile(
@@ -938,7 +856,7 @@ async function evaluateRedundantSourceDir(params: {
           lower.endsWith(".xb") || lower.endsWith(".xb-wal") || lower.endsWith(".xb-shm");
         const isInBucketMedia =
           /^(?:BackupFiles|MigrationFiles)\/[^/]+\/media\//.test(item.rel) &&
-          !ENCRYPTED_OR_TEMP_FILE_RE.test(item.name) &&
+          !ENCRYPTED_TEMP_FILE_RE.test(item.name) &&
           !isXbOrSidecar;
         if (isInBucketMedia) {
           mediaFilesChecked += 1;
@@ -996,9 +914,16 @@ async function scanAllCleanupTargets(
   cfg: AppConfig,
   store: SqliteStore,
   activeUploadSet: Set<string>,
-  opts?: { includeUnreferencedCandidates?: boolean; activeWxBackupImportWxids?: Set<string> }
+  opts?: {
+    includeUnreferencedCandidates?: boolean;
+    activeWxBackupImportWxids?: Set<string>;
+    minEncryptedAgeMs?: number;
+    nowMs?: number;
+  }
 ): Promise<ScannedCleanupTargets> {
   const includeUnreferencedCandidates = opts?.includeUnreferencedCandidates !== false;
+  const minEncryptedAgeMs = Math.max(0, opts?.minEncryptedAgeMs ?? 0);
+  const nowMs = opts?.nowMs ?? Date.now();
   const scannedRoots = await resolveUniqueRoots(cfg, store);
   const { protectedRoots, liveAccountWeChatFilesDirs } = buildProtectedTargetAccountDirs(cfg, store);
   const encryptedFiles: Array<{ root: string; path: string; size: number }> = [];
@@ -1081,7 +1006,7 @@ async function scanAllCleanupTargets(
       }
     }
 
-    const accountDirs = await findAccountDirsInRoot(root);
+    const accountDirs = await collectWeChatAccountDirs(root);
     for (const accountDir of accountDirs) {
       const accountDirName = path.basename(accountDir);
       const canonicalWxid = resolveAccountCanonicalWxid(store, accountDirName);
@@ -1140,9 +1065,15 @@ async function scanAllCleanupTargets(
           continue;
         }
       }
+      if (
+        minEncryptedAgeMs > 0 &&
+        (await accountHasRecentXbActivity(accountDir, minEncryptedAgeMs, nowMs))
+      ) {
+        continue;
+      }
       const unreferencedSafeToClean =
         (accountDb?.getSummary().messages_count ?? 0) > 0 || !xbState.hasRows;
-      for (const bucketName of BUCKET_NAMES) {
+      for (const bucketName of TRANSFER_BUCKET_NAMES) {
         const bucketDir = path.join(accountDir, bucketName);
         let subEntries: fs.Dirent[];
         try {
@@ -1152,9 +1083,12 @@ async function scanAllCleanupTargets(
         }
         for (const sub of subEntries) {
           const fullSub = path.join(bucketDir, sub.name);
-          if (sub.isFile() && ENCRYPTED_OR_TEMP_FILE_RE.test(sub.name)) {
+          if (sub.isFile() && ENCRYPTED_TEMP_FILE_RE.test(sub.name)) {
             try {
               const st = await fs.promises.stat(fullSub);
+              if (minEncryptedAgeMs > 0 && nowMs - st.mtimeMs < minEncryptedAgeMs) {
+                continue;
+              }
               if (!seenFilePaths.has(fullSub)) {
                 seenFilePaths.add(fullSub);
                 encryptedFiles.push({ root, path: fullSub, size: st.size });
@@ -1181,6 +1115,8 @@ async function scanAllCleanupTargets(
             collectUnreferencedMigrationFiles,
             encryptedOut: encLocal,
             migrationCandidatesOut: migrationCandidatesLocal,
+            minEncryptedAgeMs,
+            nowMs,
           });
 
           for (const item of encLocal) {
@@ -1315,8 +1251,11 @@ export async function inspectStorageTempCache(params: {
   forceRefresh?: boolean;
   activeUploadWxids?: Iterable<string>;
   activeWxBackupImportWxids?: Iterable<string>;
+  minEncryptedAgeMs?: number;
+  nowMs?: number;
 }): Promise<StorageTempCacheReport> {
   const { cfg, store, mediaServer } = params;
+  const minEncryptedAgeMs = Math.max(0, params.minEncryptedAgeMs ?? 0);
   const bypassCache = Boolean(params.force || params.forceRefresh);
   const activeUploadSet = new Set<string>();
   if (params.activeUploadWxids) {
@@ -1332,7 +1271,7 @@ export async function inspectStorageTempCache(params: {
       if (clean) activeImportSet.add(clean);
     }
   }
-  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
+  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet, minEncryptedAgeMs);
 
   if (!bypassCache) {
     const cached = tempCacheReportCache.get(cacheKey);
@@ -1348,6 +1287,8 @@ export async function inspectStorageTempCache(params: {
   const task = (async (): Promise<StorageTempCacheReport> => {
     const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet, {
       activeWxBackupImportWxids: activeImportSet,
+      minEncryptedAgeMs,
+      nowMs: params.nowMs,
     });
     const disk = await readDiskSpace([
       ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
@@ -1461,8 +1402,11 @@ export async function executeDeepTempCacheCleanup(params: {
   cleanupImportedDirs?: string[];
   activeUploadWxids?: Iterable<string>;
   activeWxBackupImportWxids?: Iterable<string>;
+  minEncryptedAgeMs?: number;
+  nowMs?: number;
 }): Promise<DeepTempCacheCleanupResult> {
   const { cfg, store, mediaServer } = params;
+  const minEncryptedAgeMs = Math.max(0, params.minEncryptedAgeMs ?? 0);
   const activeUploadSet = new Set<string>();
   if (params.activeUploadWxids) {
     for (const id of params.activeUploadWxids) {
@@ -1478,13 +1422,15 @@ export async function executeDeepTempCacheCleanup(params: {
     }
   }
 
-  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet);
+  const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet, minEncryptedAgeMs);
   const cachedEntry = tempCacheReportCache.get(cacheKey);
   const prevReport = cachedEntry && Date.now() < cachedEntry.expiresAt ? cachedEntry.report : null;
 
   const targets = await scanAllCleanupTargets(cfg, store, activeUploadSet, {
     includeUnreferencedCandidates: Boolean(params.includeUnreferencedMigration),
     activeWxBackupImportWxids: activeImportSet,
+    minEncryptedAgeMs,
+    nowMs: params.nowMs,
   });
   const diskCandidates = [
     ...(cfg.localMediaDir ? [cfg.localMediaDir] : []),
@@ -1701,6 +1647,8 @@ export async function executeDeepTempCacheCleanup(params: {
       forceRefresh: true,
       activeUploadWxids: activeUploadSet,
       activeWxBackupImportWxids: activeImportSet,
+      minEncryptedAgeMs,
+      nowMs: params.nowMs,
     });
   }
 

@@ -10,9 +10,9 @@ import { computeLongestStreak, extractKeywordsFromTexts } from "../src/db/accoun
 import { isSqliteBusyError } from "../src/db/accountDb.js";
 import { SqliteStore } from "../src/db/sqliteStore.js";
 import { buildServer } from "../src/api/server.js";
-import { AppLogStore, appLogStore } from "../src/logger.js";
+import { AppLogStore, appLogStore } from "../src/core/logger.js";
 import { MediaServer, readCachedMediaDataUri } from "../src/media/mediaServer.js";
-import { WECHAT_EMOJI_DEFS, getWeChatEmojiSearchVariants } from "../src/db/wechatEmojiTable.js";
+import { WECHAT_EMOJI_DEFS, getWeChatEmojiSearchVariants } from "../src/shared/wechatEmojiCatalog.js";
 import { findWeChatEmojiByToken } from "../client/src/lib/wechatEmoji.js";
 
 const tempDirs: string[] = [];
