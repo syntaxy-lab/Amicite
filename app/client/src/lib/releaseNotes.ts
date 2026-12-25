@@ -14,6 +14,25 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.34",
+    date: "2026-12-26",
+    summary: "修复多账号扫码登录串号循环、备份失败诊断与存储扫描卡顿",
+    changes: [
+      {
+        kind: "fix",
+        text: "修复多账号重登扫码循环：身份解析改为仅按 wxid 精确匹配，不再以第一个在线账号顶替目标账号；扫错账号时不再拼凑身份，状态 17 定向重登增加次数上限，未知协议状态码超时后明确报错而非无限等待。",
+      },
+      {
+        kind: "fix",
+        text: "备份失败时记录原始 backup_status、code 与传输进度诊断信息，不再只有一句“数据库出错”；新增备份前磁盘空间预检，空间不足时提前拦截并提示清理，避免长时间传输后才失败。",
+      },
+      {
+        kind: "improve",
+        text: "存储清理扫描缓存由 180 秒延长至 600 秒并改为后台异步刷新，解决 temp_cache 接口每次约 9 秒的卡顿；同时避免清理后旧扫描报告复活、刷新失败反复重扫。",
+      },
+    ],
+  },
+  {
     version: "1.1.33",
     date: "2026-12-24",
     summary: "根除微备份 .xb 异或密钥差异导致的反复乱码，支持旧库原地自动修复与统计重建",
