@@ -42,7 +42,15 @@ export interface ProtocolQrMeta {
   statusWxid?: string;
   deviceName?: string;
   updatedAt: number;
+  /** 会话绝对创建时间，poll 刷新 updatedAt 不得延长其寿命。 */
+  createdAt?: number;
   lastState?: LoginQrState;
+  /** 上次 poll 的原始状态码（字符串形式，缺失记为 missing），用于按原始码去重日志。 */
+  lastRawStatus?: string;
+  /** 首次连续收到未知/缺失状态码的时间；收到已知码后清除。 */
+  unknownStatusSince?: number;
+  /** 状态 17 触发定向重登的累计次数，防止反复请求登录接口。 */
+  restartCount?: number;
   forceFreshQr?: boolean;
 }
 
@@ -181,7 +189,16 @@ export function mapProtocolQrState(statusNum: unknown): LoginQrState {
   if (s === 15 || s === 17 || s === 18) return "error";
   if (s === 16) return "captcha_required";
   if (s === 30) return "lan_verify";
-  return "qr_ready";
+  // 未知状态码不能伪装成 qr_ready：那会让前端以为又回到了扫码阶段，
+  // 掩盖协议端的新状态并诱发重复扫码。映射为 confirming 继续等待，
+  // 原始状态码由调用方记录日志（见 directProtocolDriver.pollQrLogin）。
+  return "confirming";
+}
+
+const KNOWN_PROTOCOL_QR_STATUS = new Set([1, 2, 3, 10, 11, -2, 12, 13, 14, 15, 16, 17, 18, 30]);
+
+export function isKnownProtocolQrStatus(statusNum: unknown): boolean {
+  return KNOWN_PROTOCOL_QR_STATUS.has(Number(statusNum));
 }
 
 /**

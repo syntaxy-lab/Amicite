@@ -51,6 +51,8 @@ export class AccountSessionManager {
   private inFlightSync: Promise<RemoteAccountDescriptor[]> | null = null;
   private lastAccountSyncAt = 0;
   private lastRemoteAccounts: RemoteAccountDescriptor[] = [];
+  /** 同步得到的协议端原始账号状态（未经手动退出等本地策略改写），供重登确认校验。 */
+  private lastRemoteAccountsRaw: RemoteAccountDescriptor[] = [];
   private onRemoteAccounts?: (accounts: RemoteAccountDescriptor[]) => void;
 
   setRemoteAccountsObserver(observer: (accounts: RemoteAccountDescriptor[]) => void): void {
@@ -243,6 +245,7 @@ export class AccountSessionManager {
         return [];
       }
       this.lastRemoteAccounts = remoteUsers;
+      this.lastRemoteAccountsRaw = remoteUsers;
       this.lastAccountSyncAt = Date.now();
       const localUsers = this.store.listUsers();
       const localByWxid = new Map(localUsers.map((u) => [u.wxid, u]));
@@ -571,16 +574,30 @@ export class AccountSessionManager {
     if (polled.state === "confirmed" || polled.state === "already_online") {
       let acc = polled.account;
       if (!acc?.wxid) {
-        await this.syncAccountsWithDriver({ force: true });
-        const byTarget = existing.targetWxid ? this.store.getUser(existing.targetWxid) : undefined;
-        const onlineUsers = this.store.listUsers().filter((u) => u.status === 1);
-        const fallbackUser = byTarget ?? (onlineUsers.length === 1 ? onlineUsers[0] : undefined);
-        if (fallbackUser) {
+        const remoteAccounts = await this.syncAccountsWithDriver({ force: true });
+        // 不能凭本地已有目标账号就顶替确认结果：通用二维码被别的账号扫时，
+        // 协议端确认但不回 wxid，目标账号本地存在并不代表它已上线。
+        // 必须以同步后的协议端原始列表为准，目标身份组任一 ID status=1 才算重登成功；
+        // 否则保持 confirming 等待。无目标时也只允许协议端恰好一个在线账号兜底。
+        const rawRemote =
+          this.lastRemoteAccountsRaw.length > 0 ? this.lastRemoteAccountsRaw : remoteAccounts;
+        const onlineRemote = rawRemote.filter((u) => Number(u.status) === 1 && u.wxid);
+        let fallbackRemote: RemoteAccountDescriptor | undefined;
+        if (existing.targetWxid) {
+          const identityGroup = new Set(this.collectIdentityGroup(existing.targetWxid));
+          fallbackRemote = onlineRemote.find((u) => identityGroup.has(u.wxid));
+        } else if (onlineRemote.length === 1) {
+          fallbackRemote = onlineRemote[0];
+        }
+        if (fallbackRemote) {
+          const localUser =
+            this.store.getUser(fallbackRemote.wxid) ??
+            (existing.targetWxid ? this.store.getUser(existing.targetWxid) : undefined);
           acc = {
-            wxid: fallbackUser.wxid,
-            nickname: fallbackUser.nickname,
-            alias: fallbackUser.alias,
-            head: fallbackUser.head,
+            wxid: localUser?.wxid ?? fallbackRemote.wxid,
+            nickname: fallbackRemote.nickname || localUser?.nickname || fallbackRemote.wxid,
+            alias: fallbackRemote.alias ?? localUser?.alias,
+            head: fallbackRemote.head || localUser?.head || "",
           };
         }
       }

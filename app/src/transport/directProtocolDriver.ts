@@ -2,6 +2,7 @@ import { appLogStore } from "../core/logger.js";
 import { restartProtocolContainerIfPresent } from "../docker/dockerEngineClient.js";
 import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 import {
+  isKnownProtocolQrStatus,
   mapProtocolBackupPhase,
   mapProtocolQrState,
   normalizeProgressRatio,
@@ -56,10 +57,13 @@ const MAX_PROTOCOL_SESSIONS = 64;
 const PROTOCOL_SESSION_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_LOCAL_FREQ_SETTLE_MS = 3200;
 const DEFAULT_PROTOCOL_RESET_COOLDOWN_MS = 90_000;
+const DEFAULT_UNKNOWN_QR_STATUS_TIMEOUT_MS = 90_000;
+const MAX_QR_RESTARTS_ON_STATUS_17 = 2;
 
 export interface DirectProtocolDriverOptions {
   localFreqSettleMs?: number;
   protocolResetCooldownMs?: number;
+  unknownQrStatusTimeoutMs?: number;
   resetProtocolProcess?: () => Promise<boolean>;
   canResetProtocol?: () => boolean | Promise<boolean>;
 }
@@ -74,6 +78,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private readonly sessions = new Map<string, ProtocolQrMeta>();
   private readonly localFreqSettleMs: number;
   private readonly protocolResetCooldownMs: number;
+  private readonly unknownQrStatusTimeoutMs: number;
   private readonly customResetProtocol?: () => Promise<boolean>;
   private canResetProtocol?: () => boolean | Promise<boolean>;
   private lastProtocolResetAt = 0;
@@ -84,6 +89,8 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     this.localFreqSettleMs = opts.localFreqSettleMs ?? DEFAULT_LOCAL_FREQ_SETTLE_MS;
     this.protocolResetCooldownMs =
       opts.protocolResetCooldownMs ?? DEFAULT_PROTOCOL_RESET_COOLDOWN_MS;
+    this.unknownQrStatusTimeoutMs =
+      opts.unknownQrStatusTimeoutMs ?? DEFAULT_UNKNOWN_QR_STATUS_TIMEOUT_MS;
     this.customResetProtocol = opts.resetProtocolProcess;
     this.canResetProtocol = opts.canResetProtocol;
   }
@@ -139,7 +146,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
 
   private pruneQrSessions(now = Date.now()): void {
     for (const [id, meta] of this.sessions) {
-      if (now - meta.updatedAt > PROTOCOL_SESSION_TTL_MS) {
+      if (now - (meta.createdAt ?? meta.updatedAt) > PROTOCOL_SESSION_TTL_MS) {
         this.sessions.delete(id);
       }
     }
@@ -338,7 +345,12 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       statusWxid: effectiveHint,
       deviceName: cleanDeviceName || undefined,
       updatedAt: now,
+      createdAt: now,
       lastState: state,
+      lastRawStatus: data.status === undefined || data.status === null || data.status === "" ? "missing" : String(data.status),
+      unknownStatusSince:
+        !issuedFreshQr && !isKnownProtocolQrStatus(data.status) ? now : undefined,
+      restartCount: 0,
       forceFreshQr: forceFreshQr && !issuedFreshQr,
     });
 
@@ -378,6 +390,18 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         msg: typeof u.backup_msg === "string" ? u.backup_msg.trim() : "",
         transferMode,
         haveChat,
+        rawStatus:
+          u.backup_status === undefined || u.backup_status === null || u.backup_status === ""
+            ? undefined
+            : Number.isFinite(Number(u.backup_status))
+            ? Number(u.backup_status)
+            : undefined,
+        rawCode:
+          u.code === undefined || u.code === null || u.code === ""
+            ? undefined
+            : Number.isFinite(Number(u.code))
+            ? Number(u.code)
+            : undefined,
       };
       out.push({
         wxid,
@@ -398,10 +422,12 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private async resolveProtocolAccount(
     meta: ProtocolQrMeta,
     data: ProtocolStatusResponse,
-    opts?: { allowSingleUserFallback?: boolean; retryOnEmpty?: boolean }
+    opts?: { retryOnEmpty?: boolean }
   ): Promise<{ account?: QrLoginPollResult["account"]; online: boolean }> {
     const directWxid = String(data.wxid || data.w || "");
-    if (directWxid && data.nickname && data.head) {
+    const hintWxid = String(meta.wxidHint || "");
+    const identityMismatch = Boolean(directWxid && hintWxid && directWxid !== hintWxid);
+    if (!identityMismatch && directWxid && data.nickname && data.head) {
       return {
         account: {
           wxid: directWxid,
@@ -422,19 +448,48 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         ? listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw)
         : [];
       const onlineUsers = users.filter((u) => Number(u.status) === 1 && u.wxid);
+      const hintUser = hintWxid ? users.find((u) => u.wxid === hintWxid) : undefined;
+      const directUser = directWxid ? users.find((u) => u.wxid === directWxid) : undefined;
+
+      if (identityMismatch) {
+        // hint 与协议端回传不一致时绝不拼凑身份。唯一例外是列表能证明两者
+        // 是同一账号的两个 ID（共享非空 alias），此时以协议端 directWxid 为准。
+        const sharedAlias = String(data.alias || directUser?.alias || "").trim();
+        const sameAccountByAlias = Boolean(
+          sharedAlias && hintUser?.alias && String(hintUser.alias).trim() === sharedAlias
+        );
+        if (!sameAccountByAlias) {
+          if (attempt < retryDelays.length) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            continue;
+          }
+          return { account: undefined, online: false };
+        }
+      }
+
+      // 有明确目标账号（hint 或协议端回传 wxid）时只认 wxid 精确匹配：
+      // 昵称可能重名，onlineUsers[0] 兜底会在多账号时把第一个在线账号
+      // 顶替成本次登录结果。无明确目标时昵称也必须唯一，且只允许单账号兜底。
+      const hasExplicitTarget = Boolean(hintWxid || directWxid);
+      const nicknameMatches =
+        !hasExplicitTarget && data.nickname
+          ? users.filter((u) => u.nickname === data.nickname)
+          : [];
       const matched =
-        (meta.wxidHint && users.find((u) => u.wxid === meta.wxidHint)) ||
-        (directWxid && users.find((u) => u.wxid === directWxid)) ||
-        (data.nickname && users.find((u) => u.nickname === data.nickname)) ||
-        (opts?.allowSingleUserFallback
+        directUser ||
+        hintUser ||
+        (nicknameMatches.length === 1 ? nicknameMatches[0] : undefined) ||
+        (!hasExplicitTarget
           ? onlineUsers.length === 1
             ? onlineUsers[0]
             : users.length === 1
             ? users[0]
             : undefined
-          : (onlineUsers[0] ?? users[0]));
+          : undefined);
 
-      const resolvedWxid = String(directWxid || matched?.wxid || meta.wxidHint || "");
+      // directWxid 是协议端明确回传的账号，可信；hint 只是本地期望，
+      // 协议端列表里找不到时不能凭 hint 捏造一个已确认账号。
+      const resolvedWxid = String(directWxid || matched?.wxid || "");
       if (resolvedWxid && (matched || !opts?.retryOnEmpty || attempt === retryDelays.length)) {
         return {
           account: {
@@ -463,7 +518,9 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       return { state: "expired", message: "会话已过期，请刷新二维码" };
     }
     const now = Date.now();
-    if (now - meta.updatedAt > PROTOCOL_SESSION_TTL_MS) {
+    // 会话寿命按绝对创建时间计算：poll 只刷新 updatedAt 做 LRU 排序，
+    // 不能让 confirming/未知状态靠持续轮询无限续命。
+    if (now - (meta.createdAt ?? meta.updatedAt) > PROTOCOL_SESSION_TTL_MS) {
       this.sessions.delete(sessionId);
       return { state: "expired", message: "会话已过期，请刷新二维码" };
     }
@@ -481,22 +538,71 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       `/api/wx/status?${sp.toString()}`,
       { method: "GET", timeoutMs: 12_000 }
     );
+    const rawStatusText =
+      data.status === undefined || data.status === null || data.status === ""
+        ? "missing"
+        : String(data.status);
     const rawNum = Number(data.status);
-    let state: LoginQrState =
-      rawNum === 0 ? (meta.lastState ?? "qr_ready") : mapProtocolQrState(data.status);
+    const knownStatus = isKnownProtocolQrStatus(data.status);
+    let state: LoginQrState = mapProtocolQrState(data.status);
+    // 按原始状态码变化记录，而不是语义 state：12(confirming)->99(未知,confirming)
+    // 这类序列正是定位 14/15/17 前置状态所需的证据，不能被去重吞掉。
+    if (meta.lastRawStatus !== rawStatusText) {
+      appLogStore.info(
+        "app",
+        `扫码登录状态变化 cid=${meta.cid} raw_status=${rawStatusText} state=${state}` +
+          (meta.wxidHint ? ` target=${meta.wxidHint}` : "")
+      );
+      if (!knownStatus) {
+        appLogStore.warn(
+          "app",
+          `扫码登录收到未知协议状态码 cid=${meta.cid} raw_status=${rawStatusText}，已按 confirming 继续等待` +
+            (meta.wxidHint ? ` target=${meta.wxidHint}` : "")
+        );
+      }
+    }
+    meta.lastRawStatus = rawStatusText;
+    if (!knownStatus) {
+      // 未知/缺失/0 状态只允许短暂等待协议端恢复；正常 confirming(12) 是已知码，
+      // 不受此超时影响。超时转 error 并带原始码，避免前端无限轮询死等。
+      meta.unknownStatusSince ??= now;
+      if (now - meta.unknownStatusSince > this.unknownQrStatusTimeoutMs) {
+        this.sessions.delete(sessionId);
+        return {
+          state: "error",
+          message:
+            `协议端返回未知登录状态（raw_status=${rawStatusText}），等待超时，` +
+            "请从账号列表点击重新登录",
+        };
+      }
+      state = "confirming";
+    } else {
+      meta.unknownStatusSince = undefined;
+    }
     let account: QrLoginPollResult["account"];
     let accountOnline: boolean | undefined;
     let fallbackMsg: string | undefined;
 
     if (rawNum === 17) {
-      const resolved = await this.resolveProtocolAccount(meta, data, {
-        allowSingleUserFallback: true,
-      });
+      const resolved = await this.resolveProtocolAccount(meta, data);
       account = resolved.account;
       accountOnline = resolved.online;
+      if (!account?.wxid && meta.wxidHint) {
+        // 协议端说账号已存在但列表里解析不到（别名未绑定等），
+        // 仍可用明确的目标账号定向重登，而不是报错让用户手动重试。
+        account = { wxid: meta.wxidHint, nickname: meta.wxidHint, head: "" };
+        accountOnline = false;
+      }
       if (account?.wxid && resolved.online && !meta.forceFreshQr) {
         state = "already_online";
         fallbackMsg = "该微信号已在协议端在线，已自动接入本地账号列表";
+        this.sessions.delete(sessionId);
+      } else if (account?.wxid && (meta.restartCount ?? 0) >= MAX_QR_RESTARTS_ON_STATUS_17) {
+        // 状态 17 反复出现说明定向重登没有被协议端接受（如别名未绑定），
+        // 继续请求登录接口只会触发 1104 频控。封顶后转 error 让用户从账号列表重试。
+        state = "error";
+        fallbackMsg =
+          "该微信号已在协议端存在，但多次定向重登未被接受，请从账号列表点击重新登录";
         this.sessions.delete(sessionId);
       } else if (account?.wxid) {
         try {
@@ -508,6 +614,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
           if (restarted.state === "already_online") {
             this.sessions.delete(sessionId);
           } else if (nextMeta) {
+            // 保留原会话的绝对创建时间与重启计数，避免每次重启都重置寿命/上限。
+            nextMeta.createdAt = meta.createdAt ?? meta.updatedAt;
+            nextMeta.restartCount = (meta.restartCount ?? 0) + 1;
+            nextMeta.lastRawStatus = meta.lastRawStatus;
             this.sessions.set(sessionId, nextMeta);
           }
           return {

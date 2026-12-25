@@ -15,7 +15,13 @@ import {
 const LOW_DISK_FREE_BYTES = 12 * 1024 * 1024 * 1024;
 const LOW_DISK_FREE_RATIO = 0.06;
 const LOW_DISK_CACHE_WARN_BYTES = 64 * 1024 * 1024;
-const TEMP_CACHE_TTL_MS = 180_000;
+// 全量扫描在 NAS 上可达数秒到十余秒，180s TTL 会让分钟级轮询每次都重扫并与备份抢 IO。
+// 10 分钟 TTL + 过期后 stale-while-revalidate（先返回旧报告、后台刷新）。
+export const TEMP_CACHE_TTL_MS = 600_000;
+/** 备份开始前空间预检的保守拦截线：低于此剩余空间大概率在解密阶段耗尽。 */
+export const BACKUP_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
+/** SWR 后台刷新失败后旧报告的退避续命时长，避免扫完即重扫与备份抢 IO。 */
+export const TEMP_CACHE_REFRESH_FAILURE_BACKOFF_MS = 60_000;
 
 export interface StorageDetectedDir {
   path: string;
@@ -67,6 +73,51 @@ const tempCacheReportCache = new Map<
 >();
 const tempCacheInFlight = new Map<string, Promise<StorageTempCacheReport>>();
 
+/**
+ * 扫描代际守卫：invalidate / force 刷新 / 清理写回都会递增代际，
+ * 旧扫描完成时若代际已变，禁止把过期报告写回缓存（SWR 复活旧报告竞态）。
+ */
+export class TempCacheGenerationGuard {
+  private globalGeneration = 0;
+  private readonly generationByKey = new Map<string, number>();
+
+  current(key: string): string {
+    return `${this.globalGeneration}:${this.generationByKey.get(key) ?? 0}`;
+  }
+
+  bump(key: string): string {
+    this.generationByKey.set(key, (this.generationByKey.get(key) ?? 0) + 1);
+    return this.current(key);
+  }
+
+  bumpMatching(matches: (key: string) => boolean, knownKeys: Iterable<string>): void {
+    const keys = new Set<string>([...knownKeys, ...this.generationByKey.keys()]);
+    for (const key of keys) {
+      if (matches(key)) this.bump(key);
+    }
+  }
+
+  bumpAll(): void {
+    this.globalGeneration += 1;
+  }
+
+  isCurrent(key: string, generation: string): boolean {
+    return this.current(key) === generation;
+  }
+}
+
+const tempCacheGenerations = new TempCacheGenerationGuard();
+
+function writeTempCacheReport(cacheKey: string, report: StorageTempCacheReport): void {
+  // 写回本身也递增代际：使此前启动、尚未完成的旧扫描全部失效，
+  // 避免它们随后覆盖这份更新的报告（如清理后的 afterReport）。
+  tempCacheGenerations.bump(cacheKey);
+  tempCacheReportCache.set(cacheKey, {
+    report,
+    expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
+  });
+}
+
 function buildTempCacheBaseKey(cfg: AppConfig, store: SqliteStore): string {
   return [
     cfg.dataDir ? path.resolve(cfg.dataDir) : "",
@@ -96,18 +147,21 @@ function buildTempCacheKey(
 export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore): void {
   if (cfg && store) {
     const baseKey = buildTempCacheBaseKey(cfg, store);
+    const matches = (key: string) => key === baseKey || key.startsWith(`${baseKey}|`);
+    // 先递增代际再删登记：正在跑的旧扫描完成时校验代际失败，不会复活旧报告。
+    tempCacheGenerations.bumpMatching(matches, [
+      ...tempCacheReportCache.keys(),
+      ...tempCacheInFlight.keys(),
+    ]);
     for (const key of tempCacheReportCache.keys()) {
-      if (key === baseKey || key.startsWith(`${baseKey}|`)) {
-        tempCacheReportCache.delete(key);
-      }
+      if (matches(key)) tempCacheReportCache.delete(key);
     }
     for (const key of tempCacheInFlight.keys()) {
-      if (key === baseKey || key.startsWith(`${baseKey}|`)) {
-        tempCacheInFlight.delete(key);
-      }
+      if (matches(key)) tempCacheInFlight.delete(key);
     }
     return;
   }
+  tempCacheGenerations.bumpAll();
   tempCacheReportCache.clear();
   tempCacheInFlight.clear();
 }
@@ -1273,6 +1327,14 @@ export async function inspectStorageTempCache(params: {
   }
   const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet, minEncryptedAgeMs);
 
+  const staleReport = !bypassCache
+    ? tempCacheReportCache.get(cacheKey)?.report
+    : undefined;
+  // force 刷新先递增代际，使此前启动的后台扫描完成时不得覆盖 force 结果；
+  // 普通扫描记录启动代际，invalidate/清理写回后旧扫描不得复活旧报告。
+  const scanGeneration = bypassCache
+    ? tempCacheGenerations.bump(cacheKey)
+    : tempCacheGenerations.current(cacheKey);
   if (!bypassCache) {
     const cached = tempCacheReportCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
@@ -1280,7 +1342,8 @@ export async function inspectStorageTempCache(params: {
     }
     const pending = tempCacheInFlight.get(cacheKey);
     if (pending) {
-      return pending;
+      // 已有扫描在跑：有旧报告就先返回旧的，不让轮询请求排队等全量扫描。
+      return staleReport ?? pending;
     }
   }
 
@@ -1348,12 +1411,28 @@ export async function inspectStorageTempCache(params: {
       scanned_roots: targets.scannedRoots,
       detected_dirs: targets.detectedDirs,
     };
-    tempCacheReportCache.set(cacheKey, {
-      report,
-      expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
-    });
+    if (tempCacheGenerations.isCurrent(cacheKey, scanGeneration)) {
+      tempCacheReportCache.set(cacheKey, {
+        report,
+        expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
+      });
+    }
     return report;
-  })().finally(() => {
+  })().catch((err: unknown) => {
+    // SWR 后台刷新失败退避：旧报告续命一小段时间，避免下一次轮询立刻
+    // 再启动全量扫描与备份抢 IO。代际已变（已失效/清理）时不写回。
+    if (
+      staleReport &&
+      tempCacheGenerations.isCurrent(cacheKey, scanGeneration) &&
+      tempCacheReportCache.get(cacheKey)?.report === staleReport
+    ) {
+      tempCacheReportCache.set(cacheKey, {
+        report: staleReport,
+        expiresAt: Date.now() + TEMP_CACHE_REFRESH_FAILURE_BACKOFF_MS,
+      });
+    }
+    throw err;
+  }).finally(() => {
     if (tempCacheInFlight.get(cacheKey) === task) {
       tempCacheInFlight.delete(cacheKey);
     }
@@ -1361,8 +1440,84 @@ export async function inspectStorageTempCache(params: {
 
   if (!bypassCache) {
     tempCacheInFlight.set(cacheKey, task);
+    if (staleReport) {
+      // stale-while-revalidate：过期报告先返回，刷新在后台完成；
+      // 备份进行中前端轮询 temp_cache 时不再同步等待全量扫描抢 IO。
+      task.catch(() => undefined);
+      return staleReport;
+    }
   }
   return task;
+}
+
+export interface BackupDiskSpaceCheck {
+  ok: boolean;
+  freeBytes: number;
+  totalBytes: number;
+  message?: string;
+}
+
+/** 纯函数：按剩余空间判断是否拦截备份。totalBytes=0 表示查不到，不拦截。 */
+export function evaluateBackupDiskSpace(
+  freeBytes: number,
+  totalBytes: number
+): BackupDiskSpaceCheck {
+  // 查不到空间、或候选目录落在小容量卷（测试 tmpfs/临时盘）时不拦截：
+  // 这类卷本来就不是迁移包的实际落盘位置，误拦会让正常备份无法启动。
+  if (totalBytes <= 0 || totalBytes < BACKUP_MIN_FREE_BYTES * 4) {
+    return { ok: true, freeBytes, totalBytes };
+  }
+  if (freeBytes < BACKUP_MIN_FREE_BYTES) {
+    const freeGb = (freeBytes / 1024 ** 3).toFixed(1);
+    return {
+      ok: false,
+      freeBytes,
+      totalBytes,
+      message:
+        `磁盘剩余空间仅 ${freeGb} GB，不足以完成迁移包传输与解密` +
+        `（建议至少预留 ${(BACKUP_MIN_FREE_BYTES / 1024 ** 3).toFixed(0)} GB），` +
+        `请先清理存储空间或删除冗余导入目录后再备份，避免传输数小时后中途失败`,
+    };
+  }
+  return { ok: true, freeBytes, totalBytes };
+}
+
+/** 备份开始前空间预检：查候选目录所在文件系统，明显不足时抛错提前拦截。 */
+export async function assertDiskSpaceForBackup(
+  candidateDirs: string[]
+): Promise<BackupDiskSpaceCheck> {
+  // 候选目录可能分别承载媒体/迁移包与数据库，任一实际落盘卷空间不足都会
+  // 中途失败，因此按不同文件系统逐个检查、全部达标才放行；同一卷只查一次。
+  // 查不到空间的目录跳过，不因环境差异误杀备份。
+  const checkedDevices = new Set<number>();
+  let tightest: BackupDiskSpaceCheck = { ok: true, freeBytes: 0, totalBytes: 0 };
+  for (const dir of candidateDirs.filter(Boolean)) {
+    let device: number | undefined;
+    try {
+      device = (await fs.promises.stat(dir)).dev;
+    } catch {
+      continue;
+    }
+    if (checkedDevices.has(device)) continue;
+    checkedDevices.add(device);
+    const one = await readDiskSpace([dir]);
+    if (one.totalBytes <= 0) continue;
+    const check = evaluateBackupDiskSpace(one.freeBytes, one.totalBytes);
+    if (!check.ok && check.message) {
+      appLogStore.warn("backup", "备份空间预检未通过", check.message);
+      throw new Error(check.message);
+    }
+    if (tightest.totalBytes === 0 || one.freeBytes < tightest.freeBytes) {
+      tightest = check;
+    }
+  }
+  if (tightest.totalBytes > 0 && tightest.freeBytes < LOW_DISK_FREE_BYTES) {
+    appLogStore.warn(
+      "backup",
+      `磁盘剩余空间偏低（${(tightest.freeBytes / 1024 ** 3).toFixed(1)} GB），大型迁移包可能在解密阶段耗尽空间`
+    );
+  }
+  return tightest;
 }
 
 async function pruneEmptyMigrationAncestors(dirPaths: Set<string>): Promise<void> {
@@ -1635,10 +1790,7 @@ export async function executeDeepTempCacheCleanup(params: {
       scanned_roots: prevReport.scanned_roots,
       detected_dirs: nextDetectedDirs,
     };
-    tempCacheReportCache.set(cacheKey, {
-      report: afterReport,
-      expiresAt: Date.now() + TEMP_CACHE_TTL_MS,
-    });
+    writeTempCacheReport(cacheKey, afterReport);
   } else {
     afterReport = await inspectStorageTempCache({
       cfg,

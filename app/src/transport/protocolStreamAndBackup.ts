@@ -33,6 +33,12 @@ import type {
 const PORT_OCCUPIED_MSG =
   "备份端口 8015 被占用，请检查飞牛是否同时开启了原生「微备份」或存在重复的协议容器";
 
+function rawBackupStatus(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function isProtocolNotLoggedIn(code?: number): boolean {
   return code === 1102 || code === 1103;
 }
@@ -64,6 +70,8 @@ export async function pollProtocolRemoteBackup(
       transferredCount: 0,
       totalCount: 0,
       msg: PORT_OCCUPIED_MSG,
+      rawStatus: rawBackupStatus(data.backup_status),
+      rawCode: data.code,
     };
   }
   if (data.code === 1105) {
@@ -87,6 +95,8 @@ export async function pollProtocolRemoteBackup(
       msg: String(data.backup_msg || data.msg || "协议端正在处理迁移备份数据..."),
       transferMode: data.transfer_mode ? String(data.transfer_mode) : undefined,
       haveChat: typeof data.have_chat === "boolean" ? data.have_chat : undefined,
+      rawStatus: rawBackupStatus(data.backup_status),
+      rawCode: data.code,
     };
   }
   if (data.code !== undefined && data.code !== 1) {
@@ -101,6 +111,8 @@ export async function pollProtocolRemoteBackup(
       transferredCount: 0,
       totalCount: 0,
       msg: String(data.backup_msg || data.msg || `协议端返回异常状态 (${data.code})`),
+      rawStatus: rawBackupStatus(data.backup_status),
+      rawCode: data.code,
     };
   }
   const phase = mapProtocolBackupPhase(data.backup_status);
@@ -120,6 +132,8 @@ export async function pollProtocolRemoteBackup(
     msg: rawMsg || fallbackMsg,
     transferMode: data.transfer_mode ? String(data.transfer_mode) : undefined,
     haveChat: typeof data.have_chat === "boolean" ? data.have_chat : undefined,
+    rawStatus: rawBackupStatus(data.backup_status),
+    rawCode: data.code,
   };
 }
 

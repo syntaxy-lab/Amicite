@@ -101,6 +101,10 @@ export interface RemoteBackupStatus {
   msg: string;
   transferMode?: string;
   haveChat?: boolean;
+  /** 协议容器原始 backup_status 数值码，失败诊断用；旧协议端可能不返回。 */
+  rawStatus?: number;
+  /** 协议容器原始 code 数值码，失败诊断用。 */
+  rawCode?: number;
 }
 
 export interface RemoteBackupPrepareResult {

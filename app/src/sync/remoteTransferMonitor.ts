@@ -19,6 +19,7 @@ import {
   sleepAbortable,
 } from "./backupTypes.js";
 import { inspectSharedXbSyncState } from "./localXbFastSync.js";
+import { assertDiskSpaceForBackup } from "./storageCacheRelief.js";
 
 export { linkOrCopyFile };
 
@@ -32,6 +33,25 @@ function isExplicitPauseMessage(msg: string): boolean {
 
 function buildTransferProgressKey(remote: RemoteBackupStatus): string {
   return `${remote.proc1}:${remote.proc}:${remote.transferredCount}`;
+}
+
+/** 备份失败诊断串：协议端 msg 往往只有「数据库出错」这类粗粒度文案，
+ * 必须带上原始 backup_status/code 与各阶段进度才能定位失败层级。 */
+export function formatRemoteBackupDiagnostics(remote: RemoteBackupStatus): string {
+  const pct = (v: number) => `${Math.round(v * 100)}%`;
+  const parts = [
+    `phase=${remote.phase}`,
+    remote.rawStatus !== undefined ? `backup_status=${remote.rawStatus}` : null,
+    remote.rawCode !== undefined ? `code=${remote.rawCode}` : null,
+    `proc=${pct(remote.proc)}`,
+    `proc1=${pct(remote.proc1)}`,
+    `proc2=${pct(remote.proc2)}`,
+    `proc3=${pct(remote.proc3)}`,
+    remote.totalCount > 0
+      ? `sessions=${remote.transferredCount}/${remote.totalCount}`
+      : null,
+  ].filter(Boolean);
+  return parts.join(" ");
 }
 
 export interface BackupSyncRunnerDeps {
@@ -235,6 +255,13 @@ export async function waitForRemoteTransferIfNeeded(
   if (req.syncExistingOnly || !deps.driver.prepareRemoteBackup || !deps.driver.pollRemoteBackup) {
     return { usedPhoneTransfer: false };
   }
+
+  // 空间预检放在触发手机传输之前：剩余空间明显不足时提前拦截，
+  // 避免迁移包传输数小时后在协议端解密阶段因空间耗尽失败。
+  await assertDiskSpaceForBackup([
+    deps.localMediaDir,
+    deps.store.metaDbPath ? path.dirname(deps.store.metaDbPath) : "",
+  ]);
 
   const prep = await deps.driver.prepareRemoteBackup(wxid, controller.signal);
   const initialPhase = prep.status.phase;
@@ -538,7 +565,14 @@ export async function waitForRemoteTransferIfNeeded(
       if (lastPoll.phase === "cancelled") {
         throw new DOMException("手机端已取消备份", "AbortError");
       }
-      throw new Error(lastPoll.msg || "手机端传输失败，请重试");
+      appLogStore.error(
+        "backup",
+        `账号 ${wxid} 协议端备份失败：${lastPoll.msg || "手机端传输失败"}`,
+        formatRemoteBackupDiagnostics(lastPoll)
+      );
+      throw new Error(
+        `${lastPoll.msg || "手机端传输失败，请重试"}（${formatRemoteBackupDiagnostics(lastPoll)}）`
+      );
     }
 
     if (!seenTransferWork && Date.now() - waitingStartedAt >= deps.waitingPhoneTimeoutMs) {
