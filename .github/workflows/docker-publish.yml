@@ -45,6 +45,7 @@ jobs:
           npm --prefix app run typecheck
           make build-client
           npm --prefix app test
+          npm --prefix app/client test
 
   build-and-push:
     needs: [verify]
