@@ -14,6 +14,21 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.36",
+    date: "2026-12-27",
+    summary: "维护更新：构建工具链升级，前端构建大幅提速",
+    changes: [
+      {
+        kind: "improve",
+        text: "前端构建工具升级至 Vite 8（Rolldown），构建时间由约 11 秒降至约 2 秒，页面资源拆分更细，首屏加载更轻。浏览器最低版本相应提升至 Safari 16.4 / Chrome 111，旧设备访问如遇异常请反馈。",
+      },
+      {
+        kind: "improve",
+        text: "开发工具链同步升级：ESLint 10、TypeScript 6，并修复新版规则发现的冗余赋值等代码问题；CI 新增前端测试环节，避免依赖升级引入的回归未被发现。",
+      },
+    ],
+  },
+  {
     version: "1.1.35",
     date: "2026-12-27",
     summary: "新增单容器部署，协议网关挂起自动重启，登录不再长时间无响应",
