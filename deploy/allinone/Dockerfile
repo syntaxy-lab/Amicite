@@ -47,24 +47,32 @@ LABEL org.opencontainers.image.title="Amicite · 兰言 (all-in-one)" \
 # Node 26 官方 tarball（glibc，校验 SHASUMS256）+ ffmpeg + gosu + s6-overlay
 # s6-overlay tarball 钉 sha256（对应 S6_OVERLAY_VERSION=3.2.3.2 官方 release 的 .sha256，
 # 升级版本时必须同步更新下方两个哈希）
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils ffmpeg gosu \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
-    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt \
-    && cd /tmp && grep " node-v${NODE_VERSION}-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
-    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-    && rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt \
-    && curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-noarch.tar.xz \
-    && echo "5379750ed30a84bbd2e2dd74847ba6b5bd29cd0b2e3ea2ec58049b57eb2eda12  /tmp/s6-noarch.tar.xz" | sha256sum -c - \
-    && tar -C / -Jxpf /tmp/s6-noarch.tar.xz \
-    && curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-x86_64.tar.xz" -o /tmp/s6-x86_64.tar.xz \
-    && echo "e6befcc96a437a3831386ecfc51808c5d3e939dc5fe3c02ae9284599e8aa2408  /tmp/s6-x86_64.tar.xz" | sha256sum -c - \
-    && tar -C / -Jxpf /tmp/s6-x86_64.tar.xz \
-    && rm -f /tmp/s6-noarch.tar.xz /tmp/s6-x86_64.tar.xz \
-    && ln -sf /usr/sbin/gosu /usr/local/bin/su-exec \
-    && groupadd -g 1000 node && useradd -u 1000 -g node -s /usr/sbin/nologin node \
-    && node --version
+# 分步 RUN + set -eux：任一步失败时 CI 日志能直接定位（此前单条长 RUN 失败无从分辨）
+# libatomic1/libstdc++6 是 Node 官方二进制的动态库依赖，protocol 底镜像不保证自带
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils ffmpeg gosu libatomic1 libstdc++6; \
+    rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; \
+    cd /tmp && grep " node-v${NODE_VERSION}-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum -c -; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
+    rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt; \
+    node --version
+RUN set -eux; \
+    curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-noarch.tar.xz; \
+    echo "5379750ed30a84bbd2e2dd74847ba6b5bd29cd0b2e3ea2ec58049b57eb2eda12  /tmp/s6-noarch.tar.xz" | sha256sum -c -; \
+    tar -C / -Jxpf /tmp/s6-noarch.tar.xz; \
+    curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-x86_64.tar.xz" -o /tmp/s6-x86_64.tar.xz; \
+    echo "e6befcc96a437a3831386ecfc51808c5d3e939dc5fe3c02ae9284599e8aa2408  /tmp/s6-x86_64.tar.xz" | sha256sum -c -; \
+    tar -C / -Jxpf /tmp/s6-x86_64.tar.xz; \
+    rm -f /tmp/s6-noarch.tar.xz /tmp/s6-x86_64.tar.xz; \
+    ln -sf "$(command -v gosu)" /usr/local/bin/su-exec; \
+    getent group node >/dev/null || groupadd -g 1000 node; \
+    id node >/dev/null 2>&1 || useradd -u 1000 -g node -s /usr/sbin/nologin node
 
 WORKDIR /opt/amicite
 COPY --from=build /src/package.json ./package.json
