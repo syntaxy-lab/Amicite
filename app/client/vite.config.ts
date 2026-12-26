@@ -7,29 +7,29 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
-      "@shared": path.resolve(__dirname, "../src/shared"),
+      "@": path.resolve(import.meta.dirname, "./src"),
+      "@shared": path.resolve(import.meta.dirname, "../src/shared"),
     },
   },
   build: {
+    // Vite 8 default; pinned explicitly so future majors don't silently raise
+    // the browser floor (chrome111/edge111/firefox114/safari16.4).
+    target: "baseline-widely-available",
     outDir: "../web",
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
-          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
-            return "react-vendor";
-          }
-          if (
-            id.includes("/@radix-ui/") ||
-            id.includes("/radix-ui/") ||
-            id.includes("/lucide-react/") ||
-            id.includes("/sonner/")
-          ) {
-            return "ui-vendor";
-          }
-          return undefined;
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+            },
+            {
+              name: "ui-vendor",
+              test: /node_modules[\\/](@radix-ui|radix-ui|lucide-react|sonner)[\\/]/,
+            },
+          ],
         },
       },
     },

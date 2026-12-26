@@ -2,7 +2,7 @@
 
 ## 1. 全局 UI 组件规范（强制遵循 shadcn/ui）
 
-前端工程位于 `app/client/`（React 19 + TypeScript + Vite 6 + Tailwind CSS v4），**所有页面、弹窗、抽屉、表单与交互控件必须严格遵循 [https://ui.shadcn.com/](https://ui.shadcn.com/) 规范**。
+前端工程位于 `app/client/`（React 19 + TypeScript + Vite 8 + Tailwind CSS v4），**所有页面、弹窗、抽屉、表单与交互控件必须严格遵循 [https://ui.shadcn.com/](https://ui.shadcn.com/) 规范**。
 
 ### 1.1 配置与新增组件方式
 
