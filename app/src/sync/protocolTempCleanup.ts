@@ -274,7 +274,7 @@ export async function cleanupOrphanedEncryptedChunks(
       continue;
     }
     if (opts?.isAccountSafeToClean) {
-      let safe = false;
+      let safe: boolean;
       try {
         safe = await opts.isAccountSafeToClean(path.basename(accountDir), accountDir);
       } catch {

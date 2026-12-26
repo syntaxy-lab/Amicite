@@ -221,7 +221,7 @@ export function detectXbXorKey(xbDb: DatabaseSync): number {
   }
 
   // Tier 2: 纯文本库回退（按字节平衡的 UTF-8 / CJK / ASCII 频度打分）
-  let textBuffers: Buffer[] = [];
+  let textBuffers: Buffer[];
   try {
     const textRows = xbDb
       .prepare(

@@ -436,7 +436,7 @@ describe("Functional Logic Convergence & Architecture Audit Remediation Suite", 
     const wxid = "wxid_star_ssot";
 
     // 1. P2-01: Create raw .db with starred message, import ONLY the .db file into fresh store -> star MUST survive!
-    let rawDbPath = "";
+    let rawDbPath: string;
     const storeSrc = SqliteStore.open(cfgSrc.dataDir);
     try {
       storeSrc.upsertAccountProfile({ wxid, nickname: "Star Owner", alias: "star_alias", status: 0 });

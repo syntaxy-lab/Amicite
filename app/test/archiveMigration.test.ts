@@ -71,7 +71,7 @@ describe("Cross-device migration archive & local exports", () => {
     const wxid = "wxid_migrate_alice";
     const mediaUrl = "/en/sample_photo_01.jpg";
     const storeA = SqliteStore.open(cfgA.dataDir, { maxOpenAccounts: 4 });
-    let archivePath = "";
+    let archivePath: string;
 
     try {
       storeA.upsertAccountProfile({
@@ -272,7 +272,7 @@ describe("Cross-device migration archive & local exports", () => {
     const sessWxid = "wxid_bulk_peer";
 
     const storeA = SqliteStore.open(cfgA.dataDir);
-    let archivePath = "";
+    let archivePath: string;
     try {
       storeA.upsertAccountProfile({ wxid, nickname: "FTS Tester", status: 0 });
       const accDb = storeA.openAccountDb(wxid);
@@ -435,7 +435,7 @@ describe("Cross-device migration archive & local exports", () => {
     const maliciousHostTarget = path.join(dirB, "untrusted_manifest_dir");
 
     const storeA = SqliteStore.open(cfgA.dataDir);
-    let archivePath = "";
+    let archivePath: string;
     try {
       storeA.upsertAccountProfile({
         wxid,

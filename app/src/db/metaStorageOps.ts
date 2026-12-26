@@ -372,7 +372,7 @@ export function syncOrphanAccountDbsImpl(
     if (!name.endsWith(".db")) continue;
     const absPath = path.resolve(accountsDir, name);
     if (knownFiles.has(absPath)) continue;
-    let fileMtimeMs = 0;
+    let fileMtimeMs: number;
     try {
       fileMtimeMs = fs.statSync(absPath).mtimeMs;
     } catch {

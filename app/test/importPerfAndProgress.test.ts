@@ -350,7 +350,7 @@ describe("Import performance, deferred chunked FTS5, async archive job & temp_ca
     const wxid = "wxid_async_archive";
 
     const storeA = SqliteStore.open(cfgA.dataDir);
-    let archivePath = "";
+    let archivePath: string;
     try {
       storeA.upsertAccountProfile({ wxid, nickname: "Async Archive User", status: 1 });
       const dbA = storeA.openAccountDb(wxid);

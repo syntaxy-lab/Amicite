@@ -62,7 +62,7 @@ async function throwUnauthorizedError(
   res: Response,
   opts?: { silentUnauthorized?: boolean }
 ): Promise<never> {
-  let body: { wxid?: string; msg?: string; detail?: string; need_pwd?: boolean } = {};
+  let body: { wxid?: string; msg?: string; detail?: string; need_pwd?: boolean };
   try {
     body = (await res.json()) as {
       wxid?: string;

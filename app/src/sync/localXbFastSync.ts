@@ -294,7 +294,7 @@ export function inspectSharedXbSyncState(opts: {
 
   const cacheKey = `${localMediaDir}::${wxid}`;
   const now = Date.now();
-  let target: WxBackupScanAccount | null = null;
+  let target: WxBackupScanAccount | null;
   const cachedTarget = xbTargetPathCache.get(cacheKey);
   if (
     useCache &&

@@ -236,7 +236,7 @@ export function formatWechatXmlSummary(rawContent: string, quoteSender?: string)
     }
   }
 
-  let summary = "";
+  let summary: string;
   if (/<appmsg\b/i.test(xmlBody)) {
     summary = summarizeAppMsgXml(xmlBody);
   } else if (/<img\b/i.test(xmlBody)) {

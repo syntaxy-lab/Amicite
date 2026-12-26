@@ -150,7 +150,7 @@ export class MediaServer implements MediaStoragePort {
     const trimmed = rawUrl.trim();
     if (!isCacheableMediaPath(trimmed)) return null;
     const pathname = trimmed.split("?")[0] ?? "";
-    let decoded = pathname;
+    let decoded: string;
     try {
       decoded = decodeURIComponent(pathname);
     } catch {

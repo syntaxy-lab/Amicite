@@ -483,7 +483,7 @@ export class BackupCoordinator {
               return false;
             }
           }
-          let hasXbFile = false;
+          let hasXbFile: boolean;
           try {
             const entries = await fs.promises.readdir(accountDirPath, { withFileTypes: true });
             hasXbFile = entries.some(

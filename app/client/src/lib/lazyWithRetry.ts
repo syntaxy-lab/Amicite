@@ -18,7 +18,7 @@ export function lazyWithRetry<T extends LazyComponentConstraint>(
       return await loader();
     } catch (err) {
       if (typeof window !== "undefined") {
-        let lastReload = 0;
+        let lastReload: number;
         try {
           lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || "0") || 0;
         } catch {
