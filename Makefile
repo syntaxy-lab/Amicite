@@ -23,7 +23,7 @@ lint:
 
 test:
 	cd app && npm run typecheck && npm run lint && npm test
-	cd app/client && npm run typecheck
+	cd app/client && npm run typecheck && npm test
 
 build:
 	./scripts/build.sh

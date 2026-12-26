@@ -34,6 +34,10 @@ export function ensureTestDom(): void {
     DocumentFragment: win.DocumentFragment,
     Node: win.Node,
     NodeFilter: win.NodeFilter,
+    // Radix reads EventTarget.prototype members directly (aria-hidden fork);
+    // it must be happy-dom's, not Node's native EventTarget, or calling them
+    // on happy-dom elements throws ERR_INVALID_THIS.
+    EventTarget: win.EventTarget,
     Event: win.Event,
     MouseEvent: win.MouseEvent,
     KeyboardEvent: win.KeyboardEvent,
