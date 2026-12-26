@@ -4,8 +4,8 @@
 # 故最终镜像以 protocol 镜像为底（Debian），app 以非 root 用户运行，
 # 两进程由 s6-overlay 监督，app 内置看门狗自动重启挂起的 protocol。
 ARG NODE_IMAGE=node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
+ARG NODE_RUNTIME_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 ARG PROTOCOL_IMAGE=ghcr.io/syntaxy-lab/amicite-protocol@sha256:cca2616ae8e0e91e7b5d45bd53f9048516f4783e1ebcc4ca2168e1335570f4e1
-ARG NODE_VERSION=26.15.1
 ARG S6_OVERLAY_VERSION=3.2.3.2
 
 FROM ${NODE_IMAGE} AS build
@@ -30,8 +30,11 @@ COPY app/tsconfig.json ./
 COPY app/src ./src
 RUN npm run build && npm prune --omit=dev
 
+# glibc 版 Node 运行时：从官方 bookworm-slim 镜像复制，避免在 protocol
+# 底镜像内直连 nodejs.org 下载/校验/解压 tarball（CI 曾在此步失败）。
+FROM ${NODE_RUNTIME_IMAGE} AS node-runtime
+
 FROM ${PROTOCOL_IMAGE}
-ARG NODE_VERSION
 ARG S6_OVERLAY_VERSION
 ARG APP_VERSION=
 ARG VCS_REF=dev
@@ -44,24 +47,23 @@ LABEL org.opencontainers.image.title="Amicite · 兰言 (all-in-one)" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.source="${IMAGE_SOURCE}"
 
-# Node 26 官方 tarball（glibc，校验 SHASUMS256）+ ffmpeg + gosu + s6-overlay
-# s6-overlay tarball 钉 sha256（对应 S6_OVERLAY_VERSION=3.2.3.2 官方 release 的 .sha256，
-# 升级版本时必须同步更新下方两个哈希）
-# 分步 RUN + set -eux：任一步失败时 CI 日志能直接定位（此前单条长 RUN 失败无从分辨）
-# libatomic1/libstdc++6 是 Node 官方二进制的动态库依赖，protocol 底镜像不保证自带
+# Node 26（glibc）从官方 bookworm-slim 阶段复制 /usr/local；ffmpeg/gosu
+# 与 Node 动态库依赖由 apt 安装，s6-overlay tarball 钉 sha256
+# （对应 S6_OVERLAY_VERSION=3.2.3.2 官方 release 的 .sha256，
+# 升级版本时必须同步更新下方两个哈希）。
+# libatomic1/libstdc++6/libgcc-s1 是 Node 官方二进制的动态库依赖，
+# protocol 底镜像不保证自带。
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils ffmpeg gosu libatomic1 libstdc++6; \
+      ca-certificates curl xz-utils ffmpeg gosu libatomic1 libstdc++6 libgcc-s1; \
     rm -rf /var/lib/apt/lists/*
+COPY --from=node-runtime /usr/local/ /usr/local/
 RUN set -eux; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; \
-    cd /tmp && grep " node-v${NODE_VERSION}-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum -c -; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
-    rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt; \
-    node --version
+    if command -v ldd >/dev/null 2>&1; then ldd /usr/local/bin/node; fi; \
+    node --version; \
+    case "$(node --version)" in v26.*) ;; *) echo "unexpected Node version" >&2; exit 1;; esac
 RUN set -eux; \
     curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-noarch.tar.xz; \
     echo "5379750ed30a84bbd2e2dd74847ba6b5bd29cd0b2e3ea2ec58049b57eb2eda12  /tmp/s6-noarch.tar.xz" | sha256sum -c -; \
