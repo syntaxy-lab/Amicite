@@ -1,5 +1,5 @@
 # 业务服务镜像：React (shadcn/ui) + Node.js + TypeScript 多阶段构建
-ARG NODE_IMAGE=node:26-alpine
+ARG NODE_IMAGE=node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 FROM ${NODE_IMAGE} AS build
 ARG NPM_REGISTRY=
 WORKDIR /src

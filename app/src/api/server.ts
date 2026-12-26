@@ -23,6 +23,7 @@ import { backfillMissingEmojiUrlsFromSharedXb } from "../sync/localXbFastSync.js
 import { RestoreCoordinator } from "../sync/restoreCoordinator.js";
 import { createAliasedTransportDriver } from "../transport/aliasedTransportDriver.js";
 import { createTransportDriver } from "../transport/createDriver.js";
+import { ProtocolWatchdog } from "../transport/protocolWatchdog.js";
 import type { WeChatTransportDriver } from "../transport/types.js";
 import { createAppRoutes } from "./handlers/appRoutes.js";
 import { createMessageAndAnalyticsRoutes } from "./handlers/messageRoutes.js";
@@ -262,6 +263,17 @@ export async function buildServer(
   driver.setProtocolResetGuard?.(
     () => !backupCoordinator.getActiveBackupProtectionState().protectProtocol
   );
+  // 单容器模式看门狗：protocol 挂起时自动重启子进程（备份保护期间暂缓）
+  const protocolWatchdog =
+    cfg.allInOne && driver.isConfigured() && driver.resetProtocol
+      ? new ProtocolWatchdog({
+          isAvailable: () => driver.isAvailable(),
+          canReset: () =>
+            !backupCoordinator.getActiveBackupProtectionState().protectProtocol,
+          resetProtocol: () => driver.resetProtocol!(),
+        })
+      : null;
+  protocolWatchdog?.start();
   const restoreCoordinator = new RestoreCoordinator(store, driver, sessionManager, eventBus);
   sessionManager.setRemoteAccountsObserver((remoteUsers) => {
     backupCoordinator.observeRemoteAccounts(remoteUsers);
@@ -291,6 +303,7 @@ export async function buildServer(
 
   app.addHook("preClose", () => {
     isShuttingDown = true;
+    protocolWatchdog?.stop();
     if (remoteWatcherTimer) {
       clearInterval(remoteWatcherTimer);
       remoteWatcherTimer = null;

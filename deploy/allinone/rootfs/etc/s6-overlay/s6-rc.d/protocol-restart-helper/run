@@ -1,0 +1,15 @@
+#!/command/with-contenv sh
+# root 权限的重启通道：app（非 root）写入请求文件，本服务执行 s6-svc -r。
+# with-contenv 注入容器环境（AMICITE_PROTOCOL_RESTART_FILE），否则 s6 默认清环境。
+# 删除请求文件即 ack：app 等文件消失后才开始就绪轮询，避免探到重启前旧响应假就绪。
+REQ="${AMICITE_PROTOCOL_RESTART_FILE:-/run/amicite/protocol-restart.request}"
+mkdir -p "$(dirname "$REQ")"
+echo "[protocol-restart-helper] watching $REQ"
+while true; do
+  if [ -f "$REQ" ]; then
+    rm -f "$REQ"
+    echo "[protocol-restart-helper] restart requested, restarting protocol service..."
+    s6-svc -r /run/service/protocol || echo "[protocol-restart-helper] s6-svc failed" >&2
+  fi
+  sleep 1
+done

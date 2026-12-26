@@ -34,7 +34,7 @@
   - **兰言持久化数据目录**（默认 `/vol1/1000/Amicite`）：存放 `data` 与 `protocol-data` 的宿主机目录；
   - **网页访问端口**（默认 `20385`）、**设备名称**（默认 `FNOS`）、**镜像仓库前缀**（默认使用国内加速源 `ghcr.1ms.run/syntaxy-lab`，可切换 `ghcr.nju.edu.cn/syntaxy-lab` 或官方 `ghcr.io/syntaxy-lab`）及可选局域网广播 IP。
 - **飞牛桌面入口与 Web 跳转**（`app/ui/config` + `ICON.PNG` / `ICON_256.PNG`）：安装后桌面自动生成「Amicite · 兰言」图标，点击即可打开网页界面。
-- **生命周期与状态联动**（`cmd/main` + `manifest`）：支持在飞牛应用中心直接启动、停用、升级、卸载，并实时检测 `amicite-protocol` 与 `amicite-app` 双容器运行状态。
+- **生命周期与状态联动**（`cmd/main` + `manifest`）：支持在飞牛应用中心直接启动、停用、升级、卸载，并实时检测单容器 `amicite`（protocol + app 合并，内置看门狗自愈）运行状态，兼容旧双容器 `amicite-app` + `amicite-protocol`。
 
 ### 2. 下载或打包 `.fpk`
 
@@ -55,7 +55,7 @@ make fnos-fpk
 
 ## 方式二：通过飞牛 Docker Compose 部署
 
-如果不想使用 `.fpk`，也可以直接在飞牛 **Docker → Compose → 新增项目** 中粘贴 [docker-compose.yml](docker-compose.yml) 启动：
+如果不想使用 `.fpk`，也可以直接在飞牛 **Docker → Compose → 新增项目** 中粘贴单容器版 [docker-compose.allinone.yml](docker-compose.allinone.yml) 启动（推荐，protocol + app 同容器、看门狗自愈）。旧双容器版为 [docker-compose.yml](docker-compose.yml)，数据目录一致可互换回滚；迁移或回滚前先停用旧 Compose 项目（等效 `docker compose down`，不要删除数据目录），再启动新项目：
 
 - 数据默认存放于 `/vol1/1000/Amicite/`（可通过 `FNOS_AMICITE_DIR` 修改）；
 - 默认将 `/vol1/1000` 同路径挂载进容器（可通过 `FNOS_USER_DIR` 修改）；

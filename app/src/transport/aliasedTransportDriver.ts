@@ -107,6 +107,7 @@ export function createAliasedTransportDriver(
     setProtocolResetGuard: inner.setProtocolResetGuard
       ? (guard) => inner.setProtocolResetGuard!(guard)
       : undefined,
+    resetProtocol: inner.resetProtocol ? () => inner.resetProtocol!() : undefined,
     getCaptchaStatus: inner.getCaptchaStatus
       ? () => inner.getCaptchaStatus!()
       : undefined,

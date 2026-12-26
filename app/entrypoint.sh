@@ -177,6 +177,9 @@ while true; do
     echo "[entrypoint] starting amicite business service as $DROP_USER ($ENTRY_JS, v${AMICITE_VERSION})"
     su-exec "$DROP_USER" node --no-warnings=ExperimentalWarning "$ENTRY_JS" &
   else
+    if [ "$(id -u)" = "0" ] && [ "${AMICITE_RUN_AS_ROOT:-0}" != "1" ]; then
+      echo "[entrypoint] WARNING: privilege drop to node user failed (data dir / protocol-shares / docker.sock permission check), running as root. Check volume ownership/permissions." >&2
+    fi
     echo "[entrypoint] starting amicite business service ($ENTRY_JS, v${AMICITE_VERSION})"
     node --no-warnings=ExperimentalWarning "$ENTRY_JS" &
   fi

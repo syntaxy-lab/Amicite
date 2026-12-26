@@ -1,0 +1,6 @@
+#!/command/with-contenv sh
+# with-contenv 注入容器环境（backUpIp 等），否则 s6 默认清环境。
+# 微信协议网关（闭源二进制，root 运行，与双容器模式一致）
+cd /var/apps/WxBackup/var || exit 1
+echo "[protocol] starting WxBackup..."
+exec ./WxBackup

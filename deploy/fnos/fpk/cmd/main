@@ -1,7 +1,11 @@
 #!/bin/bash
 
 is_docker_running() {
-  for name in amicite-protocol amicite-app; do
+  # 单容器部署只需 amicite 在运行；兼容旧双容器 amicite-app + amicite-protocol
+  if docker inspect -f '{{.State.Running}}' amicite 2>/dev/null | grep -qx 'true'; then
+    return 0
+  fi
+  for name in amicite-app amicite-protocol; do
     docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -qx 'true' || return 1
   done
   return 0

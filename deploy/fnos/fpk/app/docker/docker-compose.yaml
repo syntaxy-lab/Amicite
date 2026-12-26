@@ -1,42 +1,30 @@
+# 单容器（all-in-one）：protocol + app 同容器，版本绑定、看门狗自愈，不再挂载 docker.sock。
 services:
-  protocol:
-    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-protocol:latest
-    container_name: amicite-protocol
+  amicite:
+    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:latest
+    container_name: amicite
     platform: linux/amd64
     network_mode: host
     shm_size: "512m"
     environment:
-      backUpIp: "${wizard_backup_ip:-}"
+      # 管理员访问口令（强烈建议在安装向导中设置）：未设置且账号未设密码时局域网内任何人可查看聊天记录，切勿公网暴露。
+      WX_ADMIN_PASSWORD: "${wizard_admin_password:-}"
+      WX_ADDR: ":${wizard_web_port:-20385}"
       WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
       DEVICE_NAME: "${wizard_device_name:-FNOS}"
+      backUpIp: "${wizard_backup_ip:-}"
+      WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
+      WX_ALLOWED_STORAGE_ROOTS: "/data,/protocol-shares,${wizard_user_dir:-/vol1/1000}"
+      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:latest"
     volumes:
+      - "${wizard_data_dir:-/vol1/1000/Amicite}/data:/data"
       - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/dbs:/var/apps/WxBackup/var/dbs"
       - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/shares:/var/apps/WxBackup/shares"
       - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/log2:/var/apps/WxBackup/var/log2"
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"
-    restart: unless-stopped
-
-  app:
-    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-app:latest
-    container_name: amicite-app
-    network_mode: host
-    depends_on:
-      - protocol
-    volumes:
-      - "${wizard_data_dir:-/vol1/1000/Amicite}/data:/data"
-      - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/shares:/protocol-shares"
       - "/var/apps/amicite/shares/amicite:/legacy-fpk-share:ro"
+      # 整用户目录同路径直通挂载（读写）：供目录选择器导入微备份/旧备份目录；收窄会破坏任意子目录导入，故保留，
+      # 请配合管理员口令使用，勿将网页端口暴露到公网。
       - "${wizard_user_dir:-/vol1/1000}:${wizard_user_dir:-/vol1/1000}"
-      - "/var/run/docker.sock:/var/run/docker.sock"
-    environment:
-      WX_ADDR: ":${wizard_web_port:-20385}"
-      WX_PROTOCOL_URL: "http://127.0.0.1:20365"
-      WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
-      WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
-      WX_ALLOWED_STORAGE_ROOTS: "/data,/protocol-shares,${wizard_user_dir:-/vol1/1000}"
-      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-app:latest"
     labels:
-      # Disable unguarded Watchtower auto-restarts so active phone backups/parsing are never interrupted mid-flight.
       com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped

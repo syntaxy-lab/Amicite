@@ -1,0 +1,36 @@
+# 仅对以仓库根为构建上下文的镜像生效（deploy/allinone/Dockerfile）。
+# app 镜像构建上下文为 app/（CI context: ./app、scripts/build.sh），不受本文件影响。
+# allinone Dockerfile 的 COPY 清单：app/client/package*.json、app/src/shared、
+# app/client、app/package*.json、app/tsconfig.json、app/src、app/entrypoint.sh、
+# deploy/allinone/rootfs —— 以下规则均不排除这些路径。
+
+# VCS / CI
+.git
+.github
+
+# 依赖与构建产物（镜像内 npm ci / 构建重新生成）
+**/node_modules
+**/dist
+app/web
+**/*.tsbuildinfo
+.cache
+
+# 本地运行数据（切勿打进镜像）
+deploy/data
+protocol-bridge/data
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite
+**/*.sqlite3
+
+# 环境变量与密钥
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+
+# 打包产物与日志
+*.fpk
+**/*.log
+**/.DS_Store

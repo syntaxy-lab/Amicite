@@ -20,6 +20,10 @@ export interface AppConfig {
   version: string;
   /** 可选直连协议容器地址（单体内嵌适配） */
   protocolUrl?: string;
+  /** 单容器（all-in-one）模式：protocol 与 app 同容器，启用看门狗与子进程重启 */
+  allInOne?: boolean;
+  /** 单容器模式下请求 s6 重启 protocol 的控制文件路径 */
+  protocolRestartRequestFile?: string;
   /** 可选本地媒体根目录（只读直出） */
   localMediaDir?: string;
   /** 本地有界媒体缓存目录 */
@@ -90,6 +94,7 @@ export function detectDefaultLocalMediaDir(
 export function defaultProtocolCandidates(inDocker = fs.existsSync("/.dockerenv")): string[] {
   return inDocker
     ? [
+        "http://127.0.0.1:20365",
         "http://protocol:20365",
         "http://amicite-protocol:20365",
         "http://host.docker.internal:20390",
@@ -426,7 +431,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     webDir: path.resolve(envOr("WX_WEB", "web", env)),
     dataDir,
     version: resolveAppVersion(env),
-    protocolUrl: envOr("WX_PROTOCOL_URL", "", env) || envOr("PROTOCOL_URL", "", env),
+    protocolUrl:
+      envOr("WX_PROTOCOL_URL", "", env) ||
+      envOr("PROTOCOL_URL", "", env) ||
+      (env.AMICITE_ALLINONE === "1" ? "http://127.0.0.1:20365" : ""),
+    allInOne: env.AMICITE_ALLINONE === "1",
+    protocolRestartRequestFile:
+      env.AMICITE_PROTOCOL_RESTART_FILE?.trim() || "/run/amicite/protocol-restart.request",
     localMediaDir,
     mediaCacheDir,
     mediaCacheMaxMb: Number.isFinite(cacheMbRaw) && cacheMbRaw >= 0 ? cacheMbRaw : 2048,

@@ -36,12 +36,22 @@
 
 镜像已公开托管在 `ghcr.io/syntaxy-lab`，**无需登录、无需自行编译**。
 
-### 方式一：Docker Compose（推荐 · Linux / 群晖 / 威联通 / 绿联 / Portainer）
+### 方式一：Docker Compose 单容器（推荐 · Linux / 群晖 / 威联通 / 绿联 / Portainer）
+
+单容器（all-in-one）将微信协议网关与应用合并为一个容器、版本绑定，内置看门狗：协议网关挂起时自动重启，不再出现“微信协议网关尚未就绪”死等。数据目录（`./deploy/data` 与 `./protocol-bridge/data`）与旧双容器部署完全一致，可直接沿用、无需迁移数据。
+
+从旧双容器迁移时，**先停旧容器再替换 compose 文件**（顺序反了旧容器会残留并占用端口）；回滚同理，先 `docker compose down` 再改回双容器 `docker-compose.yml` 启动。`down` 不要加 `-v`，数据目录保持不变：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/syntaxy-lab/Amicite/main/docker-compose.yml -o docker-compose.yml
+# 已有双容器部署的先执行（全新部署跳过）；不要加 -v
+docker compose down
+curl -fsSL https://raw.githubusercontent.com/syntaxy-lab/Amicite/main/docker-compose.allinone.yml -o docker-compose.yml
 docker compose up -d
 ```
+
+> **架构说明**：协议网关为 amd64 闭源二进制，单容器镜像仅支持 `linux/amd64`。arm64 设备请继续使用双容器 [docker-compose.yml](docker-compose.yml) 中的 `amicite-app`（本地归档模式），或在 x86 设备上部署单容器。
+>
+> **协议网关说明**：单容器内含微信协议网关组件（源自飞牛「微备份」服务端二进制 + 内嵌 Chrome，闭源），以 root 运行于容器内；应用本身以非 root 用户运行。数据仅保存在本地挂载目录，不上传第三方。
 
 > **中国大陆用户加速拉取**：Docker 默认的 `registry-mirrors` 仅对 Docker Hub 生效，不会加速 `ghcr.io`。大陆环境推荐通过 `IMAGE_REGISTRY` 使用国内 GHCR 加速源（若 `raw.githubusercontent.com` 访问受限，可直接保存本仓库 [docker-compose.yml](docker-compose.yml) 后在同目录执行）：
 >
@@ -53,12 +63,14 @@ docker compose up -d
 
 启动后浏览器访问 `http://<你的设备IP>:20385`（本机为 `http://127.0.0.1:20385`）即可扫码使用。
 
+> **⚠️ 安全提示**：默认采用 host 网络且未设口令时，**局域网内任何人打开页面即可查看全部聊天记录**。强烈建议在 compose 中设置 `WX_ADMIN_PASSWORD`（或为每个微信账号设置访问密码）；**切勿将 20385 及协议网关端口（20365/8015/8011/9014/24011）转发或反代到公网**。未设口令时服务每次启动会在日志中打印安全警告。
+
 ### 方式二：飞牛 fnOS NAS
 
-- **Docker Compose**：在飞牛「Docker → Compose → 新增项目」直接粘贴 [deploy/fnos/docker-compose.yml](deploy/fnos/docker-compose.yml) 启动（默认挂载 `/vol1/1000`）。
+- **Docker Compose（单容器，推荐）**：在飞牛「Docker → Compose → 新增项目」直接粘贴 [deploy/fnos/docker-compose.allinone.yml](deploy/fnos/docker-compose.allinone.yml) 启动（默认挂载 `/vol1/1000`）。旧双容器版为 [deploy/fnos/docker-compose.yml](deploy/fnos/docker-compose.yml)，数据目录一致可互换回滚；迁移或回滚前先停用旧 Compose 项目（等效 `docker compose down`，不要删除数据目录），再启动新项目。
 - **FPK 应用包**：执行 `make fnos-fpk` 生成 `amicite.fpk` 后，在飞牛「应用中心 → 手动安装」上传安装（详见 [deploy/fnos/README.md](deploy/fnos/README.md)）。
 
-> **飞牛部署前提示**：若此前安装并开启了飞牛原生「**微备份**」，请先停用或卸载以释放 `8015` 和 `20365` 端口；原数据目录可保留，安装兰言后直接在界面导入即可。
+> **飞牛部署前提示**：若此前安装并开启了飞牛原生「**微备份**」，请先停用或卸载以释放 `8015` 和 `20365` 端口；原数据目录可保留，安装兰言后直接在界面导入即可。单容器启动时会预检 20365 端口，被占用时明确报错并停止，不会无声卡在“网关尚未就绪”。
 
 ---
 
@@ -77,6 +89,7 @@ docker compose up -d
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `WX_PORT` | `20385` | 网页访问端口 |
+| `WX_ADMIN_PASSWORD` | 未设置 | 管理员访问口令（**强烈建议设置**）；未设置且账号未设密码时局域网内任何人可查看聊天记录 |
 | `BACKUP_IP` | 自动探测 | 多网卡环境下手机连不上时指定宿主机局域网 IP |
 | `WX_DEVICE_NAME` | 自动识别 | 手机微信端显示的设备名称 |
 | `WX_HOST_ROOTS` | 自动探测 | 目录选择器优先显示的宿主机挂载路径（逗号分隔） |

@@ -136,6 +136,7 @@ export interface WeChatTransportDriver {
   pollQrLogin(sessionId: string): Promise<QrLoginPollResult>;
   getProtocolBaseUrl?(): string;
   setProtocolResetGuard?(guard: () => boolean | Promise<boolean>): void;
+  resetProtocol?(): Promise<boolean>;
   getCaptchaStatus?(): Promise<CaptchaStatusResult>;
   stopCaptcha?(sessionId?: string, opts?: { aborted?: boolean }): Promise<void>;
   listRemoteAccounts?(): Promise<RemoteAccountDescriptor[]>;

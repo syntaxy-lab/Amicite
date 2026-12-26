@@ -1,0 +1,7 @@
+#!/command/with-contenv sh
+mkdir -p /data /run/amicite /var/apps/WxBackup/var/dbs /var/apps/WxBackup/shares /var/apps/WxBackup/var/log2
+ln -sfn /var/apps/WxBackup/shares /protocol-shares
+chown node:node /run/amicite 2>/dev/null || true
+# shares 由 protocol(root) 写、app(node) 读/写：目录属主给 node，root 仍可写
+chown node:node /var/apps/WxBackup/shares 2>/dev/null || true
+chmod 775 /var/apps/WxBackup/shares 2>/dev/null || true

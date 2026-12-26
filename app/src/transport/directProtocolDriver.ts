@@ -27,6 +27,7 @@ import {
 import {
   BridgeClientError,
   BridgeRateLimitError,
+  BridgeUnavailableError,
   ResilientHttpClient,
 } from "./resilientHttpClient.js";
 import type {
@@ -82,6 +83,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private readonly customResetProtocol?: () => Promise<boolean>;
   private canResetProtocol?: () => boolean | Promise<boolean>;
   private lastProtocolResetAt = 0;
+  private resetInFlight: Promise<boolean> | null = null;
 
   constructor(protocolUrl: string, opts: DirectProtocolDriverOptions = {}) {
     this.http = new ResilientHttpClient(protocolUrl);
@@ -157,6 +159,12 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     }
   }
 
+  /** 看门狗/1104 共用的协议重置入口（单容器走 s6 子进程重启，双容器走容器重启） */
+  async resetProtocol(): Promise<boolean> {
+    if (this.canResetProtocol && !(await this.canResetProtocol())) return false;
+    return this.resetProtocolAndAwaitReady();
+  }
+
   async isAvailable(): Promise<boolean> {
     if (!this.isConfigured()) return false;
     try {
@@ -165,8 +173,11 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         timeoutMs: 4000,
       });
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      // 与登录前预检统一：任意 4xx 说明协议进程在应答，视为存活；
+      // 只有连接失败/超时/5xx（BridgeUnavailableError）才判定不可用，
+      // 避免看门狗把业务层 4xx 误判为挂起而反复重启。
+      return err instanceof BridgeClientError;
     }
   }
 
@@ -186,7 +197,20 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     });
   }
 
-  private async resetProtocolAndAwaitReady(): Promise<boolean> {
+  /**
+   * 并发调用（看门狗与 1104 自愈可能同时触发）复用同一 in-flight Promise，
+   * 避免双重启互相打断、重复写重启请求文件。
+   */
+  private resetProtocolAndAwaitReady(): Promise<boolean> {
+    if (this.resetInFlight) return this.resetInFlight;
+    const inFlight = this.doResetProtocolAndAwaitReady().finally(() => {
+      if (this.resetInFlight === inFlight) this.resetInFlight = null;
+    });
+    this.resetInFlight = inFlight;
+    return inFlight;
+  }
+
+  private async doResetProtocolAndAwaitReady(): Promise<boolean> {
     if (this.customResetProtocol) {
       return this.customResetProtocol();
     }
@@ -218,6 +242,25 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     const cleanDeviceName = deviceName?.trim() || "";
     const headerDeviceName = cleanDeviceName ? toHeaderSafeDeviceName(cleanDeviceName) : "";
     const forceFreshQr = Boolean(opts?.forceFreshQr);
+
+    // 登录前快速预检：协议端不可达时立即报错，避免等满 25s 登录超时才提示“网关尚未就绪”。
+    // 任意 HTTP 响应（含 4xx）都说明协议进程在应答，只有连接失败/超时才判定不可用。
+    if (this.isConfigured()) {
+      try {
+        await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
+          method: "GET",
+          timeoutMs: 4000,
+        });
+      } catch (err) {
+        if (err instanceof BridgeUnavailableError) {
+          throw new BridgeUnavailableError(
+            "微信协议网关尚未就绪（协议服务无响应，单容器模式下看门狗会自动重启，请稍后重试；飞牛用户请确认原生「微备份」已停用、20365 端口未被占用）",
+            err.reason
+          );
+        }
+        // BridgeClientError 等说明协议端有应答，继续走登录流程
+      }
+    }
 
     let effectiveHint = cleanHint;
     let data = await this.requestLoginEndpoint(effectiveHint, cleanDeviceName, headerDeviceName);

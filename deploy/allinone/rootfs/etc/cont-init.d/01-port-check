@@ -1,0 +1,20 @@
+#!/command/with-contenv sh
+# 端口占用预检（host 网络下 20365 被宿主机进程占用多为飞牛原生「微备份」）。
+# 单容器启动时此处不应有任何监听；若有且不是协议网关形态，明确报错并停止容器，
+# 避免进入“网关尚未就绪”的无声死等。
+if node -e "
+const net=require('node:net');
+const s=net.connect({host:'127.0.0.1',port:20365});
+s.setTimeout(1500);
+s.on('connect',()=>process.exit(0));
+s.on('timeout',()=>process.exit(1));
+s.on('error',()=>process.exit(1));
+" 2>/dev/null; then
+  echo "==================================================================" >&2
+  echo "[amicite] ERROR: 端口 20365 已被占用，协议网关无法启动。" >&2
+  echo "[amicite] 飞牛 fnOS 用户请先停用或卸载原生「微备份」应用以释放 8015/20365 端口，" >&2
+  echo "[amicite] 其他环境请检查占用 20365 的进程后重试。容器将停止。" >&2
+  echo "==================================================================" >&2
+  exit 1
+fi
+echo "[amicite] port 20365 free, ok"

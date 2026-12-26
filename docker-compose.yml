@@ -2,6 +2,7 @@
 # 或在同目录创建 `.env` 文件写入 `IMAGE_REGISTRY=ghcr.1ms.run/syntaxy-lab`。
 name: amicite
 services:
+  # 协议网关端口面（host 网络）：20365 HTTP API、8015/8011/9014/24011 手机备份传输；均为局域网用途，勿转发到公网。
   protocol:
     image: ${IMAGE_REGISTRY:-ghcr.io/syntaxy-lab}/amicite-protocol:${PROTOCOL_IMAGE_TAG:-latest}
     container_name: amicite-protocol
@@ -30,6 +31,9 @@ services:
       - ./deploy/data:/data
       - ./protocol-bridge/data/shares:/protocol-shares
     environment:
+      # 管理员访问口令（强烈建议设置）：未设置且账号未设密码时，局域网内任何人可打开页面查看聊天记录；
+      # 切勿将 20385 端口转发/反代到公网。设置后访问管理功能需先验证口令。
+      WX_ADMIN_PASSWORD: "${WX_ADMIN_PASSWORD:-}"
       WX_ADDR: ":${WX_PORT:-20385}"
       WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20365}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"

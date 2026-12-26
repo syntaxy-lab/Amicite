@@ -1,11 +1,18 @@
+import { appLogStore } from "../core/logger.js";
+
 const DEFAULT_TIMEOUT_MS = 12_000;
 const CIRCUIT_FAILURE_THRESHOLD = 4;
 const CIRCUIT_COOLDOWN_MS = 15_000;
 
 export class BridgeUnavailableError extends Error {
-  constructor(message = "未连接本地接入驱动，请先启动接入服务或直接导入离线备份") {
+  readonly reason: string;
+  constructor(
+    message = "未连接本地接入驱动，请先启动接入服务或直接导入离线备份",
+    reason = "unconfigured"
+  ) {
     super(message);
     this.name = "BridgeUnavailableError";
+    this.reason = reason;
   }
 }
 
@@ -64,7 +71,7 @@ export class ResilientHttpClient {
       this.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD &&
       Date.now() - this.circuitOpenedAt < CIRCUIT_COOLDOWN_MS
     ) {
-      throw new BridgeUnavailableError("接入驱动暂时不可达，正在冷却重试");
+      throw new BridgeUnavailableError("接入驱动暂时不可达，正在冷却重试", "circuit_open");
     }
   }
 
@@ -116,7 +123,11 @@ export class ResilientHttpClient {
         }
         if (res.status >= 500) {
           this.recordFailure();
-          throw new BridgeUnavailableError(errMsg);
+          appLogStore.warn(
+            "app",
+            `协议网关不可用 reason=http_${res.status} endpoint=${endpoint} detail=${errMsg}`
+          );
+          throw new BridgeUnavailableError(errMsg, `http_${res.status}`);
         }
         this.recordSuccess();
         throw new BridgeClientError(errMsg, res.status);
@@ -129,9 +140,13 @@ export class ResilientHttpClient {
         throw err;
       }
       this.recordFailure();
-      throw new BridgeUnavailableError(
-        err instanceof Error ? err.message : "接入驱动连接失败"
+      const detail = err instanceof Error ? err.message : "接入驱动连接失败";
+      const reason = ac.signal.aborted ? "timeout" : "connect_failed";
+      appLogStore.warn(
+        "app",
+        `协议网关不可用 reason=${reason} endpoint=${endpoint} timeoutMs=${timeoutMs} detail=${detail}`
       );
+      throw new BridgeUnavailableError(detail, reason);
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", onExternalAbort);

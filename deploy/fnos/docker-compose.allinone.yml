@@ -1,0 +1,34 @@
+# 飞牛 fnOS 单容器（all-in-one，推荐）：protocol + app 同容器、版本绑定、看门狗自愈。
+# 数据目录与旧双容器一致（/vol1/1000/Amicite 下 data/ 与 protocol-data/），可直接沿用。
+# 回滚：改回 deploy/fnos/docker-compose.yml（双容器）即可。
+# 前置：停用飞牛原生「微备份」释放 8015/20365 端口，否则容器启动时会明确报错停止。
+name: amicite
+services:
+  amicite:
+    image: ${IMAGE_REGISTRY:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:${IMAGE_TAG:-latest}
+    container_name: amicite
+    platform: linux/amd64
+    network_mode: host
+    shm_size: "512m"
+    environment:
+      # 管理员访问口令（强烈建议设置）：未设置且账号未设密码时，局域网内任何人可打开页面查看聊天记录；
+      # 切勿将 20385 端口转发/反代到公网。设置后访问管理功能需先验证口令。
+      WX_ADMIN_PASSWORD: "${WX_ADMIN_PASSWORD:-}"
+      WX_ADDR: ":${WX_PORT:-20385}"
+      WX_DEVICE_NAME: "${WX_DEVICE_NAME:-FNOS}"
+      DEVICE_NAME: "${WX_DEVICE_NAME:-FNOS}"
+      backUpIp: "${BACKUP_IP:-}"
+      WX_HOST_ROOTS: "${FNOS_USER_DIR:-/vol1/1000}"
+      WX_ALLOWED_STORAGE_ROOTS: "${WX_ALLOWED_STORAGE_ROOTS:-/data,/protocol-shares,${FNOS_USER_DIR:-/vol1/1000}}"
+      AMICITE_IMAGE: "${IMAGE_REGISTRY:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:${IMAGE_TAG:-latest}"
+      AMICITE_IMAGE_MIRROR: "${IMAGE_MIRROR:-}"
+    volumes:
+      - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/data:/data
+      - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/dbs:/var/apps/WxBackup/var/dbs
+      - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/shares:/var/apps/WxBackup/shares
+      - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/log2:/var/apps/WxBackup/var/log2
+      # 整用户目录同路径直通挂载（读写）：供目录选择器导入微备份/旧备份目录；请配合 WX_ADMIN_PASSWORD 使用，勿公网暴露。
+      - ${FNOS_USER_DIR:-/vol1/1000}:${FNOS_USER_DIR:-/vol1/1000}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
