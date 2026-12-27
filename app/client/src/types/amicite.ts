@@ -295,6 +295,8 @@ export interface StorageTempCacheReport extends ApiBaseResponse {
   reclaimable_bytes: number;
   scanned_roots: string[];
   detected_dirs?: StorageDetectedDir[];
+  /** 首次全量扫描后台进行中，报告为占位，需稍后重拉 */
+  scanning?: boolean;
 }
 
 export interface StorageTempCacheCleanupResponse extends StorageTempCacheReport {

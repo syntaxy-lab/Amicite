@@ -52,6 +52,16 @@ export interface ProtocolQrMeta {
   /** 状态 17 触发定向重登的累计次数，防止反复请求登录接口。 */
   restartCount?: number;
   forceFreshQr?: boolean;
+  /** 登录发起时协议端已在线的 wxid 快照，用于 cancelled 后认领新上线账号 */
+  baselineOnlineWxids?: string[];
+  /** 是否已收到 scanned/confirming（手机已扫码/确认），cancelled 时据此进入认领宽限 */
+  sawScannedOrConfirming?: boolean;
+  /** 是否已进入 confirming（手机已点确认），宽限时长与仅扫码区分 */
+  sawConfirming?: boolean;
+  /** 本次是否要求强制新二维码（目标原本在线时 cancelled 不得凭仍在线认领成功） */
+  forceFreshQrRequested?: boolean;
+  /** 首次在已确认后收到 cancelled/timeout 的时间，宽限期内继续认领而非判取消 */
+  cancelledGraceSince?: number;
 }
 
 export interface ProtocolLoginResponse {

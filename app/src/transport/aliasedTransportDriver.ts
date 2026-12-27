@@ -100,7 +100,10 @@ export function createAliasedTransportDriver(
       return inner.driverName;
     },
     isConfigured: () => inner.isConfigured(),
-    isAvailable: () => inner.isAvailable(),
+    isAvailable: (timeoutMs) => inner.isAvailable(timeoutMs),
+    hasActiveQrLogin: inner.hasActiveQrLogin
+      ? () => inner.hasActiveQrLogin!()
+      : undefined,
     getProtocolBaseUrl: inner.getProtocolBaseUrl
       ? () => inner.getProtocolBaseUrl!()
       : undefined,

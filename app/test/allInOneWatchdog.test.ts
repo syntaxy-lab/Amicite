@@ -225,7 +225,9 @@ describe("单容器配置与重启通道", () => {
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const addr = server.address() as { port: number };
     try {
-      const driver = new DirectProtocolDriver(`http://127.0.0.1:${addr.port}`);
+      const driver = new DirectProtocolDriver(`http://127.0.0.1:${addr.port}`, {
+        probeTimeoutMs: 1000,
+      });
       const started = Date.now();
       await assert.rejects(
         () => driver.startQrLogin(),
@@ -234,7 +236,7 @@ describe("单容器配置与重启通道", () => {
           err.message.includes("20365") &&
           err.reason === "timeout"
       );
-      // 预检 4s 超时，远小于登录接口 25s
+      // 预检按 probeTimeoutMs 超时，远小于登录接口超时
       assert.ok(Date.now() - started < 10_000);
     } finally {
       server.closeAllConnections?.();

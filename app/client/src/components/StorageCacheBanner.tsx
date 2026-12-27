@@ -90,6 +90,15 @@ export function StorageCacheBanner({
     void loadStats();
   }, [loadStats, refreshSignal]);
 
+  // 首次全量扫描在后台进行（慢 NAS 可达数分钟）：占位报告不渲染数值，定时重拉
+  useEffect(() => {
+    if (!report?.scanning) return;
+    const timer = setInterval(() => {
+      void loadStats();
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [report?.scanning, loadStats]);
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onUnlocked = () => {
@@ -147,8 +156,8 @@ export function StorageCacheBanner({
     }
   };
 
-  if (!report) {
-    if (variant !== "card" || !loading) {
+  if (!report || report.scanning) {
+    if (variant !== "card" || (!loading && !report?.scanning)) {
       return null;
     }
     return (

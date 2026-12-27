@@ -60,11 +60,18 @@ const DEFAULT_LOCAL_FREQ_SETTLE_MS = 3200;
 const DEFAULT_PROTOCOL_RESET_COOLDOWN_MS = 90_000;
 const DEFAULT_UNKNOWN_QR_STATUS_TIMEOUT_MS = 90_000;
 const MAX_QR_RESTARTS_ON_STATUS_17 = 2;
+/** 慢 NAS 上 /api/wx/list 正常响应就要 3-6s，探活超时必须远大于此，否则看门狗误杀慢进程 */
+export const DEFAULT_PROTOCOL_PROBE_TIMEOUT_MS = 15_000;
+export const DEFAULT_PROTOCOL_LOGIN_TIMEOUT_MS = 60_000;
+export const DEFAULT_QR_CANCELLED_GRACE_MS = 60_000;
 
 export interface DirectProtocolDriverOptions {
   localFreqSettleMs?: number;
   protocolResetCooldownMs?: number;
   unknownQrStatusTimeoutMs?: number;
+  probeTimeoutMs?: number;
+  loginTimeoutMs?: number;
+  qrCancelledGraceMs?: number;
   resetProtocolProcess?: () => Promise<boolean>;
   canResetProtocol?: () => boolean | Promise<boolean>;
 }
@@ -80,9 +87,14 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private readonly localFreqSettleMs: number;
   private readonly protocolResetCooldownMs: number;
   private readonly unknownQrStatusTimeoutMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly loginTimeoutMs: number;
+  private readonly qrCancelledGraceMs: number;
   private readonly customResetProtocol?: () => Promise<boolean>;
   private canResetProtocol?: () => boolean | Promise<boolean>;
   private lastProtocolResetAt = 0;
+  /** 正在发起登录（预检+login 接口，最长数十秒）的计数，期间看门狗同样让行 */
+  private pendingLoginStarts = 0;
   private resetInFlight: Promise<boolean> | null = null;
 
   constructor(protocolUrl: string, opts: DirectProtocolDriverOptions = {}) {
@@ -93,6 +105,9 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       opts.protocolResetCooldownMs ?? DEFAULT_PROTOCOL_RESET_COOLDOWN_MS;
     this.unknownQrStatusTimeoutMs =
       opts.unknownQrStatusTimeoutMs ?? DEFAULT_UNKNOWN_QR_STATUS_TIMEOUT_MS;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROTOCOL_PROBE_TIMEOUT_MS;
+    this.loginTimeoutMs = opts.loginTimeoutMs ?? DEFAULT_PROTOCOL_LOGIN_TIMEOUT_MS;
+    this.qrCancelledGraceMs = opts.qrCancelledGraceMs ?? DEFAULT_QR_CANCELLED_GRACE_MS;
     this.customResetProtocol = opts.resetProtocolProcess;
     this.canResetProtocol = opts.canResetProtocol;
   }
@@ -165,12 +180,12 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     return this.resetProtocolAndAwaitReady();
   }
 
-  async isAvailable(): Promise<boolean> {
+  async isAvailable(timeoutMs: number = this.probeTimeoutMs): Promise<boolean> {
     if (!this.isConfigured()) return false;
     try {
       await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
         method: "GET",
-        timeoutMs: 4000,
+        timeoutMs,
       });
       return true;
     } catch (err) {
@@ -179,6 +194,30 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       // 避免看门狗把业务层 4xx 误判为挂起而反复重启。
       return err instanceof BridgeClientError;
     }
+  }
+
+  /**
+   * 是否有用户正在扫码/确认的登录会话。看门狗与 1104 自愈重启 protocol
+   * 会直接杀掉登录会话（手机已确认、网页却报取消），重启前必须让行。
+   * 只看最近 90s 内被轮询过的未终态会话，放弃轮询的会话不会长期堵住看门狗。
+   */
+  hasActiveQrLogin(now: number = Date.now()): boolean {
+    if (this.pendingLoginStarts > 0) return true;
+    for (const meta of this.sessions.values()) {
+      if (now - (meta.createdAt ?? meta.updatedAt) > PROTOCOL_SESSION_TTL_MS) continue;
+      if (now - meta.updatedAt > 90_000) continue;
+      const state = meta.lastState;
+      if (
+        state === "qr_ready" ||
+        state === "scanned" ||
+        state === "confirming" ||
+        state === "captcha_required" ||
+        state === "lan_verify"
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private async requestLoginEndpoint(
@@ -192,7 +231,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     const query = sp.size > 0 ? `?${sp.toString()}` : "";
     return this.http.requestJson<ProtocolLoginResponse>(`/api/wx/login${query}`, {
       method: "GET",
-      timeoutMs: 25_000,
+      timeoutMs: this.loginTimeoutMs,
       ...(headerDeviceName ? { headers: { "X-Trim-Username": headerDeviceName } } : {}),
     });
   }
@@ -225,9 +264,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     }
     if (!restarted) return false;
     await new Promise((r) => setTimeout(r, 900));
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + Math.max(20_000, this.probeTimeoutMs * 2);
     while (Date.now() < deadline) {
-      if (await this.isAvailable()) return true;
+      // 慢 NAS 上 list 正常 3-6s，探活超时不能比正常响应还短
+      if (await this.isAvailable(Math.min(this.probeTimeoutMs, 10_000))) return true;
       await new Promise((r) => setTimeout(r, 350));
     }
     return true;
@@ -238,19 +278,38 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     deviceName?: string,
     opts?: { forceFreshQr?: boolean }
   ): Promise<QrLoginStartResult> {
+    this.pendingLoginStarts += 1;
+    try {
+      return await this.startQrLoginInner(wxidHint, deviceName, opts);
+    } finally {
+      this.pendingLoginStarts -= 1;
+    }
+  }
+
+  private async startQrLoginInner(
+    wxidHint?: string,
+    deviceName?: string,
+    opts?: { forceFreshQr?: boolean }
+  ): Promise<QrLoginStartResult> {
     const cleanHint = wxidHint?.trim() || "";
     const cleanDeviceName = deviceName?.trim() || "";
     const headerDeviceName = cleanDeviceName ? toHeaderSafeDeviceName(cleanDeviceName) : "";
     const forceFreshQr = Boolean(opts?.forceFreshQr);
 
-    // 登录前快速预检：协议端不可达时立即报错，避免等满 25s 登录超时才提示“网关尚未就绪”。
+    // 登录前预检：协议端不可达时报错，避免等满登录超时才提示“网关尚未就绪”。
     // 任意 HTTP 响应（含 4xx）都说明协议进程在应答，只有连接失败/超时才判定不可用。
+    // 超时须给足：慢 NAS 上 list 正常就要 3-6s，4s 预检会把活进程误判为未就绪。
+    // 顺带记录已在线账号基线，扫码确认后若协议端回 cancelled，可据此认领新上线账号。
+    let baselineOnlineWxids: string[] | undefined;
     if (this.isConfigured()) {
       try {
-        await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
+        const precheck = await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
           method: "GET",
-          timeoutMs: 4000,
+          timeoutMs: this.probeTimeoutMs,
         });
+        baselineOnlineWxids = (Array.isArray(precheck.users) ? precheck.users : [])
+          .filter((u) => Number(u.status) === 1 && u.wxid)
+          .map((u) => String(u.wxid));
       } catch (err) {
         if (err instanceof BridgeUnavailableError) {
           throw new BridgeUnavailableError(
@@ -395,6 +454,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         !issuedFreshQr && !isKnownProtocolQrStatus(data.status) ? now : undefined,
       restartCount: 0,
       forceFreshQr: forceFreshQr && !issuedFreshQr,
+      baselineOnlineWxids,
+      sawScannedOrConfirming: state === "scanned" || state === "confirming",
+      sawConfirming: state === "confirming",
+      forceFreshQrRequested: forceFreshQr,
     });
 
     return {
@@ -409,7 +472,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     if (!this.isConfigured()) return [];
     const listRes = await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
       method: "GET",
-      timeoutMs: 15_000,
+      timeoutMs: this.probeTimeoutMs,
     });
     const users = Array.isArray(listRes.users)
       ? listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw)
@@ -485,7 +548,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     const retryDelays = opts?.retryOnEmpty ? [150, 300] : [];
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
       const listRes = await this.http
-        .requestJson<ProtocolListResponse>("/api/wx/list", { method: "GET", timeoutMs: 6000 })
+        .requestJson<ProtocolListResponse>("/api/wx/list", { method: "GET", timeoutMs: this.probeTimeoutMs })
         .catch(() => ({ users: [] as ProtocolUserRaw[] }));
       const users = Array.isArray(listRes.users)
         ? listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw)
@@ -555,6 +618,87 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     return { account: undefined, online: false };
   }
 
+  /**
+   * cancelled/timeout 后认领已在协议端上线的账号。
+   * 实测序列：scanned(11) -> confirming(-1) -> 账号已自动同步上线 -> status 回 14。
+   * 14 在此更像“登录会话已结束”而非用户取消。认领只认硬证据：
+   * 目标账号（hint/direct）已在线，或相对登录前基线恰好多出一个在线账号；
+   * 绝不拿任意第一个在线账号顶替（多账号串号教训）。
+   */
+  private async claimOnlineAccountAfterCancel(
+    meta: ProtocolQrMeta,
+    data: ProtocolStatusResponse
+  ): Promise<QrLoginPollResult["account"] | undefined> {
+    const listRes = await this.http
+      .requestJson<ProtocolListResponse>("/api/wx/list", {
+        method: "GET",
+        timeoutMs: this.probeTimeoutMs,
+      })
+      .catch(() => null);
+    if (!listRes) return undefined;
+    const users = (Array.isArray(listRes.users) ? listRes.users : []).map(
+      (u) => stripCommercialFields(u) as ProtocolUserRaw
+    );
+    const online = users.filter((u) => Number(u.status) === 1 && u.wxid);
+    const hintWxid = String(meta.wxidHint || "");
+    const directWxid = String(data.wxid || data.w || "");
+    let matched: ProtocolUserRaw | undefined;
+    if (hintWxid && directWxid && hintWxid !== directWxid) {
+      // hint 与协议端回传冲突：只认别名证明，绝不按数组顺序乱匹配
+      const target = users.find((u) => u.wxid === hintWxid);
+      const alias = String(target?.alias || data.alias || "").trim();
+      if (alias) {
+        matched = online.find(
+          (u) => u.wxid === directWxid && String(u.alias || "").trim() === alias
+        );
+      }
+    } else if (hintWxid || directWxid) {
+      matched = online.find((u) => u.wxid === hintWxid || u.wxid === directWxid);
+      if (!matched) {
+        // 别名证明：目标与在线账号共享非空 alias 时视为同一账号
+        const target = users.find((u) => u.wxid === hintWxid || u.wxid === directWxid);
+        const alias = String(target?.alias || data.alias || "").trim();
+        if (alias) {
+          matched = online.find((u) => String(u.alias || "").trim() === alias);
+        }
+      }
+      // 强刷二维码且目标登录前本就在线：用户真取消时它仍在线，
+      // 不能凭“仍在线”判成功，必须看到基线外的新上线证据。
+      if (
+        matched &&
+        meta.forceFreshQrRequested &&
+        meta.baselineOnlineWxids?.includes(String(matched.wxid))
+      ) {
+        matched = undefined;
+      }
+    } else if (meta.baselineOnlineWxids && meta.sawScannedOrConfirming) {
+      // 基线差值认领仅在已扫码/确认后启用：未扫码就超时/取消时，
+      // 期间任意账号自动重连上线都不能被误认领。
+      // 并发存在其他无 hint 活跃扫码会话时同样禁用，防两会话串号认领。
+      const otherActiveNoHint = [...this.sessions.values()].some(
+        (other) =>
+          other !== meta &&
+          !other.wxidHint &&
+          Date.now() - other.updatedAt <= 90_000 &&
+          (other.lastState === "qr_ready" ||
+            other.lastState === "scanned" ||
+            other.lastState === "confirming")
+      );
+      if (!otherActiveNoHint) {
+        const baseline = new Set(meta.baselineOnlineWxids);
+        const fresh = online.filter((u) => !baseline.has(String(u.wxid)));
+        if (fresh.length === 1) matched = fresh[0];
+      }
+    }
+    if (!matched?.wxid) return undefined;
+    return {
+      wxid: String(matched.wxid),
+      nickname: String(matched.nickname || matched.wxid),
+      alias: matched.alias ? String(matched.alias) : undefined,
+      head: String(matched.head || ""),
+    };
+  }
+
   async pollQrLogin(sessionId: string): Promise<QrLoginPollResult> {
     const meta = this.sessions.get(sessionId);
     if (!meta) {
@@ -579,7 +723,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     });
     const data = await this.http.requestJson<ProtocolStatusResponse>(
       `/api/wx/status?${sp.toString()}`,
-      { method: "GET", timeoutMs: 12_000 }
+      { method: "GET", timeoutMs: this.probeTimeoutMs }
     );
     const rawStatusText =
       data.status === undefined || data.status === null || data.status === ""
@@ -621,6 +765,19 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       state = "confirming";
     } else {
       meta.unknownStatusSince = undefined;
+    }
+    if (
+      state === "scanned" ||
+      state === "confirming" ||
+      rawNum === 11 ||
+      rawNum === 12 ||
+      rawNum === -1 ||
+      rawNum === -2
+    ) {
+      meta.sawScannedOrConfirming = true;
+      if (state === "confirming" || rawNum === 12 || rawNum === -1) {
+        meta.sawConfirming = true;
+      }
     }
     let account: QrLoginPollResult["account"];
     let accountOnline: boolean | undefined;
@@ -689,6 +846,41 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         fallbackMsg = "该微信号已在协议端存在，请从账号列表中点击重新登录";
         this.sessions.delete(sessionId);
       }
+    } else if (rawNum === 14 || rawNum === 13) {
+      // 已扫码/确认后回 cancelled/timeout：先认领协议端已上线账号；
+      // 认领不到且在宽限期内按 confirming 继续等同步，避免手机已确认却报取消。
+      // 从未扫码就 cancelled（真取消/会话未分配）仍立即终态，但目标账号
+      // 若已在线（自动同步场景）同样认领为 already_online。
+      const claimed = await this.claimOnlineAccountAfterCancel(meta, data);
+      if (claimed) {
+        account = claimed;
+        accountOnline = true;
+        state = meta.sawScannedOrConfirming ? "confirmed" : "already_online";
+        fallbackMsg =
+          state === "confirmed"
+            ? "登录已确认，账号已同步上线"
+            : "该微信号已在协议端在线，已自动接入本地账号列表";
+        appLogStore.info(
+          "app",
+          `扫码登录 raw_status=${rawNum} 后认领已上线账号 ${claimed.nickname} (${claimed.wxid})`
+        );
+        this.sessions.delete(sessionId);
+      } else if (meta.sawScannedOrConfirming) {
+        meta.cancelledGraceSince ??= now;
+        // 已点确认给足宽限等同步；仅扫码未确认（可能真取消）只给短宽限
+        const graceMs = meta.sawConfirming
+          ? this.qrCancelledGraceMs
+          : Math.min(this.qrCancelledGraceMs, 15_000);
+        if (now - meta.cancelledGraceSince < graceMs) {
+          state = "confirming";
+          fallbackMsg = "正在确认登录结果，等待协议端同步账号...";
+        } else {
+          state = rawNum === 14 ? "cancelled" : "timeout";
+          this.sessions.delete(sessionId);
+        }
+      } else {
+        this.sessions.delete(sessionId);
+      }
     } else if (rawNum === 15) {
       fallbackMsg = "请使用匹配的微信账号扫码登录";
     } else if (rawNum === 18) {
@@ -724,7 +916,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   async getAccountConnection(wxid: string): Promise<{ state: AccountConnState; reason?: string }> {
     const listRes = await this.http.requestJson<ProtocolListResponse>("/api/wx/list", {
       method: "GET",
-      timeoutMs: 15_000,
+      timeoutMs: this.probeTimeoutMs,
     });
     const users = Array.isArray(listRes.users) ? listRes.users : [];
     const u = users.find((item) => item.wxid === wxid);

@@ -38,6 +38,14 @@ export interface AppConfig {
   adminPassword?: string;
   /** 自动读取到的本地设备名称（如 MacBook Air） */
   deviceName?: string;
+  /** 协议网关探活/登录前预检超时（ms），慢 NAS 上 /api/wx/list 正常就要 3-6s，默认 15s */
+  protocolProbeTimeoutMs?: number;
+  /** 协议网关登录接口超时（ms），默认 60s */
+  protocolLoginTimeoutMs?: number;
+  /** 扫码已确认后协议端回 cancelled 时等待账号同步认领的宽限（ms），默认 60s */
+  qrCancelledGraceMs?: number;
+  /** 看门狗连续探活失败多少次才重启 protocol，默认 5 */
+  watchdogFailureThreshold?: number;
 }
 
 export interface UpdateRuntimeEnv {
@@ -131,6 +139,20 @@ export async function probeAutoProtocolUrl(
 function envOr(key: string, fallback: string, env: NodeJS.ProcessEnv = process.env): string {
   const v = env[key];
   return v && v.length > 0 ? v : fallback;
+}
+
+/** 读取正数环境变量（超时/阈值类），非法或非正数时回退默认值。 */
+export function envPositiveNumber(
+  key: string,
+  fallback: number,
+  env: NodeJS.ProcessEnv = process.env,
+  bounds?: { min: number; max: number }
+): number {
+  const raw = Number(env[key]);
+  if (!Number.isFinite(raw) || raw <= 0) return fallback;
+  // 防误配（如按秒填 15 变成 15ms）把探活打成必超时、看门狗反复误杀
+  if (bounds) return Math.min(bounds.max, Math.max(bounds.min, raw));
+  return raw;
 }
 
 function readPackageVersion(): string {
@@ -445,5 +467,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowedStorageRoots,
     ...(adminPassword ? { adminPassword } : {}),
     deviceName: detectLocalDeviceName(env),
+    protocolProbeTimeoutMs: envPositiveNumber("WX_PROTOCOL_PROBE_TIMEOUT_MS", 15_000, env, {
+      min: 1_000,
+      max: 120_000,
+    }),
+    protocolLoginTimeoutMs: envPositiveNumber("WX_PROTOCOL_LOGIN_TIMEOUT_MS", 60_000, env, {
+      min: 5_000,
+      max: 300_000,
+    }),
+    qrCancelledGraceMs: envPositiveNumber("WX_QR_CANCELLED_GRACE_MS", 60_000, env, {
+      min: 1_000,
+      max: 300_000,
+    }),
+    watchdogFailureThreshold: Math.max(
+      1,
+      Math.round(envPositiveNumber("WX_WATCHDOG_FAILURE_THRESHOLD", 5, env))
+    ),
   };
 }

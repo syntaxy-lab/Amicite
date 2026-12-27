@@ -126,7 +126,9 @@ export interface CaptchaStatusResult {
 export interface WeChatTransportDriver {
   readonly driverName: string;
   isConfigured(): boolean;
-  isAvailable(): Promise<boolean>;
+  isAvailable(timeoutMs?: number): Promise<boolean>;
+  /** 是否有正在扫码/确认中的登录会话（看门狗重启前须让行，避免杀掉登录会话） */
+  hasActiveQrLogin?(): boolean;
 
   startQrLogin(
     wxidHint?: string,

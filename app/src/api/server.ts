@@ -260,16 +260,19 @@ export async function buildServer(
     eventBus,
     cfg.localMediaDir
   );
-  driver.setProtocolResetGuard?.(
-    () => !backupCoordinator.getActiveBackupProtectionState().protectProtocol
-  );
-  // 单容器模式看门狗：protocol 挂起时自动重启子进程（备份保护期间暂缓）
+  // 重启 protocol 前的统一让行条件：备份保护中、或用户正在扫码/确认登录时
+  // 都不得重启——重启会杀掉登录会话，出现“手机已确认、网页报取消”。
+  const canResetProtocol = () =>
+    !backupCoordinator.getActiveBackupProtectionState().protectProtocol &&
+    !(driver.hasActiveQrLogin?.() ?? false);
+  driver.setProtocolResetGuard?.(canResetProtocol);
+  // 单容器模式看门狗：protocol 挂起时自动重启子进程（备份/登录期间暂缓）
   const protocolWatchdog =
     cfg.allInOne && driver.isConfigured() && driver.resetProtocol
       ? new ProtocolWatchdog({
           isAvailable: () => driver.isAvailable(),
-          canReset: () =>
-            !backupCoordinator.getActiveBackupProtectionState().protectProtocol,
+          canReset: canResetProtocol,
+          failureThreshold: cfg.watchdogFailureThreshold,
           resetProtocol: () => driver.resetProtocol!(),
         })
       : null;
@@ -280,32 +283,44 @@ export async function buildServer(
   });
   const sseClients = new Set<{ close: () => void }>();
   const wsSockets = new Set<import("node:stream").Duplex>();
-  let remoteWatcherTimer: ReturnType<typeof setInterval> | null = null;
-  let remoteWatcherInFlight = false;
+  let remoteWatcherTimer: ReturnType<typeof setTimeout> | null = null;
   const watcherIntervalMs = options.remoteWatcherIntervalMs ?? 2500;
   if (
     driver.isConfigured() &&
     typeof driver.listRemoteAccounts === "function" &&
     watcherIntervalMs > 0
   ) {
-    remoteWatcherTimer = setInterval(() => {
-      if (isShuttingDown || remoteWatcherInFlight) return;
-      remoteWatcherInFlight = true;
-      void sessionManager
+    // 自适应调度：同步完成后再排下一次，间隔至少与本次耗时相当（封顶 30s）。
+    // 慢 NAS 上 list 要 3-6s，固定 2.5s 间隔会让网关被 list 占满、与登录/status 抢资源；
+    // 扫码登录进行中直接让行，登录认领路径自会同步账号。
+    const scheduleWatcher = (delayMs: number) => {
+      if (isShuttingDown) return;
+      remoteWatcherTimer = setTimeout(() => {
+        void runWatcher();
+      }, delayMs);
+      remoteWatcherTimer.unref?.();
+    };
+    const runWatcher = async (): Promise<void> => {
+      if (isShuttingDown) return;
+      if (driver.hasActiveQrLogin?.()) {
+        scheduleWatcher(Math.max(watcherIntervalMs, 5000));
+        return;
+      }
+      const startedAt = Date.now();
+      await sessionManager
         .syncAccountsWithDriver({ blocking: true, respectRecentDisconnect: true })
-        .catch(() => undefined)
-        .finally(() => {
-          remoteWatcherInFlight = false;
-        });
-    }, watcherIntervalMs);
-    remoteWatcherTimer.unref?.();
+        .catch(() => undefined);
+      const elapsed = Date.now() - startedAt;
+      scheduleWatcher(Math.min(30_000, Math.max(watcherIntervalMs, elapsed)));
+    };
+    scheduleWatcher(watcherIntervalMs);
   }
 
   app.addHook("preClose", () => {
     isShuttingDown = true;
     protocolWatchdog?.stop();
     if (remoteWatcherTimer) {
-      clearInterval(remoteWatcherTimer);
+      clearTimeout(remoteWatcherTimer);
       remoteWatcherTimer = null;
     }
     for (const c of [...sseClients]) {

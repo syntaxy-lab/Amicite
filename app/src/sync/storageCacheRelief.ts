@@ -65,6 +65,8 @@ export interface StorageTempCacheReport {
   reclaimable_bytes: number;
   scanned_roots: string[];
   detected_dirs: StorageDetectedDir[];
+  /** 首次全量扫描仍在后台进行，本报告为占位（数值未就绪，前端应稍后重拉） */
+  scanning?: boolean;
 }
 
 const tempCacheReportCache = new Map<
@@ -174,7 +176,7 @@ async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
-const STAT_BATCH_SIZE = 64;
+const STAT_BATCH_SIZE = 16;
 const UNLINK_BATCH_SIZE = 32;
 
 export interface DeepTempCacheCleanupResult extends StorageTempCacheReport {
@@ -631,8 +633,8 @@ async function scanSubtreeTargets(params: {
     }
   }
 
-  for (let i = 0; i < dirEntries.length; i += 8) {
-    const subBatch = dirEntries.slice(i, i + 8);
+  for (let i = 0; i < dirEntries.length; i += 2) {
+    const subBatch = dirEntries.slice(i, i + 2);
     await Promise.all(
       subBatch.map((d) =>
         scanSubtreeTargets({
@@ -1307,6 +1309,8 @@ export async function inspectStorageTempCache(params: {
   activeWxBackupImportWxids?: Iterable<string>;
   minEncryptedAgeMs?: number;
   nowMs?: number;
+  /** 无缓存报告时不阻塞等待全量扫描：后台扫描并立即返回 scanning 占位报告 */
+  backgroundFirstScan?: boolean;
 }): Promise<StorageTempCacheReport> {
   const { cfg, store, mediaServer } = params;
   const minEncryptedAgeMs = Math.max(0, params.minEncryptedAgeMs ?? 0);
@@ -1445,6 +1449,32 @@ export async function inspectStorageTempCache(params: {
       // 备份进行中前端轮询 temp_cache 时不再同步等待全量扫描抢 IO。
       task.catch(() => undefined);
       return staleReport;
+    }
+    if (params.backgroundFirstScan) {
+      // 首次扫描在慢 NAS/大账号上可达数分钟（实测 480s），同步等待会堵住
+      // 页面轮询并与扫码登录抢 IO。后台扫描，先返回 scanning 占位，
+      // 前端下一轮轮询即可拿到真实报告（扫描结果会写回缓存）。
+      task.catch((err: unknown) => {
+        appLogStore.warn(
+          "app",
+          `存储缓存后台扫描失败：${err instanceof Error ? err.message : String(err)}`
+        );
+      });
+      return {
+        disk_free_bytes: 0,
+        disk_total_bytes: 0,
+        disk_low_space: false,
+        encrypted_temp_bytes: 0,
+        encrypted_temp_files: 0,
+        aborted_unreferenced_bytes: 0,
+        aborted_unreferenced_files: 0,
+        update_staging_bytes: 0,
+        media_cache_bytes: mediaServer?.getCacheBytes() ?? 0,
+        reclaimable_bytes: 0,
+        scanned_roots: [],
+        detected_dirs: [],
+        scanning: true,
+      };
     }
   }
   return task;

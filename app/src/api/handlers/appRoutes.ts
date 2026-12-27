@@ -811,6 +811,8 @@ export function createAppRoutes(
         store,
         mediaServer,
         force,
+        // 非 force 的轮询不阻塞等首次全量扫描（慢 NAS 实测可达数分钟）
+        backgroundFirstScan: !force,
         activeUploadWxids,
         activeWxBackupImportWxids,
         minEncryptedAgeMs: fallbackMinEncryptedAgeMs,

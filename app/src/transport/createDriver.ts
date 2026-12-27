@@ -100,16 +100,30 @@ export function createAllInOneProtocolReset(
  * 3. 未配置时返回未激活驱动，进入纯本地归档浏览模式
  */
 export function createTransportDriver(
-  cfg: Pick<AppConfig, "protocolUrl" | "allInOne" | "protocolRestartRequestFile">
+  cfg: Pick<
+    AppConfig,
+    | "protocolUrl"
+    | "allInOne"
+    | "protocolRestartRequestFile"
+    | "protocolProbeTimeoutMs"
+    | "protocolLoginTimeoutMs"
+    | "qrCancelledGraceMs"
+  >
 ): WeChatTransportDriver {
   const protocolUrl = (cfg.protocolUrl || "").trim();
+  const timeoutOpts = {
+    probeTimeoutMs: cfg.protocolProbeTimeoutMs,
+    loginTimeoutMs: cfg.protocolLoginTimeoutMs,
+    qrCancelledGraceMs: cfg.qrCancelledGraceMs,
+  };
   if (cfg.allInOne && protocolUrl) {
     return new DirectProtocolDriver(protocolUrl, {
+      ...timeoutOpts,
       resetProtocolProcess: createAllInOneProtocolReset(
         protocolUrl,
         cfg.protocolRestartRequestFile || "/run/amicite/protocol-restart.request"
       ),
     });
   }
-  return new DirectProtocolDriver(protocolUrl);
+  return new DirectProtocolDriver(protocolUrl, timeoutOpts);
 }

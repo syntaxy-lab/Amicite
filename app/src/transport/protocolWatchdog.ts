@@ -3,13 +3,13 @@ import { appLogStore } from "../core/logger.js";
 export interface ProtocolWatchdogOptions {
   /** 健康检查间隔，默认 30s */
   intervalMs?: number;
-  /** 连续失败多少次触发重启，默认 3 */
+  /** 连续失败多少次触发重启，默认 5（慢 NAS 探活偶发超时不能误杀） */
   failureThreshold?: number;
   /** 重启次数上限（窗口内），默认 5 */
   maxRestarts?: number;
   /** 重启计数窗口，默认 30 分钟 */
   restartWindowMs?: number;
-  /** 两次重启最小间隔（退避基数），默认 60s，之后指数退避 */
+  /** 两次重启最小间隔（退避基数），默认 180s，之后指数退避 */
   minRestartIntervalMs?: number;
   isAvailable: () => Promise<boolean>;
   /** 备份/解密进行中返回 false 时禁止重启 */
@@ -41,10 +41,10 @@ export class ProtocolWatchdog {
   constructor(opts: ProtocolWatchdogOptions) {
     this.opts = opts;
     this.intervalMs = opts.intervalMs ?? 30_000;
-    this.failureThreshold = opts.failureThreshold ?? 3;
+    this.failureThreshold = opts.failureThreshold ?? 5;
     this.maxRestarts = opts.maxRestarts ?? 5;
     this.restartWindowMs = opts.restartWindowMs ?? 30 * 60_000;
-    this.minRestartIntervalMs = opts.minRestartIntervalMs ?? 60_000;
+    this.minRestartIntervalMs = opts.minRestartIntervalMs ?? 180_000;
   }
 
   start(): void {
@@ -85,9 +85,12 @@ export class ProtocolWatchdog {
       if (this.consecutiveFailures < this.failureThreshold) return "failing";
 
       if (this.opts.canReset && !(await this.opts.canReset())) {
+        // 让行期间的探活失败多半是登录/备份抢资源所致，不累计：
+        // 否则让行刚结束、单次超时就立即重启，正好打在同步高峰上。
+        this.consecutiveFailures = 0;
         appLogStore.warn(
           "app",
-          "协议网关持续不可用，但备份/解密任务进行中，看门狗暂缓重启 protocol 以保护数据"
+          "协议网关持续不可用，但备份/解密或扫码登录进行中，看门狗暂缓重启 protocol 以保护数据与登录会话"
         );
         return "skipped";
       }
