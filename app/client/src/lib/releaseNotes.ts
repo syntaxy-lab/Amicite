@@ -14,6 +14,29 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.37",
+    date: "2026-12-27",
+    summary: "修复慢速 NAS 上扫码登录误判取消、看门狗误杀与存储扫描阻塞",
+    changes: [
+      {
+        kind: "fix",
+        text: "修复性能较弱的 NAS 上扫码登录的误判：协议网关响应慢时，手机确认后页面不再误报“已在手机端取消登录”；协议侧已同步出的账号会被应用侧正确认领，登录状态轮询给足等待时间。",
+      },
+      {
+        kind: "fix",
+        text: "看门狗不再误杀只是响应慢的协议进程：探活超时放宽，重启前先确认进程真死而非慢，避免反复重启让登录会话更难完成。",
+      },
+      {
+        kind: "fix",
+        text: "修复 temp_cache 首次扫描长时间阻塞的问题：扫描不再与登录等操作抢资源，大数据量账号首次打开不再长时间无响应。",
+      },
+      {
+        kind: "improve",
+        text: "图标库 lucide-react 升级至 1.96，图标默认带 aria-hidden，对屏幕阅读器更友好。",
+      },
+    ],
+  },
+  {
     version: "1.1.36",
     date: "2026-12-27",
     summary: "维护更新：构建工具链升级，前端构建大幅提速",
