@@ -154,7 +154,12 @@ while true; do
   DROP_USER=""
   if [ "$(id -u)" = "0" ] && [ "${AMICITE_RUN_AS_ROOT:-0}" != "1" ] && command -v su-exec >/dev/null 2>&1; then
     chown node:node "$DATA_DIR" "$DATA_DIR/accounts" "$DATA_DIR/media_cache" 2>/dev/null || true
-    if [ -e "$DATA_DIR/meta.db" ] || [ -d "$UPDATE_DIR" ]; then
+    if ! su-exec node:node sh -c '
+      for path in "$@"; do
+        if [ -e "$path" ] && [ ! -w "$path" ]; then exit 1; fi
+      done
+      exit 0
+    ' _ "$DATA_DIR"/meta.db* "$DATA_DIR"/accounts/*.db "$DATA_DIR/media_cache" "$UPDATE_DIR" "$MIGRATE_MARKER" 2>/dev/null; then
       chown -R node:node "$DATA_DIR" 2>/dev/null || true
     fi
     if su-exec node:node sh -c 'test -w "$1"' _ "$DATA_DIR" 2>/dev/null; then

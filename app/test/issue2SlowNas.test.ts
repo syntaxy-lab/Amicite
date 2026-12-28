@@ -76,7 +76,7 @@ describe("issue #2 慢 NAS: 探活不误杀慢进程", () => {
     } as NodeJS.ProcessEnv);
     assert.equal(cfg.protocolProbeTimeoutMs, 30_000);
     assert.equal(cfg.watchdogFailureThreshold, 8);
-    assert.equal(cfg.qrCancelledGraceMs, 60_000);
+    assert.equal(cfg.qrCancelledGraceMs, 180_000);
     const plain = loadConfig({} as NodeJS.ProcessEnv);
     assert.equal(plain.protocolProbeTimeoutMs, 15_000);
     assert.equal(plain.protocolLoginTimeoutMs, 60_000);

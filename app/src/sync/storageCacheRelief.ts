@@ -966,7 +966,21 @@ async function evaluateRedundantSourceDir(params: {
   };
 }
 
-async function scanAllCleanupTargets(
+// 所有缓存键、强制刷新与清理共用一条扫描队列。失败也释放后续任务。
+let scanQueue: Promise<void> | undefined;
+function scanAllCleanupTargets(
+  ...args: Parameters<typeof scanCleanupTargets>
+): Promise<ScannedCleanupTargets> {
+  const result = (scanQueue ?? Promise.resolve()).then(() => scanCleanupTargets(...args));
+  const done = () => {
+    if (scanQueue === tail) scanQueue = undefined;
+  };
+  const tail = result.then(done, done);
+  scanQueue = tail;
+  return result;
+}
+
+async function scanCleanupTargets(
   cfg: AppConfig,
   store: SqliteStore,
   activeUploadSet: Set<string>,
@@ -1331,6 +1345,21 @@ export async function inspectStorageTempCache(params: {
   }
   const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet, minEncryptedAgeMs);
 
+  const scanningReport = (): StorageTempCacheReport => ({
+    disk_free_bytes: 0,
+    disk_total_bytes: 0,
+    disk_low_space: false,
+    encrypted_temp_bytes: 0,
+    encrypted_temp_files: 0,
+    aborted_unreferenced_bytes: 0,
+    aborted_unreferenced_files: 0,
+    update_staging_bytes: 0,
+    media_cache_bytes: mediaServer?.getCacheBytes() ?? 0,
+    reclaimable_bytes: 0,
+    scanned_roots: [],
+    detected_dirs: [],
+    scanning: true,
+  });
   const staleReport = !bypassCache
     ? tempCacheReportCache.get(cacheKey)?.report
     : undefined;
@@ -1347,7 +1376,11 @@ export async function inspectStorageTempCache(params: {
     const pending = tempCacheInFlight.get(cacheKey);
     if (pending) {
       // 已有扫描在跑：有旧报告就先返回旧的，不让轮询请求排队等全量扫描。
-      return staleReport ?? pending;
+      return staleReport ?? (params.backgroundFirstScan ? scanningReport() : pending);
+    }
+    if (params.backgroundFirstScan && scanQueue) {
+      // 不同缓存键也不堆积后台任务，下一次轮询再尝试。
+      return staleReport ?? scanningReport();
     }
   }
 
@@ -1460,21 +1493,7 @@ export async function inspectStorageTempCache(params: {
           `存储缓存后台扫描失败：${err instanceof Error ? err.message : String(err)}`
         );
       });
-      return {
-        disk_free_bytes: 0,
-        disk_total_bytes: 0,
-        disk_low_space: false,
-        encrypted_temp_bytes: 0,
-        encrypted_temp_files: 0,
-        aborted_unreferenced_bytes: 0,
-        aborted_unreferenced_files: 0,
-        update_staging_bytes: 0,
-        media_cache_bytes: mediaServer?.getCacheBytes() ?? 0,
-        reclaimable_bytes: 0,
-        scanned_roots: [],
-        detected_dirs: [],
-        scanning: true,
-      };
+      return scanningReport();
     }
   }
   return task;

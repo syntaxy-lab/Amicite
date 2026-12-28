@@ -24,6 +24,46 @@ afterEach(() => {
 });
 
 describe("useQrLoginSession custom hook", () => {
+  it("后台确认继续轮询，切回时不重入，取消后延迟强制复查账号", async (t) => {
+    t.mock.method(api, "startQrLogin", async () => ({
+      code: API_CODE.OK, session_id: "hidden", state: "confirming",
+    }));
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const poll = t.mock.method(api, "pollQrLogin", async () => {
+      await pending;
+      return { code: API_CODE.OK, state: "cancelled" };
+    });
+    const refresh = t.mock.fn();
+    const timers = new Map<number, () => void>();
+    t.mock.method(window, "setTimeout", (fn: () => void, ms: number) => {
+      timers.set(ms, fn);
+      return ms;
+    });
+    const original = Object.getOwnPropertyDescriptor(document, "hidden");
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    try {
+      const { result } = renderHook(() => useQrLoginSession({
+        open: true, target: null, onOpenChange: () => {}, onSuccess: refresh,
+      }));
+      await act(async () => {});
+      assert.equal(result.current.state, "confirming");
+      timers.get(800)!();
+      assert.equal(poll.mock.callCount(), 1);
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(poll.mock.callCount(), 1);
+      await act(async () => { finish(); });
+      assert.equal(result.current.state, "cancelled");
+      assert.equal(refresh.mock.callCount(), 0);
+      timers.get(10_000)!();
+      assert.deepEqual(refresh.mock.calls[0].arguments, [{ silent: true, forceRefresh: true }]);
+    } finally {
+      if (original) Object.defineProperty(document, "hidden", original);
+      else Reflect.deleteProperty(document, "hidden");
+    }
+  });
+
   it("stays idle when closed, acquires QR when opened, and polls through scanned to confirmed", async () => {
     const origStart = api.startQrLogin;
     const origPoll = api.pollQrLogin;

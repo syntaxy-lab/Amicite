@@ -150,6 +150,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           expires_at: snap.expiresAt,
           next_refresh_at: snap.nextRefreshAt,
           account: snap.account,
+          account_online: snap.accountOnline,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "查询登录状态失败";

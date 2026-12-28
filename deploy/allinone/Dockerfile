@@ -100,6 +100,6 @@ ENV NODE_ENV=production \
     AMICITE_VERSION="${APP_VERSION}" AMICITE_VCS_REF="${VCS_REF}" \
     AMICITE_BUILD_DATE="${BUILD_DATE}" AMICITE_IMAGE_SOURCE="${IMAGE_SOURCE}"
 EXPOSE 20385 20365 8015 8011 9014 24011/udp
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=20s --start-period=60s --retries=3 \
   CMD node -e "const a=process.env.WX_ADDR||':20385';const p=a.slice(a.lastIndexOf(':')+1)||'20385';Promise.all([fetch('http://127.0.0.1:'+p+'/healthz'),fetch('http://127.0.0.1:20365/api/wx/list')]).then(rs=>process.exit(rs.every(r=>r.ok)?0:1)).catch(()=>process.exit(1))"
 ENTRYPOINT ["/init"]

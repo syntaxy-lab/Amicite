@@ -63,11 +63,12 @@ export class ResilientHttpClient {
     return this.baseUrl.length > 0;
   }
 
-  private assertCircuitReady(): void {
+  private assertCircuitReady(endpoint: string): void {
     if (!this.isConfigured()) {
       throw new BridgeUnavailableError();
     }
     if (
+      endpoint.split("?")[0] !== "/api/wx/status" &&
       this.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD &&
       Date.now() - this.circuitOpenedAt < CIRCUIT_COOLDOWN_MS
     ) {
@@ -91,7 +92,7 @@ export class ResilientHttpClient {
     endpoint: string,
     init: RequestInit & { timeoutMs?: number } = {}
   ): Promise<T> {
-    this.assertCircuitReady();
+    this.assertCircuitReady(endpoint);
     const ac = new AbortController();
     const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -138,6 +139,10 @@ export class ResilientHttpClient {
       if (init.signal?.aborted) throw err;
       if (err instanceof BridgeUnavailableError || err instanceof BridgeClientError) {
         throw err;
+      }
+      // list 返回了 HTTP 成功响应但正文无法解析，登录预检可按缺失基线处理。
+      if (endpoint === "/api/wx/list" && err instanceof SyntaxError && !ac.signal.aborted) {
+        throw new BridgeUnavailableError("协议账号列表不是有效 JSON", "invalid_json");
       }
       this.recordFailure();
       const detail = err instanceof Error ? err.message : "接入驱动连接失败";

@@ -70,6 +70,7 @@ export interface WxLoginResponse extends ApiBaseResponse {
   rate_limited?: boolean;
   retry_after_sec?: number;
   session_missing?: boolean;
+  account_online?: boolean;
   bridge_configured?: boolean;
   account?: {
     wxid: string;

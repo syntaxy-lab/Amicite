@@ -11,6 +11,7 @@ export interface ProtocolWatchdogOptions {
   restartWindowMs?: number;
   /** 两次重启最小间隔（退避基数），默认 180s，之后指数退避 */
   minRestartIntervalMs?: number;
+  hasActiveQrLogin?: () => boolean;
   isAvailable: () => Promise<boolean>;
   /** 备份/解密进行中返回 false 时禁止重启 */
   canReset?: () => boolean | Promise<boolean>;
@@ -69,6 +70,10 @@ export class ProtocolWatchdog {
   /** 单次探活；返回本轮动作，便于测试。 */
   async tick(): Promise<"healthy" | "failing" | "restarted" | "skipped"> {
     if (this.inFlight) return "skipped";
+    if (this.opts.hasActiveQrLogin?.()) {
+      this.consecutiveFailures = 0;
+      return "skipped";
+    }
     this.inFlight = true;
     try {
       const now = (this.opts.now ?? Date.now)();

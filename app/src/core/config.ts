@@ -42,7 +42,7 @@ export interface AppConfig {
   protocolProbeTimeoutMs?: number;
   /** 协议网关登录接口超时（ms），默认 60s */
   protocolLoginTimeoutMs?: number;
-  /** 扫码已确认后协议端回 cancelled 时等待账号同步认领的宽限（ms），默认 60s */
+  /** 扫码已确认后协议端回 cancelled 时等待账号同步认领的宽限（ms），默认 180s */
   qrCancelledGraceMs?: number;
   /** 看门狗连续探活失败多少次才重启 protocol，默认 5 */
   watchdogFailureThreshold?: number;
@@ -475,7 +475,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       min: 5_000,
       max: 300_000,
     }),
-    qrCancelledGraceMs: envPositiveNumber("WX_QR_CANCELLED_GRACE_MS", 60_000, env, {
+    qrCancelledGraceMs: envPositiveNumber("WX_QR_CANCELLED_GRACE_MS", 180_000, env, {
       min: 1_000,
       max: 300_000,
     }),

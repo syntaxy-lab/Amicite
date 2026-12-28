@@ -17,6 +17,7 @@ export interface LoginSessionSnapshot {
   state: LoginQrState;
   qrData: string;
   qrChanged?: boolean;
+  accountOnline?: boolean;
   expiresAt: number;
   nextRefreshAt?: number;
   message: string;
@@ -525,7 +526,17 @@ export class AccountSessionManager {
     }
   }
 
-  async pollQrLogin(sessionId: string): Promise<LoginSessionSnapshot> {
+  private readonly polls = new Map<string, Promise<LoginSessionSnapshot>>();
+
+  pollQrLogin(sessionId: string): Promise<LoginSessionSnapshot> {
+    const pending = this.polls.get(sessionId);
+    if (pending) return pending;
+    const task = this.pollQrLoginInner(sessionId).finally(() => this.polls.delete(sessionId));
+    this.polls.set(sessionId, task);
+    return task;
+  }
+
+  private async pollQrLoginInner(sessionId: string): Promise<LoginSessionSnapshot> {
     const existing = this.loginSessions.get(sessionId);
     if (!existing) {
       throw new Error("登录会话不存在或已过期，请重新获取二维码");
@@ -571,7 +582,9 @@ export class AccountSessionManager {
       existing.message = cleanPolledMsg;
     }
 
-    if (polled.state === "confirmed" || polled.state === "already_online") {
+    existing.accountOnline = polled.account ? polled.accountOnline : undefined;
+    if ((polled.state === "confirmed" || polled.state === "already_online") &&
+        existing.accountOnline !== false) {
       let acc = polled.account;
       if (!acc?.wxid) {
         const remoteAccounts = await this.syncAccountsWithDriver({ force: true });
@@ -642,7 +655,9 @@ export class AccountSessionManager {
       const acc = polled.account;
       existing.account = acc;
       existing.targetWxid = acc.wxid;
-      if (!this.store.getUser(acc.wxid)) {
+      const linked = polled.state === "confirmed" || polled.state === "already_online";
+      if (linked) existing.message = "已关联离线账号，请从账号列表重新登录";
+      if (linked || !this.store.getUser(acc.wxid)) {
         this.store.upsertAccountProfile({
           wxid: acc.wxid,
           nickname: acc.nickname,

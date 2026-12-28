@@ -54,6 +54,9 @@ export interface ProtocolQrMeta {
   forceFreshQr?: boolean;
   /** 登录发起时协议端已在线的 wxid 快照，用于 cancelled 后认领新上线账号 */
   baselineOnlineWxids?: string[];
+  /** 包含离线账号，避免将旧离线记录当作新同步。 */
+  baselineWxids?: string[];
+  sawReadyBeforeCancel?: boolean;
   /** 是否已收到 scanned/confirming（手机已扫码/确认），cancelled 时据此进入认领宽限 */
   sawScannedOrConfirming?: boolean;
   /** 是否已进入 confirming（手机已点确认），宽限时长与仅扫码区分 */
@@ -193,7 +196,7 @@ export function mapProtocolQrState(statusNum: unknown): LoginQrState {
   if (s === 1) return "confirmed";
   if (s === 2 || s === 3 || s === 10) return "qr_ready";
   if (s === 11 || s === -2) return "scanned";
-  if (s === 12) return "confirming";
+  if (s === 12 || s === -1) return "confirming";
   if (s === 13) return "timeout";
   if (s === 14) return "cancelled";
   if (s === 15 || s === 17 || s === 18) return "error";
@@ -205,7 +208,7 @@ export function mapProtocolQrState(statusNum: unknown): LoginQrState {
   return "confirming";
 }
 
-const KNOWN_PROTOCOL_QR_STATUS = new Set([1, 2, 3, 10, 11, -2, 12, 13, 14, 15, 16, 17, 18, 30]);
+const KNOWN_PROTOCOL_QR_STATUS = new Set([1, 2, 3, 10, 11, -2, -1, 12, 13, 14, 15, 16, 17, 18, 30]);
 
 export function isKnownProtocolQrStatus(statusNum: unknown): boolean {
   return KNOWN_PROTOCOL_QR_STATUS.has(Number(statusNum));

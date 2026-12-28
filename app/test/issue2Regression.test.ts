@@ -140,10 +140,11 @@ async function withProtocolServer(
 
 describe("issue #2 审查修复: 登录状态机", () => {
   it("未知码 0/负数/缺失映射 confirming 且不算已知码", () => {
-    for (const raw of [0, -1, undefined, null, ""]) {
+    for (const raw of [0, -99, undefined, null, ""]) {
       assert.equal(mapProtocolQrState(raw), "confirming");
       assert.equal(isKnownProtocolQrStatus(raw), false);
     }
+    assert.equal(isKnownProtocolQrStatus(-1), true);
     assert.equal(mapProtocolQrState(12), "confirming");
     assert.equal(isKnownProtocolQrStatus(12), true);
   });
@@ -394,6 +395,26 @@ describe("issue #2 审查修复: temp_cache SWR 竞态与退避", () => {
     fs.writeFileSync(path.join(stagingDir, "bundle.bin"), Buffer.alloc(4096, 1));
     return { root, cfg, stagingDir };
   }
+
+  it("首次扫描期间重复轮询和其他缓存键均立即返回占位", async () => {
+    const { root, cfg } = makeStorageFixture("amicite-issue2-pending-");
+    const store = SqliteStore.open(cfg.dataDir);
+    try {
+      const params = { cfg, store, backgroundFirstScan: true };
+      const reports = await Promise.all([
+        inspectStorageTempCache(params),
+        inspectStorageTempCache(params),
+        inspectStorageTempCache({ ...params, activeUploadWxids: ["busy"] }),
+      ]);
+      const completed = await inspectStorageTempCache({ cfg, store });
+      assert.equal(completed.update_staging_bytes, 4096);
+      assert.ok(reports.every((r) => r.scanning));
+    } finally {
+      invalidateStorageTempCache();
+      store.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("invalidate 后后台旧扫描不复活过期报告", async () => {
     const { root, cfg, stagingDir } = makeStorageFixture("amicite-issue2-swr-");

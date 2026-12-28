@@ -261,15 +261,19 @@ export const api = {
 
   // ---- 账号接入、登录、重登与退出 ----
   getWxList: (forceRefresh = false) =>
-    requestJson<WxListResponse>(forceRefresh ? "/api/wx/list?refresh=1" : "/api/wx/list"),
+    requestJson<WxListResponse>(forceRefresh ? "/api/wx/list?refresh=1" : "/api/wx/list", {
+      signal: AbortSignal.timeout(45_000),
+    }),
   startQrLogin: (w?: string, deviceName?: string, force?: boolean) =>
     postJson<WxLoginResponse>("/api/wx/login", {
       ...(w ? { wxid: w } : {}),
       ...(deviceName ? { device_name: deviceName } : {}),
       ...(force ? { force: true } : {}),
-    }),
+    }, AbortSignal.timeout(180_000)),
   pollQrLogin: (sessionId: string) =>
-    requestJson<WxLoginResponse>(`/api/wx/status?${qs({ session_id: sessionId })}`),
+    requestJson<WxLoginResponse>(`/api/wx/status?${qs({ session_id: sessionId })}`, {
+      signal: AbortSignal.timeout(60_000),
+    }),
   getCaptchaStatus: () =>
     requestJson<ApiBaseResponse & { available: boolean; running: boolean; viewer_ws?: string }>(
       "/api/wx/captcha/status"

@@ -270,6 +270,7 @@ export async function buildServer(
   const protocolWatchdog =
     cfg.allInOne && driver.isConfigured() && driver.resetProtocol
       ? new ProtocolWatchdog({
+          hasActiveQrLogin: () => driver.hasActiveQrLogin?.() ?? false,
           isAvailable: () => driver.isAvailable(),
           canReset: canResetProtocol,
           failureThreshold: cfg.watchdogFailureThreshold,

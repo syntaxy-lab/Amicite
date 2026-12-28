@@ -110,7 +110,7 @@ export function LoginStatusContent({
         <div className="flex flex-col items-center gap-3 rounded-2xl border bg-muted/25 px-6 py-8 w-full text-center">
           <Loader2 className="size-8 animate-spin text-primary" />
           <div className="space-y-1">
-            <p className="text-sm font-semibold">正在完成登录确认...</p>
+            <p className="text-sm font-semibold">正在确认登录结果</p>
             <p className="text-xs text-muted-foreground">{statusMsg}</p>
           </div>
         </div>

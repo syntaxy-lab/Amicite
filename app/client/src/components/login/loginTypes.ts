@@ -7,7 +7,7 @@ export interface LoginDialogProps {
   target: LoginModalTarget | null;
   deviceName?: string;
   onOpenChange: (open: boolean) => void;
-  onSuccess: () => Promise<void> | void;
+  onSuccess: (opts?: { silent?: boolean; forceRefresh?: boolean }) => Promise<void> | void;
   onDeviceNameChange?: (name: string) => void;
   onRequestImport?: () => void;
 }

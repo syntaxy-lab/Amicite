@@ -12,7 +12,7 @@ interface UseQrLoginSessionOptions {
   target: LoginModalTarget | null;
   deviceName?: string;
   onOpenChange: (open: boolean) => void;
-  onSuccess: () => Promise<void> | void;
+  onSuccess: (opts?: { silent?: boolean; forceRefresh?: boolean }) => Promise<void> | void;
   onDeviceNameChange?: (name: string) => void;
 }
 
@@ -42,6 +42,7 @@ export function useQrLoginSession({
   const [pollEpoch, setPollEpoch] = useState(0);
 
   const pollTimerRef = useRef<number | null>(null);
+  const recheckRef = useRef<number | null>(null);
   const activeRunRef = useRef(0);
   const stateRef = useRef<LoginQrState>("init");
   const sessionIdRef = useRef("");
@@ -88,6 +89,7 @@ export function useQrLoginSession({
         autoReacquiredRef.current = false;
       }
       const runId = ++activeRunRef.current;
+      if (recheckRef.current !== null) window.clearTimeout(recheckRef.current);
       clearPollTimer();
       const targetKey = targetWxid || "__new__";
       if (!force) {
@@ -226,6 +228,7 @@ export function useQrLoginSession({
   useEffect(
     () => () => {
       activeRunRef.current += 1;
+      if (recheckRef.current !== null) window.clearTimeout(recheckRef.current);
       clearPollTimer();
     },
     [clearPollTimer]
@@ -246,26 +249,25 @@ export function useQrLoginSession({
       return;
     }
 
+    const runId = activeRunRef.current;
     let cancelled = false;
+    let inFlight = false;
     let consecutiveErrors = 0;
     let currentState: LoginQrState = initialState;
 
     const scheduleNext = (delayMs: number) => {
+      if (cancelled || runId !== activeRunRef.current) return;
       clearPollTimer();
-      if (!cancelled) {
-        pollTimerRef.current = window.setTimeout(tick, delayMs);
-      }
+      pollTimerRef.current = window.setTimeout(tick, delayMs);
     };
 
     const tick = async () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        scheduleNext(1500);
-        return;
-      }
+      if (cancelled || inFlight || runId !== activeRunRef.current) return;
+      clearPollTimer();
+      inFlight = true;
       try {
         const res = await api.pollQrLogin(sessionId);
-        if (cancelled) return;
+        if (cancelled || runId !== activeRunRef.current) return;
         consecutiveErrors = 0;
         currentState = res.state;
         if (res.device_name) {
@@ -296,9 +298,14 @@ export function useQrLoginSession({
         }
 
         if (res.state === "confirmed" || res.state === "already_online") {
-          toast.success(hasTarget ? "账号重新连接成功" : "微信号接入成功");
+          cancelled = true;
+          if (res.account_online === false) {
+            toast.info(res.msg || "已关联离线账号，请从账号列表重新登录");
+          } else {
+            toast.success(hasTarget ? "账号重新连接成功" : "微信号接入成功");
+          }
           await onSuccessRef.current();
-          onOpenChangeRef.current(false);
+          if (runId === activeRunRef.current) onOpenChangeRef.current(false);
           return;
         }
         if (
@@ -307,6 +314,14 @@ export function useQrLoginSession({
           res.state === "timeout" ||
           res.state === "error"
         ) {
+          cancelled = true;
+          if (res.state === "cancelled") {
+            // 终态后只刷新账号列表，不再轮询已删除的会话。
+            recheckRef.current = window.setTimeout(() => {
+              recheckRef.current = null;
+              void onSuccessRef.current({ silent: true, forceRefresh: true });
+            }, 10_000);
+          }
           return;
         }
         scheduleNext(
@@ -321,6 +336,8 @@ export function useQrLoginSession({
         consecutiveErrors += 1;
         const backoff = Math.min(6000, Math.round(1500 * Math.pow(1.6, consecutiveErrors - 1)));
         scheduleNext(backoff);
+      } finally {
+        inFlight = false;
       }
     };
 
