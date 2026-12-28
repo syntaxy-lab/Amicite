@@ -67,7 +67,6 @@ export class SqliteStore {
     `);
     this.initMetaSchema();
     this.syncOrphanAccountDbs();
-    this.reconcileDuplicateAccountsByAlias();
   }
 
   static open(dir: string, opts?: { maxOpenAccounts?: number }): SqliteStore {
@@ -375,11 +374,11 @@ export class SqliteStore {
   }
 
   async verifyPasswordAsync(wxid: string, password: string): Promise<boolean> {
-    if (!this.hasPassword(wxid)) return true;
+    if (!wxid || !password) return false;
     const row = this.metaStmt("SELECT pwd_hash FROM account_passwords WHERE wxid = ?").get(wxid) as
       | { pwd_hash: string }
       | undefined;
-    if (!row) return true;
+    if (!row) return false;
     return verifyPasswordHashAsync(password, row.pwd_hash);
   }
 

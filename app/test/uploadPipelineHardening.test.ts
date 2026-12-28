@@ -360,7 +360,11 @@ describe("Pillar 1: SelfUpdateManager & /api/app/update/apply protection", () =>
     }
   });
 
-  it("returns HTTP 409 blocked=true on /api/app/update/apply during parsing/transferring/syncing and succeeds when idle", async () => {
+  it("returns HTTP 409 blocked=true on /api/app/update/apply during parsing/transferring/syncing and succeeds when idle", async (t) => {
+    // 每次切换协议阶段时跨过强制刷新合并窗口，保留原有的阶段保护断言。
+    const now = Date.now;
+    let offset = 0;
+    t.mock.method(Date, "now", () => now() + offset);
     const root = makeTempDir("amicite-update-route-");
     const cfg = makeConfig(root);
     const store = SqliteStore.open(cfg.dataDir);
@@ -416,6 +420,7 @@ describe("Pillar 1: SelfUpdateManager & /api/app/update/apply protection", () =>
       // 2) parsing
       driver.remotePhase = "parsing";
       driver.remoteAccounts = makeRemote("parsing");
+      offset += 5100;
       await app.inject({ method: "GET", url: "/api/wx/list?refresh=1" });
       res = await app.inject({ method: "POST", url: "/api/app/update/apply" });
       assert.equal(res.statusCode, 409);
@@ -430,6 +435,7 @@ describe("Pillar 1: SelfUpdateManager & /api/app/update/apply protection", () =>
       });
       driver.remotePhase = "idle";
       driver.remoteAccounts = makeRemote("idle");
+      offset += 5100;
       await app.inject({ method: "GET", url: "/api/wx/list?refresh=1" });
       // Cancel any auto-attached job from earlier phases first
       await app.inject({

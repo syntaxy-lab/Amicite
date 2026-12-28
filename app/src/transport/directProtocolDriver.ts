@@ -519,9 +519,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   async listRemoteAccounts(): Promise<RemoteAccountDescriptor[]> {
     if (!this.isConfigured()) return [];
     const listRes = await this.readList(true);
-    const users = Array.isArray(listRes.users)
-      ? listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw)
-      : [];
+    if (!validAccountList(listRes)) {
+      throw new BridgeUnavailableError("协议账号列表无效", "invalid_response");
+    }
+    const users = listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw);
     const out: RemoteAccountDescriptor[] = [];
     for (const u of users) {
       const wxid = String(u.wxid || "").trim();
@@ -577,8 +578,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   ): Promise<{ account?: QrLoginPollResult["account"]; online: boolean }> {
     const directWxid = String(data.wxid || data.w || "");
     const hintWxid = String(meta.wxidHint || "");
-    const identityMismatch = Boolean(directWxid && hintWxid && directWxid !== hintWxid);
-    if (!identityMismatch && directWxid && data.nickname && data.head) {
+    if (directWxid && data.nickname && data.head) {
       return {
         account: {
           wxid: directWxid,
@@ -592,30 +592,14 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
 
     const retryDelays = opts?.retryOnEmpty ? [150, 300] : [];
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-      const listRes = await this.readList()
-        .catch(() => ({ users: [] as ProtocolUserRaw[] }));
-      const users = Array.isArray(listRes.users)
-        ? listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw)
-        : [];
+      const listRes = await this.readList();
+      if (!validAccountList(listRes)) {
+        throw new BridgeUnavailableError("协议账号列表无效", "invalid_response");
+      }
+      const users = listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw);
       const onlineUsers = users.filter((u) => Number(u.status) === 1 && u.wxid);
       const hintUser = hintWxid ? users.find((u) => u.wxid === hintWxid) : undefined;
       const directUser = directWxid ? users.find((u) => u.wxid === directWxid) : undefined;
-
-      if (identityMismatch) {
-        // hint 与协议端回传不一致时绝不拼凑身份。唯一例外是列表能证明两者
-        // 是同一账号的两个 ID（共享非空 alias），此时以协议端 directWxid 为准。
-        const sharedAlias = String(data.alias || directUser?.alias || "").trim();
-        const sameAccountByAlias = Boolean(
-          sharedAlias && hintUser?.alias && String(hintUser.alias).trim() === sharedAlias
-        );
-        if (!sameAccountByAlias) {
-          if (attempt < retryDelays.length) {
-            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
-            continue;
-          }
-          return { account: undefined, online: false };
-        }
-      }
 
       // 有明确目标账号（hint 或协议端回传 wxid）时只认 wxid 精确匹配：
       // 昵称可能重名，onlineUsers[0] 兜底会在多账号时把第一个在线账号
@@ -840,6 +824,13 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     let accountOnline: boolean | undefined;
     let fallbackMsg: string | undefined;
 
+    const reportedWxid = String(data.wxid || data.w || "").trim();
+    if (meta.wxidHint && reportedWxid && reportedWxid !== meta.wxidHint &&
+        (rawNum === 17 || state === "confirmed" || state === "already_online")) {
+      this.sessions.delete(sessionId);
+      return { state, targetMismatch: true, message: "账号与登录目标不匹配，请重新扫码" };
+    }
+
     if (rawNum === 17) {
       const resolved = await this.resolveProtocolAccount(meta, data);
       account = resolved.account;
@@ -892,10 +883,8 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
           };
         } catch (err) {
           state = "error";
-          fallbackMsg =
-            err instanceof Error && err.message
-              ? `${err.message}（已在本地同步该账号，可稍后直接点击重新登录）`
-              : "已在本地同步该账号，请从账号列表点击重新登录";
+          appLogStore.warn("app", "协议定向重登失败", err instanceof Error ? err.message : undefined);
+          fallbackMsg = "已在本地同步该账号，请从账号列表点击重新登录";
           this.sessions.delete(sessionId);
         }
       } else {
@@ -960,8 +949,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
 
   async getAccountConnection(wxid: string): Promise<{ state: AccountConnState; reason?: string }> {
     const listRes = await this.readList(true);
-    const users = Array.isArray(listRes.users) ? listRes.users : [];
-    const u = users.find((item) => item.wxid === wxid);
+    if (!validAccountList(listRes)) {
+      throw new BridgeUnavailableError("协议账号列表无效", "invalid_response");
+    }
+    const u = listRes.users.find((item) => item.wxid === wxid);
     return {
       state: u && Number(u.status) === 1 ? "online" : "offline",
     };

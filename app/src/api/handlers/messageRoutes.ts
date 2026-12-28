@@ -3,7 +3,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AccountAuthManager } from "../../auth/accountAuth.js";
 import type { BackupService, ExportOptions } from "../../backup/service.js";
 import type { FileMessageMeta } from "../../db/types.js";
-import { sendProblem } from "../../errors/appError.js";
+import { publicErrorMessage, sendProblem } from "../../errors/appError.js";
 import { buildFilePreviewPayload, serveMessageFileRaw } from "../../media/filePreview.js";
 import { isAllowedExternalEmojiUrl } from "../../media/mediaServer.js";
 import {
@@ -311,7 +311,7 @@ export function createMessageAndAnalyticsRoutes(
         });
         return reply.send({ code: API_CODE.OK, msg: "ok", ...payload });
       } catch (err) {
-        const message = err instanceof Error ? err.message : "视频解码失败";
+        const message = publicErrorMessage(err, "视频解码失败");
         return reply.send({
           code: API_CODE.VIDEO_CONVERT_FAILED,
           msg: message,
@@ -351,7 +351,7 @@ export function createMessageAndAnalyticsRoutes(
           forceDownload,
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : "视频流读取失败";
+        const message = publicErrorMessage(err, "视频流读取失败");
         if (!reply.sent) {
           sendProblem(reply, {
             status: 500,
@@ -390,7 +390,7 @@ export function createMessageAndAnalyticsRoutes(
         });
         return reply.send({ code: API_CODE.OK, msg: "ok", ...payload });
       } catch (err) {
-        const message = err instanceof Error ? err.message : "语音解码失败";
+        const message = publicErrorMessage(err, "语音解码失败");
         return reply.send({
           code: API_CODE.VOICE_CONVERT_FAILED,
           msg: message,
@@ -433,7 +433,7 @@ export function createMessageAndAnalyticsRoutes(
           forceDownload,
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : "音频流读取失败";
+        const message = publicErrorMessage(err, "音频流读取失败");
         if (!reply.sent) {
           sendProblem(reply, {
             status: 500,

@@ -15,7 +15,7 @@ import {
   scanWxBackupFolder,
 } from "../../backup/wxBackupImport.js";
 import { appLogStore } from "../../core/logger.js";
-import { sendProblem } from "../../errors/appError.js";
+import { publicErrorMessage, sendProblem } from "../../errors/appError.js";
 import { API_CODE } from "../../shared/constants.js";
 import { BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { AccountLockedError, extractStringArray } from "./passwordAuthRoutes.js";
@@ -224,7 +224,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       return sendProblem(reply, {
         status: isBridgeUnavailable ? 503 : 400,
         title: "发起回传失败",
-        detail: err instanceof Error ? err.message : "发起回传失败",
+        detail: publicErrorMessage(err, "发起回传失败"),
         errorCode: isBridgeUnavailable ? "BRIDGE_UNAVAILABLE" : "RESTORE_START_FAILED",
         legacyCode: isBridgeUnavailable ? API_CODE.BRIDGE_UNAVAILABLE : API_CODE.BAD_PARAMS,
       });
@@ -274,7 +274,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         return sendProblem(reply, {
           status: 400,
           title: "导出迁移包失败",
-          detail: err instanceof Error ? err.message : "导出迁移包失败",
+          detail: publicErrorMessage(err, "导出迁移包失败"),
           errorCode: "ARCHIVE_EXPORT_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -285,12 +285,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       const q = req.query as Record<string, string | undefined>;
       const overrideWxid = (q.wxid || q.w || "").trim() || undefined;
       // P0-04 fix: authenticate BEFORE creating temp files or streaming multi-GB request body to disk!
-      if (overrideWxid) {
-        if (!auth.ensureAccess(req, reply, overrideWxid)) {
-          req.raw.resume();
-          return;
-        }
-      } else if (!auth.ensureAdminAccess(req, reply)) {
+      if (!auth.ensureDestructiveAccess(req, reply)) {
         req.raw.resume();
         return;
       }
@@ -361,7 +356,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         return sendProblem(reply, {
           status: 400,
           title: "导入备份文件失败",
-          detail: err instanceof Error ? err.message : "导入备份文件失败",
+          detail: publicErrorMessage(err, "导入备份文件失败"),
           errorCode: "ARCHIVE_IMPORT_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -429,7 +424,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         return sendProblem(reply, {
           status: 400,
           title: "扫描微备份目录失败",
-          detail: err instanceof Error ? err.message : "扫描微备份目录失败",
+          detail: publicErrorMessage(err, "扫描微备份目录失败"),
           errorCode: "WXBACKUP_SCAN_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -437,7 +432,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
     },
 
     "/api/backup/wxbackup/import": async (req, reply) => {
-      if (!auth.ensureAdminAccess(req, reply)) return;
+      if (!auth.ensureDestructiveAccess(req, reply)) return;
       const body = readBodyObject(req);
       const folderPath = (
         typeof body.path === "string"
@@ -495,7 +490,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           return sendProblem(reply, {
             status: 400,
             title: "迁移微备份数据失败",
-            detail: err instanceof Error ? err.message : "迁移微备份数据失败",
+            detail: publicErrorMessage(err, "迁移微备份数据失败"),
             errorCode: "WXBACKUP_IMPORT_FAILED",
             legacyCode: API_CODE.BAD_PARAMS,
           });
@@ -517,7 +512,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
         return sendProblem(reply, {
           status: 400,
           title: "迁移微备份数据失败",
-          detail: err instanceof Error ? err.message : "迁移微备份数据失败",
+          detail: publicErrorMessage(err, "迁移微备份数据失败"),
           errorCode: "WXBACKUP_IMPORT_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
         });
@@ -625,7 +620,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
             const isAbort = err instanceof Error && err.name === "AbortError";
             if (!isAbort) {
               handle.fail(
-                err instanceof Error ? err.message : "微备份数据迁移失败",
+                publicErrorMessage(err, "微备份数据迁移失败"),
                 `微备份迁移失败 · ${target.nickname || target.wxid}`
               );
             } else {

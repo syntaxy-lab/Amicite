@@ -103,8 +103,6 @@ function findMatchingSharedXbAccount(
   }
   if (accounts.length === 0) return null;
 
-  const localUser = store.getUser(canonicalWxid);
-  const localAlias = (localUser?.alias ?? "").trim().toLowerCase();
   const knownWxids = new Set<string>([
     canonicalWxid,
     ...store.getRemoteAliasesForCanonical(canonicalWxid),
@@ -113,9 +111,6 @@ function findMatchingSharedXbAccount(
   for (const acc of accounts) {
     if (knownWxids.has(acc.wxid)) return acc;
     if (resolveWxBackupTargetWxid(store, acc.wxid, acc.alias) === canonicalWxid) {
-      return acc;
-    }
-    if (localAlias && acc.alias && acc.alias.trim().toLowerCase() === localAlias) {
       return acc;
     }
   }

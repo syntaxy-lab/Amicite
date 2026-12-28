@@ -1,6 +1,7 @@
 import { resolveDeviceNameInfo } from "../../core/config.js";
 import { appLogStore } from "../../core/logger.js";
-import { sendProblem } from "../../errors/appError.js";
+import { publicErrorMessage, sendProblem } from "../../errors/appError.js";
+import { LoginSessionMissingError } from "../../session/accountSessionManager.js";
 import { API_CODE } from "../../shared/constants.js";
 import { BridgeRateLimitError, BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
 import { createBackupAndArchiveRoutes } from "./backupAndArchiveRoutes.js";
@@ -23,14 +24,28 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
     toLocalAccountDto,
   } = ctx;
 
+  const refreshIntervalMs = 5000;
+  let nextRefreshAt = 0;
+  let refreshPending: Promise<unknown> | undefined;
+
   return {
     "/api/wx/list": async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
       const forceRefresh = q.refresh === "1";
-      store.syncOrphanAccountDbs({ minIntervalMs: forceRefresh ? 0 : 30_000 });
-      await sessionManager.syncAccountsWithDriver({
-        force: forceRefresh,
-      });
+      if (forceRefresh) {
+        if (!auth.ensureAdminAccess(req, reply)) return;
+        if (!refreshPending && Date.now() >= nextRefreshAt) {
+          store.syncOrphanAccountDbs({ minIntervalMs: refreshIntervalMs });
+          refreshPending = sessionManager.syncAccountsWithDriver({ force: true }).finally(() => {
+            nextRefreshAt = Date.now() + refreshIntervalMs;
+            refreshPending = undefined;
+          });
+        }
+        await refreshPending;
+      } else {
+        store.syncOrphanAccountDbs({ minIntervalMs: 30_000 });
+        await sessionManager.syncAccountsWithDriver();
+      }
       const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       return reply.send({
         code: API_CODE.OK,
@@ -83,7 +98,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         if (err instanceof BridgeUnavailableError) {
           return reply.send({
             code: API_CODE.BRIDGE_UNAVAILABLE,
-            msg: err.message,
+            msg: "微信协议网关暂不可用，请稍后重试",
             bridge_configured: false,
             device_name: effectiveDeviceName,
             state: "error",
@@ -94,7 +109,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           return sendProblem(reply, {
             status: 429,
             title: "扫码请求过于频繁",
-            detail: err.message,
+            detail: `扫码请求过于频繁，请等待 ${err.retryAfterSec} 秒后重试`,
             errorCode: "QR_RATE_LIMITED",
             legacyCode: API_CODE.BAD_PARAMS,
             extra: {
@@ -109,7 +124,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         return sendProblem(reply, {
           status: 502,
           title: "发起扫码登录失败",
-          detail: err instanceof Error ? err.message : "发起扫码登录失败",
+          detail: publicErrorMessage(err, "发起扫码登录失败"),
           errorCode: "QR_LOGIN_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
           extra: {
@@ -153,8 +168,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           account_online: snap.accountOnline,
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "查询登录状态失败";
-        const isSessionMissing = msg.includes("登录会话不存在");
+        const isSessionMissing = err instanceof LoginSessionMissingError;
         return sendProblem(reply, {
           status:
             err instanceof BridgeUnavailableError
@@ -163,7 +177,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
               ? 404
               : 400,
           title: "查询登录状态失败",
-          detail: msg,
+          detail: isSessionMissing ? err.message : publicErrorMessage(err, "查询登录状态失败"),
           errorCode: isSessionMissing ? "LOGIN_SESSION_NOT_FOUND" : "QR_POLL_FAILED",
           legacyCode:
             err instanceof BridgeUnavailableError
@@ -283,6 +297,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
     },
 
     "/api/wx/del": async (req, reply) => {
+      if (!auth.ensureDestructiveAccess(req, reply)) return;
       const q = req.query as Record<string, string | undefined>;
       const body = readBodyObject(req);
       const w = extractWxidFromBodyOrQuery(req, body).trim();
@@ -384,11 +399,11 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
 
       backupCoordinator.clearState(w);
       restoreCoordinator.clearState(w);
+      sessionManager.markAccountDeleted(w);
       store.deleteBackup(w);
       store.clearAccountStars(w);
       store.deletePassword(w);
       store.deleteUser(w);
-      sessionManager.markAccountDeleted(w);
       auth.revokeUnlockCookie(req, reply, w);
       await sessionManager.deleteRemoteAccount(w).catch((err) => {
         appLogStore.warn(

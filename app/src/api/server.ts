@@ -196,12 +196,12 @@ export async function buildServer(
       return sendProblem(reply, {
         status: err.httpStatus,
         title: err.title,
-        detail: err.message,
+        detail: err.isOperational ? err.message : "服务内部处理异常",
         errorCode: err.errorCode,
         type: err.type,
         legacyCode: err.legacyCode,
-        errors: err.errors,
-        extra: err.extra,
+        errors: err.isOperational ? err.errors : undefined,
+        extra: err.isOperational ? err.extra : undefined,
       });
     }
 

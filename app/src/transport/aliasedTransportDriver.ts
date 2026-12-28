@@ -4,11 +4,7 @@ import type {
   WeChatTransportDriver,
 } from "./types.js";
 
-/**
- * 账号身份映射传输驱动装饰器：
- * 自动将协议网关分配的匿名/哈希 wxid（例如 38 位 hex ID）与本地微信原生 wxid_...（相同微信号 alias）
- * 双向绑定，确保扫码在线、增量备份、回传手机与微备份离线归档始终合入同一账号卡片与数据库。
- */
+/** 仅复用既有 wxid 映射，协议账号的展示别名不能建立新的身份关系。 */
 export function createAliasedTransportDriver(
   inner: WeChatTransportDriver,
   store: AccountAliasDirectoryPort
@@ -40,13 +36,11 @@ export function createAliasedTransportDriver(
     }
   };
 
-  const toCanonical = (remoteWxid: string, alias?: string, isOnline?: boolean): string => {
+  const toCanonical = (remoteWxid: string, isOnline?: boolean): string => {
     const cleanRemote = (remoteWxid || "").trim();
     if (!cleanRemote) return "";
 
-    const canonical = store.resolveAccountIdentity(cleanRemote, alias ?? "", {
-      linkOrMerge: true,
-    });
+    const canonical = store.resolveCanonicalWxid(cleanRemote);
     recordRemoteMapping(canonical, cleanRemote, isOnline);
     return canonical;
   };
@@ -91,7 +85,7 @@ export function createAliasedTransportDriver(
 
   const mapRemoteAccount = (acc: RemoteAccountDescriptor): RemoteAccountDescriptor => {
     const isOnline = Number(acc.status) === 1;
-    const canonical = toCanonical(acc.wxid, acc.alias, isOnline);
+    const canonical = toCanonical(acc.wxid, isOnline);
     return canonical === acc.wxid ? acc : { ...acc, wxid: canonical };
   };
 
@@ -126,7 +120,6 @@ export function createAliasedTransportDriver(
       if (!res.account?.wxid) return res;
       const canonical = toCanonical(
         res.account.wxid,
-        res.account.alias,
         res.accountOnline !== false
       );
       if (canonical === res.account.wxid) return res;

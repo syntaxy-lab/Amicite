@@ -1,3 +1,4 @@
+import { appLogStore } from "../core/logger.js";
 import type { FastifyReply } from "fastify";
 import { getRequestContext, getRequestId } from "../context/requestContext.js";
 
@@ -50,6 +51,12 @@ export class AppError extends Error {
     this.extra = opts.extra;
     this.isOperational = opts.isOperational ?? true;
   }
+}
+
+/** 原始异常只写服务日志，客户端只接收固定文案。 */
+export function publicErrorMessage(err: unknown, message: string): string {
+  appLogStore.warn("api", message, err instanceof Error ? err.message : undefined);
+  return message;
 }
 
 export function sendProblem(reply: FastifyReply, opts: ProblemOptions): FastifyReply {

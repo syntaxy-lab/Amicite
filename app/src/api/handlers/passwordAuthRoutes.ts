@@ -109,7 +109,8 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
       }
 
       const ok = await store.verifyPasswordAsync(w, pwd);
-      const adminAlsoMatched = !ok && auth.hasAdminPassword() && auth.verifyAdminPassword(pwd);
+      const adminAlsoMatched =
+        !ok && store.hasPassword(w) && auth.hasAdminPassword() && auth.verifyAdminPassword(pwd);
       if (ok || adminAlsoMatched) {
         auth.clearFailures(req.ip, rateScope);
         if (adminAlsoMatched) {
@@ -171,6 +172,13 @@ export function createPasswordAuthRoutes(ctx: RouteContext): Record<string, Rout
       });
     }
     const hadPassword = store.hasPassword(w);
+    if (!hadPassword && !auth.ensureAdminAccess(req, reply)) return;
+    if (!store.getUser(w)) {
+      return sendProblem(reply, {
+        status: 404, title: "账号不存在", detail: "请先接入账号",
+        errorCode: "ACCOUNT_NOT_FOUND", legacyCode: API_CODE.BAD_PARAMS,
+      });
+    }
     if (hadPassword) {
       const limit = auth.checkRateLimit(req.ip, w);
       if (!limit.allowed) {

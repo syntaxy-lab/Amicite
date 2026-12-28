@@ -1,3 +1,4 @@
+import { ADMIN_SCOPE_KEY } from "../auth/accountAuth.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { AppConfig } from "../core/config.js";
@@ -122,7 +123,10 @@ export class ArchiveImportCoordinator {
             overrideNickname: params.overrideNickname,
             authorizeAccount: (targetWxid) => {
               if (this.store.hasPassword(targetWxid)) {
-                const exp = params.unlockedMap[targetWxid] ?? 0;
+                const exp = Math.max(
+                  params.unlockedMap[ADMIN_SCOPE_KEY] ?? 0,
+                  params.unlockedMap[targetWxid] ?? 0
+                );
                 if (exp <= Math.floor(Date.now() / 1000)) {
                   throw new ArchiveAccountLockedError(targetWxid);
                 }
@@ -162,8 +166,6 @@ export class ArchiveImportCoordinator {
         const errMsg =
           err instanceof ArchiveAccountLockedError
             ? "该账号已设置访问口令，请先解锁后再导入迁移包"
-            : err instanceof Error
-            ? err.message
             : "导入备份文件失败";
         job.status = "error";
         job.phase = "error";
@@ -171,7 +173,7 @@ export class ArchiveImportCoordinator {
         job.msg = errMsg;
         job.updated_at = Math.floor(Date.now() / 1000);
         this.emitJobEvent(job);
-        appLogStore.warn("backup", "导入迁移包失败", errMsg);
+        appLogStore.warn("backup", "导入迁移包失败", err instanceof Error ? err.message : errMsg);
       } finally {
         await fs.promises.rm(params.tmpDir, { recursive: true, force: true }).catch(() => undefined);
       }

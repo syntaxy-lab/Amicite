@@ -167,9 +167,14 @@ describe("Account deletion (/api/wx/del)", () => {
     assert.equal(fs.existsSync(dbPath), true);
 
     try {
+      const unlocked = await app.inject({
+        method: "POST", url: "/api/pwd",
+        payload: { w: wxid, action: "valid", pwd: "5678" },
+      });
       const res = await app.inject({
         method: "POST",
         url: "/api/wx/del",
+        headers: { cookie: String(unlocked.headers["set-cookie"]).split(";")[0] },
         payload: { w: wxid, scope: "index", confirm_wxid: wxid, password: "5678" },
       });
       assert.equal(res.statusCode, 200);

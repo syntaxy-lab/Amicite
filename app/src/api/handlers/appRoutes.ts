@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveDeviceNameInfo, type AppConfig } from "../../core/config.js";
 import { appLogStore } from "../../core/logger.js";
-import { sendProblem } from "../../errors/appError.js";
+import { publicErrorMessage, sendProblem } from "../../errors/appError.js";
 import { API_CODE } from "../../shared/constants.js";
 import { DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS } from "../../sync/protocolTempCleanup.js";
 import {
@@ -576,11 +576,7 @@ export function createAppRoutes(
         const q = req.query as Record<string, string | undefined>;
         const body = readBodyObject(req);
         const w = extractWxidFromBodyOrQuery(req, body).trim();
-        if (w) {
-          if (!auth.ensureAccess(req, reply, w)) return;
-        } else if (!auth.ensureAdminAccess(req, reply)) {
-          return;
-        }
+        if (!auth.ensureDestructiveAccess(req, reply)) return;
         const nextPath =
           typeof body.path === "string"
             ? body.path
@@ -635,7 +631,7 @@ export function createAppRoutes(
             return sendProblem(reply, {
               status: 400,
               title: "设置账号存储目录失败",
-              detail: err instanceof Error ? err.message : "设置账号存储目录失败",
+              detail: publicErrorMessage(err, "设置账号存储目录失败"),
               errorCode: "STORAGE_MIGRATION_FAILED",
               legacyCode: API_CODE.BAD_PARAMS,
             });

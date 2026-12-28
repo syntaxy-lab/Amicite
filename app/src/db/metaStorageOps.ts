@@ -381,6 +381,10 @@ export function syncOrphanAccountDbsImpl(
     if (ctx.ignoredOrphanFiles.get(absPath) === fileMtimeMs) continue;
     try {
       const inferred = inferAccountProfileFromDb(absPath, { runQuickCheck: false });
+      if (ctx.metaStmt("SELECT 1 FROM kv WHERE k = ? AND v = '1'").get(`deleted_account:${inferred.wxid}`)) {
+        ctx.ignoredOrphanFiles.set(absPath, fileMtimeMs);
+        continue;
+      }
       const expectedRel = safeAccountDbRelativePath(inferred.wxid);
       const expectedAbs = path.resolve(ctx.dataDir, expectedRel);
       if (absPath !== expectedAbs && !fs.existsSync(expectedAbs)) {

@@ -9,6 +9,18 @@ const LOGIN_SESSION_TTL_MS = 10 * 60 * 1000;
 const MAX_LOGIN_SESSIONS = 64;
 const MIN_QR_REFRESH_COOLDOWN_MS = 30_000;
 const ACCOUNT_SYNC_THROTTLE_MS = 15_000;
+const RAW_LIST_MAX_AGE_MS = 30_000;
+
+export class LoginSessionMissingError extends Error {
+  constructor() {
+    super("登录会话不存在或已过期，请重新获取二维码");
+  }
+}
+
+interface RawAccountList {
+  requestedAt: number;
+  users: RemoteAccountDescriptor[];
+}
 
 export interface LoginSessionSnapshot {
   sessionId: string;
@@ -49,11 +61,10 @@ export class AccountSessionManager {
     string,
     { state: AccountConnState; reason?: string; checkedAt: number }
   >();
-  private inFlightSync: Promise<RemoteAccountDescriptor[]> | null = null;
+  private inFlightSync: Promise<RemoteAccountDescriptor[] | undefined> | null = null;
+  private syncVersion = 0;
   private lastAccountSyncAt = 0;
   private lastRemoteAccounts: RemoteAccountDescriptor[] = [];
-  /** 同步得到的协议端原始账号状态（未经手动退出等本地策略改写），供重登确认校验。 */
-  private lastRemoteAccountsRaw: RemoteAccountDescriptor[] = [];
   private onRemoteAccounts?: (accounts: RemoteAccountDescriptor[]) => void;
 
   setRemoteAccountsObserver(observer: (accounts: RemoteAccountDescriptor[]) => void): void {
@@ -205,19 +216,92 @@ export class AccountSessionManager {
     }
     if (wxid) {
       for (const [sid, sess] of this.loginSessions) {
-        if (sess.targetWxid === wxid || sess.account?.wxid === wxid) {
+        if (!sess.targetWxid || sess.targetWxid === wxid || sess.account?.wxid === wxid) {
           this.loginSessions.delete(sid);
         }
       }
     }
   }
 
+  private isDeleted(wxid: string): boolean {
+    return this.collectIdentityGroup(wxid).some((id) =>
+      this.deletedWxids.has(id) || this.store.getKV(`deleted_account:${id}`) === "1"
+    );
+  }
+
+  private invalidateAccountRequests(): void {
+    this.logoutEpoch++;
+    this.syncVersion++;
+    this.inFlightSync = null;
+    this.inFlightQrByTarget.clear();
+    this.lastAccountSyncAt = 0;
+    this.lastRemoteAccounts = [];
+  }
+
+  private checkLoginEpoch(epoch: number): void {
+    if (epoch !== this.logoutEpoch) throw new LoginSessionMissingError();
+  }
+
+  /** 原始快照只供本轮请求使用。失败不等于成功返回空列表，禁止复用上次成功结果。 */
+  private async readRawAccounts(): Promise<RawAccountList | undefined> {
+    if (!this.driver.listRemoteAccounts) return undefined;
+    const requestedAt = Date.now();
+    try {
+      const users = await this.driver.listRemoteAccounts();
+      if (!Array.isArray(users) || Date.now() - requestedAt > RAW_LIST_MAX_AGE_MS ||
+          users.some((u) => !u?.wxid?.trim() || !Number.isFinite(u.status))) return undefined;
+      return { requestedAt, users };
+    } catch (err) {
+      appLogStore.warn("app", "读取协议账号列表失败", err instanceof Error ? err.message : undefined);
+      return undefined;
+    }
+  }
+
+  private async resolveOnlineAccount(target: string | undefined, epoch: number) {
+    const raw = await this.readRawAccounts();
+    this.checkLoginEpoch(epoch);
+    if (!raw || Date.now() - raw.requestedAt > RAW_LIST_MAX_AGE_MS) return undefined;
+    const online = raw.users.filter((u) => u.status === 1);
+    const ids = target && this.collectIdentityGroup(target);
+    const match = ids ? online.find((u) => ids.includes(u.wxid)) :
+      online.length === 1 ? online[0] : undefined;
+    if (!match || this.isDeleted(match.wxid)) return undefined;
+    const wxid = this.store.resolveCanonicalWxid(match.wxid);
+    const user = this.store.getUser(wxid);
+    return {
+      wxid,
+      nickname: match.nickname || user?.nickname || wxid,
+      alias: match.alias ?? user?.alias,
+      head: match.head || user?.head || "",
+    };
+  }
+
+  private acceptOnlineAccount(acc: NonNullable<LoginSessionSnapshot["account"]>): string {
+    const isRelogin = Boolean(this.store.getUser(acc.wxid));
+    this.store.upsertAccountProfile({ ...acc, status: 1 });
+    for (const id of this.collectIdentityGroup(acc.wxid)) {
+      this.deletedWxids.delete(id);
+      if (this.store.getKV(`deleted_account:${id}`)) this.store.setKV(`deleted_account:${id}`, "");
+    }
+    this.setManuallyLoggedOut(acc.wxid, false);
+    this.syncVersion++;
+    this.inFlightSync = null;
+    this.lastAccountSyncAt = Date.now();
+    this.connStates.set(acc.wxid, { state: "online", checkedAt: Date.now() });
+    appLogStore.info("app", `${isRelogin ? "账号重登成功" : "新账号接入成功"}：${acc.nickname || acc.wxid} (${acc.wxid})`);
+    this.events.emit({
+      type: "account_changed", wxid: acc.wxid,
+      reason: isRelogin ? "relogin" : "onboarded", status: 1,
+    });
+    return isRelogin ? "已重新连接账号" : "扫码接入成功";
+  }
+
   async syncAccountsWithDriver(opts?: {
     force?: boolean;
     blocking?: boolean;
     respectRecentDisconnect?: boolean;
-  }): Promise<RemoteAccountDescriptor[]> {
-    if (!this.driver.isConfigured() || !this.driver.listRemoteAccounts) return [];
+  }): Promise<RemoteAccountDescriptor[] | undefined> {
+    if (!this.driver.isConfigured() || !this.driver.listRemoteAccounts) return undefined;
     if (this.inFlightSync) {
       return this.inFlightSync;
     }
@@ -237,16 +321,11 @@ export class AccountSessionManager {
 
     const respectDisconnect = opts?.respectRecentDisconnect ?? !opts?.force;
 
-    const epochAtStart = this.logoutEpoch;
-    const run = async (): Promise<RemoteAccountDescriptor[]> => {
-      let remoteUsers: RemoteAccountDescriptor[];
-      try {
-        remoteUsers = await this.driver.listRemoteAccounts!();
-      } catch {
-        return [];
-      }
-      this.lastRemoteAccounts = remoteUsers;
-      this.lastRemoteAccountsRaw = remoteUsers;
+    const version = this.syncVersion;
+    const run = async (): Promise<RemoteAccountDescriptor[] | undefined> => {
+      const raw = await this.readRawAccounts();
+      if (!raw || this.syncVersion !== version) return undefined;
+      const remoteUsers = raw.users.filter((u) => !this.isDeleted(u.wxid));
       this.lastAccountSyncAt = Date.now();
       const localUsers = this.store.listUsers();
       const localByWxid = new Map(localUsers.map((u) => [u.wxid, u]));
@@ -255,13 +334,6 @@ export class AccountSessionManager {
       for (const ru of remoteUsers) {
         const wxid = ru.wxid.trim();
         if (!wxid) continue;
-        if (this.deletedWxids.has(wxid)) {
-          if (Number(ru.status) === 1) {
-            this.deletedWxids.delete(wxid);
-          } else {
-            continue;
-          }
-        }
         remoteWxids.add(wxid);
         const manuallyLoggedOut = this.isManuallyLoggedOut(wxid);
         const isOnline = !manuallyLoggedOut && Number(ru.status) === 1;
@@ -353,16 +425,6 @@ export class AccountSessionManager {
         }
       }
 
-      if (this.logoutEpoch !== epochAtStart) {
-        for (const id of this.manualLoggedOutWxids) {
-          this.connStates.set(id, {
-            state: "offline",
-            reason: "用户主动退出登录",
-            checkedAt: Date.now(),
-          });
-        }
-      }
-
       const sanitizedRemote = remoteUsers.map((ru) =>
         this.isManuallyLoggedOut(ru.wxid) ? { ...ru, status: 0 } : ru
       );
@@ -371,10 +433,11 @@ export class AccountSessionManager {
       return sanitizedRemote;
     };
 
-    this.inFlightSync = run().finally(() => {
-      this.inFlightSync = null;
+    const task = run().finally(() => {
+      if (this.inFlightSync === task) this.inFlightSync = null;
     });
-    return this.inFlightSync;
+    this.inFlightSync = task;
+    return task;
   }
 
   async startQrLogin(
@@ -384,9 +447,6 @@ export class AccountSessionManager {
   ): Promise<LoginSessionSnapshot> {
     this.pruneExpiredSessions();
     const targetWxid = wxidHint?.trim() || undefined;
-    if (targetWxid) {
-      this.deletedWxids.delete(targetWxid);
-    }
     const cleanDeviceName = deviceName?.trim() || undefined;
     const targetKey = targetWxid || "__new__";
     const now = Date.now();
@@ -422,57 +482,26 @@ export class AccountSessionManager {
       return existingInFlight;
     }
 
+    const epoch = this.logoutEpoch;
     const acquireTask = (async (): Promise<LoginSessionSnapshot> => {
       const prevTargetConn = targetWxid ? this.connStates.get(targetWxid)?.state : undefined;
       const forceFreshQr = Boolean(
         targetWxid
-          ? this.isManuallyLoggedOut(targetWxid) || prevTargetConn === "reauth_required"
+          ? this.isDeleted(targetWxid) || this.isManuallyLoggedOut(targetWxid) || prevTargetConn === "reauth_required"
           : this.manualLoggedOutWxids.size > 0
       );
       const res = await this.driver.startQrLogin(targetWxid, cleanDeviceName, {
         forceFreshQr,
       });
 
+      this.checkLoginEpoch(epoch);
+      let state = res.state;
       let immediateAccount: LoginSessionSnapshot["account"];
-      if (res.state === "already_online" || res.state === "confirmed") {
-        if (targetWxid) {
-          this.setManuallyLoggedOut(targetWxid, false);
-        }
-        await this.syncAccountsWithDriver({ force: true });
-        if (targetWxid) {
-          const u = this.store.getUser(targetWxid);
-          if (u) {
-            try {
-              this.store.setUserStatus(u.wxid, 1);
-            } catch {
-              // ignore disk-full error
-            }
-            this.connStates.set(u.wxid, { state: "online", checkedAt: Date.now() });
-            immediateAccount = {
-              wxid: u.wxid,
-              nickname: u.nickname,
-              alias: u.alias,
-              head: u.head,
-            };
-            this.events.emit({
-              type: "account_changed",
-              wxid: u.wxid,
-              reason: "relogin",
-              status: 1,
-            });
-          }
-        } else {
-          const onlineUsers = this.store.listUsers().filter((u) => u.status === 1);
-          const single = onlineUsers.length === 1 ? onlineUsers[0] : undefined;
-          if (single) {
-            immediateAccount = {
-              wxid: single.wxid,
-              nickname: single.nickname,
-              alias: single.alias,
-              head: single.head,
-            };
-          }
-        }
+      if (state === "already_online" || state === "confirmed") {
+        immediateAccount = await this.resolveOnlineAccount(targetWxid, epoch);
+        this.checkLoginEpoch(epoch);
+        if (immediateAccount) this.acceptOnlineAccount(immediateAccount);
+        else state = "confirming";
       }
 
       const issuedAt = Date.now();
@@ -483,14 +512,16 @@ export class AccountSessionManager {
         sessionId: res.sessionId,
         targetWxid,
         deviceName: cleanDeviceName,
-        state: res.state,
+        state,
         qrData: res.qrData,
         qrChanged: true,
         expiresAt: res.expiresAt,
         nextRefreshAt,
         message:
-          res.state === "already_online" || res.state === "confirmed"
+          immediateAccount
             ? "账号已在线，正在接入..."
+            : state === "confirming"
+            ? "正在确认登录结果"
             : targetWxid
             ? "请使用手机微信扫码确认重新登录"
             : "请使用手机微信扫描二维码接入账号",
@@ -539,12 +570,13 @@ export class AccountSessionManager {
   private async pollQrLoginInner(sessionId: string): Promise<LoginSessionSnapshot> {
     const existing = this.loginSessions.get(sessionId);
     if (!existing) {
-      throw new Error("登录会话不存在或已过期，请重新获取二维码");
+      throw new LoginSessionMissingError();
     }
 
     if (
       existing.state === "confirmed" ||
       existing.state === "cancelled" ||
+      existing.state === "error" ||
       existing.state === "already_online"
     ) {
       existing.qrChanged = false;
@@ -560,8 +592,23 @@ export class AccountSessionManager {
       return existing;
     }
 
+    const epoch = this.logoutEpoch;
     const wasCaptcha = existing.state === "captcha_required";
     const polled = await this.driver.pollQrLogin(sessionId);
+    this.checkLoginEpoch(epoch);
+    const reported = polled.account?.wxid;
+    if (polled.targetMismatch || (reported && (
+      (existing.targetWxid && !this.collectIdentityGroup(existing.targetWxid).includes(reported)) ||
+      (this.isDeleted(reported) && (polled.state !== "confirmed" || polled.accountOnline !== true))
+    ))) {
+      this.clearActiveQrForSession(sessionId);
+      existing.state = "error";
+      existing.account = undefined;
+      existing.accountOnline = undefined;
+      existing.message = "账号与登录目标不匹配，请重新扫码";
+      existing.qrChanged = false;
+      return existing;
+    }
     if (wasCaptcha && polled.state !== "captcha_required") {
       // 安全验证通过或状态流转后主动停止协议端投屏进程，避免继续挂起 Chromium
       void this.driver.stopCaptcha?.(sessionId, { aborted: false }).catch(() => undefined);
@@ -585,67 +632,14 @@ export class AccountSessionManager {
     existing.accountOnline = polled.account ? polled.accountOnline : undefined;
     if ((polled.state === "confirmed" || polled.state === "already_online") &&
         existing.accountOnline !== false) {
-      let acc = polled.account;
-      if (!acc?.wxid) {
-        const remoteAccounts = await this.syncAccountsWithDriver({ force: true });
-        // 不能凭本地已有目标账号就顶替确认结果：通用二维码被别的账号扫时，
-        // 协议端确认但不回 wxid，目标账号本地存在并不代表它已上线。
-        // 必须以同步后的协议端原始列表为准，目标身份组任一 ID status=1 才算重登成功；
-        // 否则保持 confirming 等待。无目标时也只允许协议端恰好一个在线账号兜底。
-        const rawRemote =
-          this.lastRemoteAccountsRaw.length > 0 ? this.lastRemoteAccountsRaw : remoteAccounts;
-        const onlineRemote = rawRemote.filter((u) => Number(u.status) === 1 && u.wxid);
-        let fallbackRemote: RemoteAccountDescriptor | undefined;
-        if (existing.targetWxid) {
-          const identityGroup = new Set(this.collectIdentityGroup(existing.targetWxid));
-          fallbackRemote = onlineRemote.find((u) => identityGroup.has(u.wxid));
-        } else if (onlineRemote.length === 1) {
-          fallbackRemote = onlineRemote[0];
-        }
-        if (fallbackRemote) {
-          const localUser =
-            this.store.getUser(fallbackRemote.wxid) ??
-            (existing.targetWxid ? this.store.getUser(existing.targetWxid) : undefined);
-          acc = {
-            wxid: localUser?.wxid ?? fallbackRemote.wxid,
-            nickname: fallbackRemote.nickname || localUser?.nickname || fallbackRemote.wxid,
-            alias: fallbackRemote.alias ?? localUser?.alias,
-            head: fallbackRemote.head || localUser?.head || "",
-          };
-        }
-      }
-
+      const acc = polled.account?.wxid
+        ? { ...polled.account, wxid: this.store.resolveCanonicalWxid(polled.account.wxid) }
+        : await this.resolveOnlineAccount(existing.targetWxid, epoch);
+      this.checkLoginEpoch(epoch);
       if (acc?.wxid) {
-        this.deletedWxids.delete(acc.wxid);
-        this.setManuallyLoggedOut(acc.wxid, false);
-        if (existing.targetWxid) {
-          this.setManuallyLoggedOut(existing.targetWxid, false);
-        }
-        const isRelogin = Boolean(this.store.getUser(acc.wxid));
-        this.store.upsertAccountProfile({
-          wxid: acc.wxid,
-          nickname: acc.nickname,
-          alias: acc.alias,
-          head: acc.head,
-          status: 1,
-        });
+        existing.message = this.acceptOnlineAccount(acc);
         existing.account = acc;
-        existing.message = isRelogin ? "已重新连接账号" : "扫码接入成功";
-        this.lastAccountSyncAt = Date.now();
-        this.connStates.set(acc.wxid, {
-          state: "online",
-          checkedAt: Date.now(),
-        });
-        appLogStore.info(
-          "app",
-          `${isRelogin ? "账号重登成功" : "新账号接入成功"}：${acc.nickname || acc.wxid} (${acc.wxid})`
-        );
-        this.events.emit({
-          type: "account_changed",
-          wxid: acc.wxid,
-          reason: isRelogin ? "relogin" : "onboarded",
-          status: 1,
-        });
+        existing.accountOnline = true;
       } else {
         // 协议端刚确认但账号列表尚未落盘，退回 confirming 等下一次轮询重试，避免前端误判成功并丢号
         existing.state = "confirming";
@@ -741,8 +735,10 @@ export class AccountSessionManager {
       const state: AccountConnState = "offline";
       return { state, reason: "未连接接入驱动" };
     }
+    const epoch = this.logoutEpoch;
     try {
       const next = await this.driver.getAccountConnection(wxid);
+      if (epoch !== this.logoutEpoch) return this.getCachedConnectionState(wxid);
       if (this.isManuallyLoggedOut(wxid)) {
         const state: AccountConnState = "offline";
         this.connStates.set(wxid, { state, reason: "用户主动退出登录", checkedAt: Date.now() });
@@ -817,9 +813,13 @@ export class AccountSessionManager {
 
   markAccountDeleted(wxid: string): void {
     if (!wxid) return;
-    this.clearAccountRuntimeState(wxid);
-    this.deletedWxids.add(wxid);
-    this.lastRemoteAccounts = this.lastRemoteAccounts.filter((u) => u.wxid !== wxid);
+    this.invalidateAccountRequests();
+    // 路由清理映射前持久化整组 ID，协议端的旧在线记录不能恢复已删除的账号。
+    for (const id of this.collectIdentityGroup(wxid)) {
+      this.store.setKV(`deleted_account:${id}`, "1");
+      this.deletedWxids.add(id);
+      this.clearAccountRuntimeState(id);
+    }
     this.events.emit({
       type: "account_changed",
       wxid,
@@ -843,30 +843,16 @@ export class AccountSessionManager {
     const user = this.store.getUser(canonicalWxid) ?? this.store.getUser(wxid);
     if (!user) return false;
     const targetWxid = user.wxid;
-    this.logoutEpoch += 1;
+    this.invalidateAccountRequests();
     this.setManuallyLoggedOut(targetWxid, true);
     for (const id of this.collectIdentityGroup(targetWxid)) {
+      this.clearQrSessionsForTarget(id);
       this.connStates.set(id, {
         state: "offline",
         reason: "用户主动退出登录",
         checkedAt: Date.now(),
       });
     }
-    this.lastRemoteAccounts = this.lastRemoteAccounts.map((ru) =>
-      this.isManuallyLoggedOut(ru.wxid) ? { ...ru, status: 0 } : ru
-    );
-    if (this.driver.isConfigured()) {
-      try {
-        await this.driver.logout(targetWxid);
-      } catch (err) {
-        appLogStore.warn(
-          "app",
-          `通知驱动退出账号 ${targetWxid} 失败，已切回本地离线状态`,
-          err instanceof Error ? err.message : undefined
-        );
-      }
-    }
-    this.clearQrSessionsForTarget(targetWxid);
     try {
       this.store.setUserStatus(targetWxid, 0);
     } catch (err) {
@@ -883,6 +869,17 @@ export class AccountSessionManager {
       reason: "logged_out",
       status: 0,
     });
+    if (this.driver.isConfigured()) {
+      try {
+        await this.driver.logout(targetWxid);
+      } catch (err) {
+        appLogStore.warn(
+          "app",
+          `通知驱动退出账号 ${targetWxid} 失败，已切回本地离线状态`,
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    }
     return true;
   }
 }

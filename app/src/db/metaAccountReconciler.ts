@@ -115,38 +115,6 @@ export function clearAccountAliasesImpl(
     .run(clean, clean);
 }
 
-function pickCanonicalAccountRow<
-  T extends {
-    wxid: string;
-    last_backup_size?: number;
-    last_backup_time?: number;
-    created_at?: string;
-  }
->(
-  ctx: Pick<MetaAccountReconcileContext, "findAccountDb" | "hasPassword">,
-  candidates: T[]
-): T {
-  const scored = candidates.map((c) => {
-    const db = ctx.findAccountDb(c.wxid);
-    const summary = db?.getSummary();
-    const msgCount = summary?.messages_count ?? 0;
-    const sessCount = summary?.sessions_count ?? 0;
-    const size = Math.max(Number(c.last_backup_size ?? 0), summary?.last_size ?? 0);
-    const hasNativeWxid = c.wxid.startsWith("wxid_") ? 1 : 0;
-    const hasPwd = ctx.hasPassword(c.wxid) ? 1 : 0;
-    return { c, msgCount, sessCount, size, hasNativeWxid, hasPwd };
-  });
-  scored.sort((a, b) => {
-    if (b.msgCount !== a.msgCount) return b.msgCount - a.msgCount;
-    if (b.sessCount !== a.sessCount) return b.sessCount - a.sessCount;
-    if (b.size !== a.size) return b.size - a.size;
-    if (b.hasNativeWxid !== a.hasNativeWxid) return b.hasNativeWxid - a.hasNativeWxid;
-    if (b.hasPwd !== a.hasPwd) return b.hasPwd - a.hasPwd;
-    return String(a.c.created_at ?? "").localeCompare(String(b.c.created_at ?? ""));
-  });
-  return scored[0]!.c;
-}
-
 export function findCanonicalByAliasImpl(
   ctx: Pick<MetaAccountReconcileContext, "metaStmt" | "findAccountDb" | "hasPassword">,
   alias: string
@@ -167,8 +135,8 @@ export function findCanonicalByAliasImpl(
     last_backup_size: number;
     created_at: string;
   }>;
-  if (rows.length === 0) return undefined;
-  const best = pickCanonicalAccountRow(ctx, rows);
+  const [best] = rows;
+  if (!best || rows.length !== 1) return undefined;
   return {
     wxid: best.wxid,
     nickname: best.nickname,
@@ -179,59 +147,19 @@ export function findCanonicalByAliasImpl(
   };
 }
 
-/**
- * 统一账号身份归一解析 SSOT：
- * 按 `account_aliases` 映射链 -> 已注册 `accounts.wxid` -> 微信号 `alias` 归并匹配
- * 的单一权威优先级解析 Canonical Wxid；当 `opts.linkOrMerge` 为 true 时同步建立别名链接或合并重复账号。
- */
+/** 写入、导入及协议同步只信任已有的 wxid 映射。目录名查询保留唯一别名只读兼容。 */
 export function resolveAccountIdentityImpl(
   ctx: MetaAccountReconcileContext,
   idOrDirName: string,
   aliasHint?: string,
   opts?: { linkOrMerge?: boolean }
 ): string {
-  const cleanId = (idOrDirName || "").trim();
-  if (!cleanId) return "";
-
-  let canonical = resolveCanonicalWxidImpl(ctx, cleanId);
-  const cleanAlias = (aliasHint ?? "").trim();
-
-  if (aliasHint !== undefined) {
-    if (opts?.linkOrMerge) {
-      if (canonical === cleanId && cleanAlias) {
-        const matched = findCanonicalByAliasImpl(ctx, cleanAlias);
-        if (matched && matched.wxid !== cleanId) {
-          if (ctx.getUser(cleanId)) {
-            mergeAccountIntoImpl(ctx, cleanId, matched.wxid);
-          } else {
-            linkAccountAliasImpl(ctx, cleanId, matched.wxid, cleanAlias);
-          }
-          canonical = matched.wxid;
-        }
-      }
-      return canonical;
-    }
-    if (ctx.getUser(canonical)) {
-      return canonical;
-    }
-    if (cleanAlias) {
-      const matched = findCanonicalByAliasImpl(ctx, cleanAlias);
-      if (matched) return matched.wxid;
-    }
+  const id = (idOrDirName || "").trim();
+  const canonical = resolveCanonicalWxidImpl(ctx, id);
+  if (!id || canonical !== id || aliasHint !== undefined || opts?.linkOrMerge || ctx.getUser(id)) {
     return canonical;
   }
-
-  if (canonical !== cleanId || ctx.getUser(canonical)) {
-    return canonical;
-  }
-  const matched = findCanonicalByAliasImpl(ctx, cleanId);
-  if (matched) {
-    if (opts?.linkOrMerge && matched.wxid !== cleanId) {
-      linkAccountAliasImpl(ctx, cleanId, matched.wxid, matched.alias || cleanId);
-    }
-    return matched.wxid;
-  }
-  return canonical;
+  return findCanonicalByAliasImpl(ctx, id)?.wxid ?? id;
 }
 
 export function mergeAccountIntoImpl(
@@ -394,56 +322,11 @@ export function mergeAccountIntoImpl(
   return true;
 }
 
+/** 兼容旧调用方。微信号可更改和复用，不能据此建立映射或删除分库。 */
 export function reconcileDuplicateAccountsByAliasImpl(
-  ctx: MetaAccountReconcileContext
-): Array<{
-  sourceWxid: string;
-  canonicalWxid: string;
-  alias: string;
-}> {
-  const rows = ctx
-    .metaStmt(
-      "SELECT wxid, nickname, alias, head, status, last_backup_time, last_backup_size, created_at FROM accounts WHERE TRIM(alias) != '' ORDER BY created_at ASC"
-    )
-    .all() as Array<{
-    wxid: string;
-    nickname: string;
-    alias: string;
-    head: string;
-    status: number;
-    last_backup_time: number;
-    last_backup_size: number;
-    created_at: string;
-  }>;
-
-  const byAlias = new Map<string, typeof rows>();
-  for (const r of rows) {
-    const key = normalizeAliasKey(r.alias);
-    if (!key) continue;
-    let list = byAlias.get(key);
-    if (!list) {
-      list = [];
-      byAlias.set(key, list);
-    }
-    list.push(r);
-  }
-
-  const merged: Array<{ sourceWxid: string; canonicalWxid: string; alias: string }> = [];
-  for (const group of byAlias.values()) {
-    if (group.length < 2) continue;
-    const canonical = pickCanonicalAccountRow(ctx, group);
-    for (const item of group) {
-      if (item.wxid === canonical.wxid) continue;
-      if (mergeAccountIntoImpl(ctx, item.wxid, canonical.wxid)) {
-        merged.push({
-          sourceWxid: item.wxid,
-          canonicalWxid: canonical.wxid,
-          alias: canonical.alias || item.alias,
-        });
-      }
-    }
-  }
-  return merged;
+  _ctx: MetaAccountReconcileContext
+): Array<{ sourceWxid: string; canonicalWxid: string; alias: string }> {
+  return [];
 }
 
 export function upsertAccountProfileImpl(
@@ -457,28 +340,8 @@ export function upsertAccountProfileImpl(
   }
 ): string {
   if (!user.wxid) return "";
-  let targetWxid = resolveCanonicalWxidImpl(ctx, user.wxid);
+  const targetWxid = resolveCanonicalWxidImpl(ctx, user.wxid);
   const incomingAlias = (user.alias ?? "").trim();
-  if (incomingAlias) {
-    const sameAliasUser = findCanonicalByAliasImpl(ctx, incomingAlias);
-    if (sameAliasUser && sameAliasUser.wxid !== targetWxid) {
-      const curUser = ctx.getUser(targetWxid);
-      if (!curUser) {
-        linkAccountAliasImpl(ctx, user.wxid, sameAliasUser.wxid, incomingAlias);
-        targetWxid = sameAliasUser.wxid;
-      } else {
-        const chosen = pickCanonicalAccountRow(ctx, [curUser, sameAliasUser]);
-        if (chosen.wxid === sameAliasUser.wxid) {
-          mergeAccountIntoImpl(ctx, targetWxid, sameAliasUser.wxid);
-          linkAccountAliasImpl(ctx, user.wxid, sameAliasUser.wxid, incomingAlias);
-          targetWxid = sameAliasUser.wxid;
-        } else {
-          mergeAccountIntoImpl(ctx, sameAliasUser.wxid, targetWxid);
-        }
-      }
-    }
-  }
-
   const existingUser = ctx.getUser(targetWxid);
   const effectiveHead = pickBetterAvatarUrl(user.head, existingUser?.head);
   ctx.metaStmt(`

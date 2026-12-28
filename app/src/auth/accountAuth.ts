@@ -137,7 +137,7 @@ export class AccountAuthManager {
   }
 
   isUnlockedInMap(unlockedMap: Record<string, number>, wxid: string): boolean {
-    if (!wxid || RESERVED_OBJECT_KEYS.has(wxid)) return true;
+    if (!wxid || RESERVED_OBJECT_KEYS.has(wxid)) return false;
     const nowSec = Math.floor(Date.now() / 1000);
     if ((unlockedMap[ADMIN_SCOPE_KEY] ?? 0) > nowSec) return true;
     if (wxid === ADMIN_SCOPE_KEY) {
@@ -328,6 +328,13 @@ export class AccountAuthManager {
       },
     });
     return false;
+  }
+
+  /** 配置独立管理口令后，破坏性操作不再接受账号解锁作为替代。 */
+  ensureDestructiveAccess(req: FastifyRequest, reply: FastifyReply): boolean {
+    return this.hasAdminPassword()
+      ? this.ensureAccess(req, reply, ADMIN_SCOPE_KEY)
+      : this.ensureAdminAccess(req, reply);
   }
 
   /**

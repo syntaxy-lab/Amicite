@@ -14,6 +14,8 @@ export interface QrLoginPollResult {
   expiresAt?: number;
   message?: string;
   accountOnline?: boolean;
+  /** 协议返回了不同目标，禁止上层按列表兜底认领。 */
+  targetMismatch?: boolean;
   account?: {
     wxid: string;
     nickname: string;
