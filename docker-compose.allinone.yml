@@ -10,6 +10,11 @@ services:
   amicite:
     image: ${IMAGE_REGISTRY:-ghcr.io/syntaxy-lab}/amicite-allinone:${IMAGE_TAG:-latest}
     container_name: amicite
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     platform: linux/amd64
     network_mode: host
     shm_size: "512m"

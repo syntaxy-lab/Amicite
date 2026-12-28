@@ -57,7 +57,7 @@ RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils ffmpeg gosu libatomic1 libstdc++6 libgcc-s1; \
+      ca-certificates curl xz-utils ffmpeg gosu logrotate libatomic1 libstdc++6 libgcc-s1; \
     rm -rf /var/lib/apt/lists/*
 COPY --from=node-runtime /usr/local/ /usr/local/
 RUN set -eux; \
@@ -81,10 +81,11 @@ COPY --from=build /src/package.json ./package.json
 COPY --from=build /src/node_modules ./node_modules
 COPY --from=build /src/dist ./dist
 COPY --from=build /src/web ./web
+COPY app/protocol-logrotate.conf /etc/amicite-logrotate.conf
 COPY app/entrypoint.sh /entrypoint.sh
 COPY deploy/allinone/rootfs/ /
 RUN chmod +x /entrypoint.sh \
-    && chmod +x /etc/cont-init.d/* /etc/s6-overlay/s6-rc.d/*/run \
+    && chmod +x /etc/cont-init.d/* /etc/s6-overlay/s6-rc.d/*/run /etc/s6-overlay/s6-rc.d/*/finish /usr/local/bin/amicite-finish \
     && mkdir -p /data /run/amicite /var/apps/WxBackup/var/dbs /var/apps/WxBackup/shares /var/apps/WxBackup/var/log2 \
     && ln -sfn /var/apps/WxBackup/shares /protocol-shares \
     && chown -R node:node /opt/amicite /data /run/amicite

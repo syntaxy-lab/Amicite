@@ -6,6 +6,11 @@ services:
       dockerfile: Dockerfile
     image: amicite:protocol-ready
     container_name: amicite-protocol
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     platform: linux/amd64
     shm_size: "512m"
     hostname: "${PROTOCOL_HOSTNAME:-amicite-host}"
@@ -31,11 +36,17 @@ services:
       context: ../../app
     image: amicite:app
     container_name: amicite-app
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - protocol
     ports:
       - "${WX_PORT:-20385}:20365"
     volumes:
+      - ../../protocol-bridge/data/log2:/var/apps/WxBackup/var/log2
       - ../data:/data
       - ../../protocol-bridge/data/shares:/protocol-shares
     environment:

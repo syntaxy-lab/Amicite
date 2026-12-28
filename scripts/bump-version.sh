@@ -21,6 +21,19 @@ const clientPkgPath = path.join(rootDir, 'app/client/package.json');
 const appLockPath = path.join(rootDir, 'app/package-lock.json');
 const clientLockPath = path.join(rootDir, 'app/client/package-lock.json');
 const manifestPath = path.join(rootDir, 'deploy/fnos/fpk/manifest');
+const composePath = path.join(rootDir, 'deploy/fnos/fpk/app/docker/docker-compose.yaml');
+function pinnedCompose(version) {
+  const raw = fs.readFileSync(composePath, 'utf8');
+  const next = raw.replace(/amicite-allinone:[\w.-]+/g, 'amicite-allinone:' + version);
+  if (next.split('amicite-allinone:' + version).length !== 3) throw new Error('FPK image settings missing');
+  return { raw, next };
+}
+function updatePinnedCompose(version, updated) {
+  const { raw, next } = pinnedCompose(version);
+  if (raw === next) return;
+  fs.writeFileSync(composePath, next);
+  updated.push('deploy/fnos/fpk/app/docker/docker-compose.yaml');
+}
 const releaseNotesPath = path.join(rootDir, 'app/client/src/lib/releaseNotes.ts');
 
 function readJson(filePath) {
@@ -96,6 +109,8 @@ if (!parsed) {
 
 if (arg === '--check') {
   const mismatches = [];
+  const { raw, next } = pinnedCompose(currentVersion);
+  if (raw !== next) mismatches.push('FPK compose image tag');
   const clientVer = fs.existsSync(clientPkgPath) ? String(readJson(clientPkgPath).version || '').trim() : '(missing)';
   if (clientVer !== currentVersion) {
     mismatches.push(`app/client/package.json (${clientVer} !== ${currentVersion})`);
@@ -122,6 +137,7 @@ if (arg === '--sync-manifest') {
   if (updateLockfileVersion(appLockPath, currentVersion)) updated.push('app/package-lock.json');
   if (updateLockfileVersion(clientLockPath, currentVersion)) updated.push('app/client/package-lock.json');
   if (updateManifestVersion(manifestPath, currentVersion)) updated.push('deploy/fnos/fpk/manifest');
+  updatePinnedCompose(currentVersion, updated);
   if (updated.length > 0) {
     console.log(`Synced version ${currentVersion} -> ${updated.join(', ')}`);
   } else {
@@ -150,6 +166,7 @@ if (updatePackageVersion(clientPkgPath, nextVersion)) changedFiles.push('app/cli
 if (updateLockfileVersion(appLockPath, nextVersion)) changedFiles.push('app/package-lock.json');
 if (updateLockfileVersion(clientLockPath, nextVersion)) changedFiles.push('app/client/package-lock.json');
 if (updateManifestVersion(manifestPath, nextVersion)) changedFiles.push('deploy/fnos/fpk/manifest');
+updatePinnedCompose(nextVersion, changedFiles);
 
 console.log(`Version bumped: ${currentVersion} -> ${nextVersion}`);
 if (changedFiles.length > 0) {

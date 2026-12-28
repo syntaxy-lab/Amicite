@@ -6,6 +6,11 @@ services:
   protocol:
     image: ${IMAGE_REGISTRY:-ghcr.1ms.run/syntaxy-lab}/amicite-protocol:${PROTOCOL_IMAGE_TAG:-latest}
     container_name: amicite-protocol
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     platform: linux/amd64
     network_mode: host
     shm_size: "512m"
@@ -24,10 +29,16 @@ services:
   app:
     image: ${IMAGE_REGISTRY:-ghcr.1ms.run/syntaxy-lab}/amicite-app:${IMAGE_TAG:-latest}
     container_name: amicite-app
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     network_mode: host
     depends_on:
       - protocol
     volumes:
+      - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/log2:/var/apps/WxBackup/var/log2
       - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/data:/data
       - ${FNOS_AMICITE_DIR:-/vol1/1000/Amicite}/protocol-data/shares:/protocol-shares
       # 整用户目录同路径直通挂载（读写）：供目录选择器导入微备份/旧备份目录；请配合 WX_ADMIN_PASSWORD 使用，勿公网暴露。

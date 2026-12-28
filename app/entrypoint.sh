@@ -66,6 +66,19 @@ IMAGE_VCS_REF="${AMICITE_VCS_REF:-dev}"
 IMAGE_BUILD_DATE="${AMICITE_BUILD_DATE:-unknown}"
 IMAGE_WEB="${WX_WEB:-web}"
 
+# Protocol keeps log files open. Rotate with copytruncate under the entrypoint's
+# original uid, once per container rather than once per hot-update restart.
+if [ -d /var/apps/WxBackup/var/log2 ]; then
+  (
+    while true; do
+      logrotate -s /run/amicite-logrotate.status /etc/amicite-logrotate.conf
+      sleep 60
+    done
+  ) &
+  rotate_pid=$!
+  trap 'kill "$rotate_pid" 2>/dev/null || true' EXIT
+fi
+
 child_pid=""
 trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; exit 0' TERM INT
 

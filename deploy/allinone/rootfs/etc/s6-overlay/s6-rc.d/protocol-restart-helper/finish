@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/local/bin/amicite-finish protocol-restart-helper "$1" "$2"

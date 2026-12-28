@@ -38,12 +38,13 @@ LABEL org.opencontainers.image.title="Amicite · 兰言" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.source="${IMAGE_SOURCE}"
 
-RUN sed -i 's#https://[^/]*/#https://mirrors.aliyun.com/alpine/#g' /etc/apk/repositories && apk add --no-cache ffmpeg su-exec || (sed -i 's#https://mirrors.aliyun.com/alpine/#https://cdn.alpinelinux.org/#g' /etc/apk/repositories && apk add --no-cache ffmpeg su-exec)
+RUN sed -i 's#https://[^/]*/#https://mirrors.aliyun.com/alpine/#g' /etc/apk/repositories && apk add --no-cache ffmpeg su-exec logrotate || (sed -i 's#https://mirrors.aliyun.com/alpine/#https://cdn.alpinelinux.org/#g' /etc/apk/repositories && apk add --no-cache ffmpeg su-exec logrotate)
 WORKDIR /opt/amicite
 COPY --from=build /src/package.json ./package.json
 COPY --from=build /src/node_modules ./node_modules
 COPY --from=build /src/dist ./dist
 COPY --from=build /src/web ./web
+COPY protocol-logrotate.conf /etc/amicite-logrotate.conf
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /data && chown -R node:node /opt/amicite /data
 ENV NODE_ENV=production WX_ADDR=:20365 WX_WEB=web WX_DATA=/data \
