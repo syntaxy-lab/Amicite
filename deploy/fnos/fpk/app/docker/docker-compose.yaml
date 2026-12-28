@@ -1,7 +1,7 @@
 # 单容器（all-in-one）：protocol + app 同容器，版本绑定、看门狗自愈，不再挂载 docker.sock。
 services:
   amicite:
-    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.37
+    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.38
     container_name: amicite
     logging:
       driver: json-file
@@ -20,7 +20,7 @@ services:
       backUpIp: "${wizard_backup_ip:-}"
       WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
       WX_ALLOWED_STORAGE_ROOTS: "/data,/protocol-shares,${wizard_user_dir:-/vol1/1000}"
-      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.37"
+      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.38"
     volumes:
       - "${wizard_data_dir:-/vol1/1000/Amicite}/data:/data"
       - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/dbs:/var/apps/WxBackup/var/dbs"
