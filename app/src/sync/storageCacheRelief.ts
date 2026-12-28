@@ -250,6 +250,7 @@ async function collectAllReferencedMediaKeysAsync(store: SqliteStore): Promise<S
   for (const u of store.listUsers()) {
     const db = store.findAccountDb(u.wxid);
     if (!db) continue;
+    using _lease = store.leaseAccountDb(u.wxid, db);
     for (const chunk of db.iterateReferencedMediaUrlChunks(10_000)) {
       for (const url of chunk) {
         if (!url.includes("MigrationFiles") && !url.includes("%")) continue;
@@ -1142,7 +1143,7 @@ async function scanCleanupTargets(
         continue;
       }
       const unreferencedSafeToClean =
-        (accountDb?.getSummary().messages_count ?? 0) > 0 || !xbState.hasRows;
+        (store.findAccountDb(canonicalWxid)?.getSummary().messages_count ?? 0) > 0 || !xbState.hasRows;
       for (const bucketName of TRANSFER_BUCKET_NAMES) {
         const bucketDir = path.join(accountDir, bucketName);
         let subEntries: fs.Dirent[];

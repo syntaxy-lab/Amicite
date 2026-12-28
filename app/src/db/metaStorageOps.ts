@@ -234,7 +234,7 @@ export async function migrateAccountStorageAsyncImpl(
   try {
     if (path.resolve(oldDbPath) !== path.resolve(nextDbPath)) {
       if (oldDb) {
-        oldDb.checkpointWal("TRUNCATE");
+        if (!oldDb.checkpointWal("TRUNCATE")) throw new Error("数据库 WAL 正忙，已取消迁移");
       }
       ctx.closeAccountDbHandle(wxid);
 

@@ -461,19 +461,19 @@ describe("AccountDb.checkpointWal & isSqliteBusyError", () => {
     try {
       store.upsertAccountProfile({ wxid: "wxid_wal", nickname: "WAL", status: 0 });
       const accountDb = store.openAccountDb("wxid_wal");
-      const origExec = accountDb.db.exec.bind(accountDb.db);
+      const origPrepare = accountDb.db.prepare.bind(accountDb.db);
 
-      accountDb.db.exec = () => {
+      accountDb.db.prepare = () => {
         throw Object.assign(new Error("database is locked"), { errcode: 5 });
       };
       assert.doesNotThrow(() => accountDb.checkpointWal("PASSIVE"));
 
-      accountDb.db.exec = () => {
+      accountDb.db.prepare = () => {
         throw Object.assign(new Error("disk I/O error"), { errcode: 10 });
       };
       assert.throws(() => accountDb.checkpointWal("PASSIVE"), /disk I\/O error/);
 
-      accountDb.db.exec = origExec;
+      accountDb.db.prepare = origPrepare;
     } finally {
       store.close();
     }

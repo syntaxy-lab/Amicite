@@ -39,7 +39,7 @@ import {
   type WxBackupScanAccount,
 } from "../xb-parser/xbTypes.js";
 
-const XB_FAST_CHUNK_SIZE = 5000;
+const XB_FAST_CHUNK_SIZE = BATCH_CHUNK_SIZE;
 
 export interface SharedXbFastSyncResult {
   matched: boolean;
@@ -447,17 +447,19 @@ export function backfillMissingEmojiUrlsFromSharedXb(opts: {
   }
 }
 
-function upsertAllMatchingXbGroupMembers(
+async function upsertAllMatchingXbGroupMembers(
   accountDb: AccountDb,
   metadata: LoadedXbDirectoryMetadata,
   targetWxid: string,
   filterSet: Set<string> | null
-): void {
+): Promise<void> {
+  let processed = 0;
   for (const [sessWxid, gmMap] of metadata.groupMembersMap.entries()) {
     if (!sessWxid || isDefinitePersonalWxid(sessWxid)) continue;
     if (filterSet && !filterSet.has(sessWxid)) continue;
     const grp = metadata.groupsMap.get(sessWxid);
     accountDb.upsertGroupMembers(sessWxid, buildXbGroupMemberList(gmMap, grp, targetWxid));
+    if (++processed % 32 === 0) await yieldToEventLoop();
   }
 }
 
@@ -562,10 +564,12 @@ export async function ingestOpenedXbDatabase(
     filterSet,
     includeDirectoryOnlyFriends,
   });
-  if (sessionInputs.length > 0) {
-    accountDb.upsertSessions(sessionInputs);
+  for (let i = 0; i < sessionInputs.length; i += 250) {
+    throwIfImportAborted(signal);
+    if (i) await yieldToEventLoop();
+    accountDb.upsertSessions(sessionInputs.slice(i, i + 250));
   }
-  upsertAllMatchingXbGroupMembers(accountDb, metadata, targetWxid, filterSet);
+  await upsertAllMatchingXbGroupMembers(accountDb, metadata, targetWxid, filterSet);
 
   if (!hasChatTable?.name) {
     accountDb.reconcileSessionTypes();
@@ -724,6 +728,7 @@ export async function ingestOpenedXbDatabase(
   let addedMessages = 0;
   let addedBytes = 0;
   let chunksProcessed = 0;
+  const pendingWatermarks = new Set<string>();
 
   accountDb.beginBulkIngest();
   try {
@@ -766,6 +771,7 @@ export async function ingestOpenedXbDatabase(
         chunkEstBytes += msgSize;
         candidateRowsInChunk += 1;
         touchedSessions.add(sessWxid);
+        if (!hasDateFilter) pendingWatermarks.add(sessWxid);
         if (parsed.media_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(parsed.media_url);
         if (parsed.thumb_url?.startsWith("/WeChatFiles/")) referencedMediaUrls.add(parsed.thumb_url);
 
@@ -800,8 +806,9 @@ export async function ingestOpenedXbDatabase(
           xb_fast_in_progress: "1",
         });
       }
-      if (!hasDateFilter && chunksProcessed % 4 === 0 && touchedSessions.size > 0) {
-        accountDb.syncWatermarksFromStoredSessions(touchedSessions);
+      if (chunksProcessed % 4 === 0 && pendingWatermarks.size > 0) {
+        accountDb.syncWatermarksFromStoredSessions(pendingWatermarks);
+        pendingWatermarks.clear();
       }
 
       processedMessages += rows.length;
@@ -828,7 +835,7 @@ export async function ingestOpenedXbDatabase(
     if (pendingFtsRows > 0) {
       onIndexingStart?.(pendingFtsRows, sessionsCount, processedMessages, addedMessages);
       await accountDb.flushBulkFtsChunked({
-        chunkSize: 15_000,
+        chunkSize: 1000,
         signal,
         onProgress: ({ processedRows, totalRows, indexedRows }) => {
           onIndexingProgress?.({
@@ -843,19 +850,28 @@ export async function ingestOpenedXbDatabase(
       });
     }
   } finally {
-    accountDb.endBulkIngest();
-    if (touchedSessions.size > 0) {
-      for (const sessWxid of touchedSessions) {
-        accountDb.syncGatewayTotalToStoredCount(sessWxid);
+    try {
+      // Cancellation still needs to index committed rows before restoring the trigger.
+      if (accountDb.getMaxMessageRowid() > accountDb.getBulkFtsFlushedUpToRowid()) {
+        await accountDb.flushBulkFtsChunked({ chunkSize: 1000 });
       }
-      if (!hasDateFilter) {
-        accountDb.syncWatermarksFromStoredSessions(touchedSessions);
-      }
+    } finally {
+      accountDb.endBulkIngest();
+    }
+    const sessions = [...touchedSessions];
+    for (let i = 0; i < sessions.length; i += 250) {
+      if (i) await yieldToEventLoop();
+      const batch = sessions.slice(i, i + 250);
+      for (const id of batch) accountDb.syncGatewayTotalToStoredCount(id);
+      if (!hasDateFilter) accountDb.syncWatermarksFromStoredSessions(batch);
     }
   }
 
   if (needsXorContentRepair && touchedSessions.size > 0) {
-    accountDb.rebuildDailyStatsForSessions(touchedSessions);
+    for (const id of touchedSessions) {
+      accountDb.rebuildDailyStatsForSessions([id]);
+      await yieldToEventLoop();
+    }
   }
 
   accountDb.reconcileSessionTypes();

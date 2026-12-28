@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { importBudget } from "./importLimits.js";
 import path from "node:path";
 import type { AppConfig } from "../core/config.js";
 import { appLogStore } from "../core/logger.js";
@@ -131,6 +133,10 @@ export async function importWxBackupFolder(
         (selfFriend?.small_head || target.head || "").trim();
 
       destWxid = resolveWxBackupTargetWxid(store, target.wxid, alias);
+      const dbDir = path.dirname(store.getAccountDbPath(destWxid));
+      await fs.promises.mkdir(dbDir, { recursive: true });
+      const xbBytes = (await fs.promises.stat(target.xb_path)).size;
+      await importBudget(dbDir, mediaMode === "copy" ? Math.max(xbBytes, target.estimated_size_bytes) : xbBytes);
       if (destWxid !== target.wxid) {
         store.linkAccountAlias(target.wxid, destWxid, alias);
       }
@@ -145,6 +151,7 @@ export async function importWxBackupFolder(
         }) || destWxid;
 
       const accountDb = store.openAccountDb(destWxid);
+      using _lease = store.leaseAccountDb(destWxid, accountDb);
       accountDb.setMetaEntries({
         account_wxid: destWxid,
         account_nickname: nickname,

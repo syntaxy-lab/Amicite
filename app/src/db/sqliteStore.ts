@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { readCookieSecretEnv } from "../core/config.js";
 import { SQLITE_BUSY_TIMEOUT_MS } from "../shared/constants.js";
-import { AccountDb, isSqliteBusyError } from "./accountDb.js";
+import { AccountDb, checkpointDatabase } from "./accountDb.js";
 import {
   hashPasswordAsync,
   safeAccountDbRelativePath,
@@ -155,6 +155,7 @@ export class SqliteStore {
       metaStmt: (sql) => this.metaStmt(sql),
       findAccountDb: (wxid) => this.findAccountDb(wxid),
       openAccountDb: (wxid) => this.openAccountDb(wxid),
+      leaseAccountDb: (wxid, db) => this.leaseAccountDb(wxid, db),
       closeAccountDbHandle: (wxid) => this.closeAccountDbHandle(wxid),
       getAccountDbPath: (wxid) => this.getAccountDbPath(wxid),
       getAccountStorageDir: (wxid) => this.getAccountStorageDir(wxid),
@@ -239,7 +240,7 @@ export class SqliteStore {
     rawNextDir: string,
     defaultMediaCacheDir?: string
   ): Promise<{ path: string; dbPath: string; mediaCacheDir: string; migrated: boolean }> {
-    if (this.migratingAccounts.has(wxid)) {
+    if (this.accountDbBusy(wxid)) {
       throw new Error("账号存储目录正在迁移中，请稍后再试");
     }
     this.migratingAccounts.add(wxid);
@@ -319,14 +320,7 @@ export class SqliteStore {
   }
 
   private openNewAccountHandle(wxid: string, dbPath: string): AccountDb {
-    if (this.accountPool.size >= this.maxOpenAccounts) {
-      const oldestKey = this.accountPool.keys().next().value as string | undefined;
-      if (oldestKey) {
-        const oldestDb = this.accountPool.get(oldestKey);
-        this.accountPool.delete(oldestKey);
-        oldestDb?.close();
-      }
-    }
+    this.trimAccountPool(this.maxOpenAccounts - 1);
     const accDb = new AccountDb(dbPath);
     this.accountPool.set(wxid, accDb);
     const profile = this.getUser(wxid);
@@ -345,7 +339,33 @@ export class SqliteStore {
     return accDb;
   }
 
+  private readonly leases = new Map<string, number>();
+
+  // A leased handle may span awaits. Temporarily exceed the LRU limit if all are busy.
+  leaseAccountDb(wxid: string, db: AccountDb) {
+    if (this.accountPool.get(wxid) !== db) throw new Error("账号数据库句柄已失效");
+    this.leases.set(wxid, (this.leases.get(wxid) ?? 0) + 1);
+    let active = true;
+    const release = () => {
+      if (!active) return;
+      active = false;
+      const refs = this.leases.get(wxid)! - 1;
+      if (refs) this.leases.set(wxid, refs);
+      else this.leases.delete(wxid);
+      this.trimAccountPool(this.maxOpenAccounts);
+    };
+    return { db, release, [Symbol.dispose]: release };
+  }
+
+  private trimAccountPool(limit: number): void {
+    for (const id of this.accountPool.keys()) {
+      if (this.accountPool.size <= limit) break;
+      if (!this.leases.has(id)) this.closeAccountDbHandle(id);
+    }
+  }
+
   closeAccountDbHandle(wxid: string): void {
+    if (this.leases.has(wxid)) throw new Error("账号数据库使用中，请稍后再试");
     const open = this.accountPool.get(wxid);
     if (open) {
       this.accountPool.delete(wxid);
@@ -576,11 +596,40 @@ export class SqliteStore {
     };
   }
 
+  accountDbBusy(wxid: string): boolean {
+    return this.migratingAccounts.has(wxid) || this.leases.has(wxid);
+  }
+
+  async replaceAccountDb(wxid: string, staged: string, target: string): Promise<void> {
+    if (this.accountDbBusy(wxid) || this.getAccountDbPath(wxid) !== target) {
+      throw new Error("账号数据库使用中或路径已变更，请稍后再试");
+    }
+    const old = this.findAccountDb(wxid);
+    if (old && !old.checkpointWal("TRUNCATE")) throw new Error("原库 WAL 正忙，已取消替换");
+    this.closeAccountDbHandle(wxid);
+    this.migratingAccounts.add(wxid);
+    this.migratingDbAccounts.add(wxid);
+    try {
+      if (old) {
+        await fs.promises.copyFile(target, staged + ".bak", fs.constants.COPYFILE_FICLONE);
+        await fs.promises.rename(staged + ".bak", target + ".bak");
+      }
+      for (const suffix of ["-wal", "-shm"]) {
+        await fs.promises.rm(target + suffix, { force: true });
+      }
+      await fs.promises.rename(staged, target);
+    } finally {
+      this.migratingDbAccounts.delete(wxid);
+      this.migratingAccounts.delete(wxid);
+    }
+  }
+
   deleteBackup(wxid: string): boolean {
     const dbPath = this.getAccountDbPath(wxid);
+    if (this.migratingDbAccounts.has(wxid)) throw new Error("账号数据库正在切换");
     const existed = fs.existsSync(dbPath);
     this.closeAccountDbHandle(wxid);
-    for (const suffix of ["", "-wal", "-shm"]) {
+    for (const suffix of ["", "-wal", "-shm", ".bak"]) {
       const f = `${dbPath}${suffix}`;
       if (fs.existsSync(f)) {
         try {
@@ -690,17 +739,14 @@ export class SqliteStore {
   }
 
   close(): void {
+    if (this.leases.size || this.migratingAccounts.size) throw new Error("账号数据库使用中，请稍后再试");
     for (const db of this.accountPool.values()) {
       db.close();
     }
     this.accountPool.clear();
     this.metaStmts.clear();
     try {
-      this.metaDb.exec("PRAGMA wal_checkpoint(PASSIVE);");
-    } catch (err) {
-      if (!isSqliteBusyError(err)) {
-        throw err;
-      }
+      checkpointDatabase(this.metaDb, "PASSIVE");
     } finally {
       this.metaDb.close();
     }

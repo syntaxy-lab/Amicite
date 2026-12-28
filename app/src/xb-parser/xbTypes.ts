@@ -302,7 +302,7 @@ export function decodeWxBackupHex(
   return raw;
 }
 
-export const BATCH_CHUNK_SIZE = 2000;
+export const BATCH_CHUNK_SIZE = 500;
 export const MAX_SCAN_DEPTH = 4;
 export const SKIP_SCAN_DIRS = new Set(["media", "media_cache", "node_modules", ".git", "log2"]);
 

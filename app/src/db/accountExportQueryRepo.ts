@@ -153,20 +153,31 @@ export function* iterateExportSessionMessagesRepo(
       ? "ORDER BY m.create_time DESC, m.rowid DESC"
       : "ORDER BY m.create_time ASC, m.rowid ASC";
   const hydrateRow = ctx.createRowHydrator();
-  const iter = ctx.stmt(`
-    SELECT m.rowid, m.sess_wxid, m.msg_id, m.msg_type, m.sub_type, m.category, m.create_time,
-           m.speak, ${ctx.enrichedSpeakSelectSql}, m.content,
-           m.media_url, m.thumb_url, m.file_name, m.file_size, m.starred, e.extra_json
-    FROM messages m
-    ${ftsJoinSql}
-    LEFT JOIN messages_extra e ON e.msg_rowid = m.rowid
-    ${ctx.enrichedSpeakJoinSql}
-    ${whereSql}
-    ${orderSql}
-  `).iterate(...params) as IterableIterator<RawMessageRow>;
-
-  for (const row of iter) {
-    yield hydrateRow(row);
+  // Finish each statement before handing rows to the async stream. Concurrent
+  // exports can then reuse the prepared statement without resetting a live cursor.
+  const limit = 200;
+  const max = ctx.stmt("SELECT MAX(rowid) AS id FROM messages").get()?.id;
+  if (max == null) return;
+  const comparison = opts.order === "desc" ? "<" : ">";
+  let cursor: SQLInputValue[] = [];
+  while (true) {
+    const seek = cursor.length ? `AND (m.create_time, m.rowid) ${comparison} (?, ?)` : "";
+    const rows = ctx.stmt(`
+      SELECT m.rowid, m.sess_wxid, m.msg_id, m.msg_type, m.sub_type, m.category, m.create_time,
+             m.speak, ${ctx.enrichedSpeakSelectSql}, m.content,
+             m.media_url, m.thumb_url, m.file_name, m.file_size, m.starred, e.extra_json
+      FROM messages m
+      ${ftsJoinSql}
+      LEFT JOIN messages_extra e ON e.msg_rowid = m.rowid
+      ${ctx.enrichedSpeakJoinSql}
+      ${whereSql} AND m.rowid <= ? ${seek}
+      ${orderSql}
+      LIMIT ?
+    `).all(...params, max, ...cursor, limit) as unknown as RawMessageRow[];
+    for (const row of rows) yield hydrateRow(row);
+    const last = rows.at(-1);
+    if (rows.length < limit || !last) break;
+    cursor = [last.create_time, last.rowid];
   }
 }
 

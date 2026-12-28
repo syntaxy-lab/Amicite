@@ -98,6 +98,7 @@ export async function* streamJsonExport(
   yield `${headerStr.slice(0, -2)},\n  "sessions": [\n`;
 
   for (let sIdx = 0; sIdx < sessions.length; sIdx += 1) {
+    if (sIdx && sIdx % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const sess = sessions[sIdx];
     if (!sess) continue;
     yield `    {\n      "wxid": ${JSON.stringify(sess.wxid)},\n      "nickname": ${JSON.stringify(sess.nickname)},\n      "remark": ${JSON.stringify(sess.remark)},\n      "isgroup": ${sess.isgroup},\n      "message_count": ${sess.message_count},\n      "messages": [`;
@@ -131,6 +132,7 @@ export async function* streamJsonExport(
       if (buf.length >= 200) {
         yield buf.join("");
         buf = [];
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
     if (buf.length > 0) yield buf.join("");
@@ -158,7 +160,8 @@ export async function* streamCsvExport(
     "附加信息",
   ];
   yield `\uFEFF${headers.map(escapeCsvCell).join(",")}`;
-  for (const sess of sessions) {
+  for (const [sIdx, sess] of sessions.entries()) {
+    if (sIdx && sIdx % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     let buf: string[] = [];
     for (const m of db.iterateExportSessionMessages(sess.wxid, opts)) {
       const sender = formatExportSenderName(m);
@@ -188,6 +191,7 @@ export async function* streamCsvExport(
       if (buf.length >= 300) {
         yield buf.join("");
         buf = [];
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
     if (buf.length > 0) yield buf.join("");
@@ -212,7 +216,8 @@ export async function* streamTxtExport(
     "",
   ].join("\n");
 
-  for (const sess of sessions) {
+  for (const [sIdx, sess] of sessions.entries()) {
+    if (sIdx && sIdx % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     yield `\n【会话】${sess.name}${includeWxid ? ` (${sess.wxid})` : ""} — ${sess.message_count} 条\n------------------------------------------------------------\n`;
     let prevDate = "";
     let buf: string[] = [];
@@ -233,6 +238,7 @@ export async function* streamTxtExport(
       if (buf.length >= 300) {
         yield `${buf.join("\n")}\n`;
         buf = [];
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
     if (buf.length > 0) yield `${buf.join("\n")}\n`;
@@ -386,6 +392,7 @@ export async function* streamHtmlExport(
 ): AsyncGenerator<string> {
   yield buildHtmlExportHeader(accountName, sessions, totalMessages);
   for (let sIdx = 0; sIdx < sessions.length; sIdx += 1) {
+    if (sIdx && sIdx % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const sess = sessions[sIdx];
     if (!sess) continue;
     const sMeta = includeWxid ? ` · ${escapeHtml(sess.wxid)}` : "";
@@ -406,6 +413,7 @@ export async function* streamHtmlExport(
       if (buf.length >= 250) {
         yield buf.join("");
         buf = [];
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
     if (buf.length > 0) yield buf.join("");

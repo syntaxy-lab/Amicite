@@ -175,6 +175,18 @@ export function isSqliteBusyError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY/i.test(msg);
 }
 
+export function checkpointDatabase(db: DatabaseSync, mode: "PASSIVE" | "TRUNCATE"): boolean {
+  try {
+    const row = db.prepare(`PRAGMA wal_checkpoint(${mode})`).get();
+    if (row && !row.busy && Number(row.checkpointed) >= Number(row.log)) return true;
+  } catch (err) {
+    if (!isSqliteBusyError(err)) throw err;
+  }
+  // A passive retry can relieve pressure, but does not guarantee a safe file move.
+  if (mode === "TRUNCATE") checkpointDatabase(db, "PASSIVE");
+  return false;
+}
+
 const ACTIVE_SESSION_SQL =
   "(msg_count > 0 OR gateway_total > 0 OR last_msg_time > 0 OR last_msg_content != '')";
 
@@ -230,25 +242,31 @@ export class AccountDb {
   private bulkHasCanonicalIds: boolean | null = null;
   lastUsedAt = Date.now();
 
-  constructor(filePath: string) {
+  constructor(filePath: string, opts?: { queryWorker?: boolean }) {
     this.filePath = filePath;
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const isNew = !fs.existsSync(filePath);
     this.db = new DatabaseSync(filePath, { timeout: SQLITE_BUSY_TIMEOUT_MS });
-    if (isNew) {
-      this.db.exec("PRAGMA page_size = 8192;");
+    if (opts?.queryWorker) return;
+    try {
+      if (isNew) {
+        this.db.exec("PRAGMA page_size = 8192;");
+      }
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA cache_size = -65536;
+        PRAGMA mmap_size = 536870912;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA wal_autocheckpoint = 2000;
+        PRAGMA journal_size_limit = 67108864;
+        PRAGMA foreign_keys = ON;
+      `);
+      this.initSchema();
+    } catch (err) {
+      this.db.close();
+      throw err;
     }
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA cache_size = -65536;
-      PRAGMA mmap_size = 536870912;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA wal_autocheckpoint = 2000;
-      PRAGMA journal_size_limit = 67108864;
-      PRAGMA foreign_keys = ON;
-    `);
-    this.initSchema();
   }
 
   private stmt(sql: string): StatementSync {
@@ -1176,24 +1194,8 @@ export class AccountDb {
     this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
   }
 
-  checkpointWal(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): void {
-    try {
-      this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
-    } catch (err) {
-      if (isSqliteBusyError(err)) {
-        if (mode === "TRUNCATE") {
-          try {
-            this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
-          } catch (passiveErr) {
-            if (!isSqliteBusyError(passiveErr)) {
-              throw passiveErr;
-            }
-          }
-        }
-        return;
-      }
-      throw err;
-    }
+  checkpointWal(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): boolean {
+    return checkpointDatabase(this.db, mode);
   }
 
   close(): void {

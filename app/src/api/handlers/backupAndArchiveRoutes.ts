@@ -1,3 +1,4 @@
+import { importBudget, ImportSpaceError, limitUpload, tryReserveImport } from "../../backup/importLimits.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -292,17 +293,29 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
 
       const overrideNickname = (q.nickname || "").trim() || undefined;
       const runAsync = q.async === "1" || q.async === "true";
+      using slot = tryReserveImport();
+      if (!slot) {
+        req.raw.resume();
+        return reply.code(429).send({ code: 429, msg: "已有导入任务，请稍后再试" });
+      }
       const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "amicite-upload-"));
       const uploadPath = path.join(tmpDir, "upload.bin");
-      let handedOffToAsync = false;
+      let jobId: string;
+      // Fastify 可在 reply.send 后立即处理下一次上传，先完成清理并归还名额。
+      const finishUpload = async () => {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+        slot.release();
+      };
       try {
         const bodyStream =
           req.body && typeof (req.body as NodeJS.ReadableStream).pipe === "function"
             ? (req.body as NodeJS.ReadableStream)
             : req.raw;
-        await pipeline(bodyStream, fs.createWriteStream(uploadPath));
+        const budget = await importBudget(tmpDir, Number(req.headers["content-length"] ?? 0));
+        await pipeline(bodyStream, limitUpload(budget), fs.createWriteStream(uploadPath));
         const st = await fs.promises.stat(uploadPath);
         if (st.size <= 0) {
+          await finishUpload();
           return sendProblem(reply, {
             status: 400,
             title: "上传文件为空",
@@ -326,10 +339,12 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
             "backup",
             `已导入备份账号 ${imported.nickname} (${imported.wxid}) · ${imported.sessions_count} 会话 · ${imported.messages_count} 条消息`
           );
+          await finishUpload();
           return reply.send({ code: API_CODE.OK, msg: "ok", imported });
         }
 
         if (!(await isArchiveHeaderValidAsync(uploadPath))) {
+          await finishUpload();
           return sendProblem(reply, {
             status: 400,
             title: "导入备份文件失败",
@@ -345,10 +360,13 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           overrideWxid,
           overrideNickname,
           unlockedMap: auth.getUnlockedMap(req),
+          onFinished: slot.release,
         });
-        handedOffToAsync = true;
-        return reply.send({ code: API_CODE.OK, msg: "ok", started: true, job_id: job.job_id });
+        slot.handOff();
+        jobId = job.job_id;
       } catch (err) {
+        await finishUpload();
+        if (err instanceof ImportSpaceError) return reply.code(507).send({ code: 507, msg: err.message });
         if (err instanceof AccountLockedError) {
           auth.ensureAccess(req, reply, err.wxid);
           return;
@@ -360,11 +378,8 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           errorCode: "ARCHIVE_IMPORT_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
         });
-      } finally {
-        if (!handedOffToAsync) {
-          await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
-        }
       }
+      return reply.send({ code: API_CODE.OK, msg: "ok", started: true, job_id: jobId });
     },
 
     "/api/backup/import_job": async (req, reply) => {
@@ -442,6 +457,8 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           : ""
       ).trim();
       const wxids = extractStringArray(body.wxids);
+      using slot = tryReserveImport();
+      if (!slot) return reply.code(429).send({ code: 429, msg: "已有导入任务，请稍后再试" });
       const mediaMode = body.media_mode === "reference" ? "reference" : "copy";
       const runAsync = body.async === true || body.background === true;
 
@@ -483,6 +500,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           }
           return reply.send({ code: API_CODE.OK, msg: "ok", ...result });
         } catch (err) {
+          if (err instanceof ImportSpaceError) return reply.code(507).send({ code: 507, msg: err.message });
           if (err instanceof AccountLockedError) {
             auth.ensureAccess(req, reply, err.wxid);
             return;
@@ -505,6 +523,7 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
           authorizeAccount,
         });
       } catch (err) {
+        if (err instanceof ImportSpaceError) return reply.code(507).send({ code: 507, msg: err.message });
         if (err instanceof AccountLockedError) {
           auth.ensureAccess(req, reply, err.wxid);
           return;
@@ -628,7 +647,8 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
             }
           }
         }
-      })();
+      })().finally(slot.release);
+      slot.handOff();
 
       return reply.send({
         code: API_CODE.OK,

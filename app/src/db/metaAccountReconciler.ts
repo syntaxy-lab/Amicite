@@ -29,6 +29,7 @@ export interface MetaAccountReconcileContext {
   metaStmt: (sql: string) => StatementSync;
   findAccountDb: (wxid: string) => AccountDb | undefined;
   openAccountDb: (wxid: string) => AccountDb;
+  leaseAccountDb: (wxid: string, db: AccountDb) => Disposable & { release(): void };
   closeAccountDbHandle: (wxid: string) => void;
   getAccountDbPath: (wxid: string) => string;
   getAccountStorageDir: (wxid: string) => string;
@@ -181,15 +182,17 @@ export function mergeAccountIntoImpl(
     srcDb && ((srcSummary?.messages_count ?? 0) > 0 || (srcSummary?.sessions_count ?? 0) > 0)
   );
   if (srcHasData && srcDb) {
+    using sourceLease = ctx.leaseAccountDb(src, srcDb);
     const dstDb = ctx.findAccountDb(dst);
     const dstSummary = dstDb?.getSummary();
     const dstHasData = Boolean(
       dstDb && ((dstSummary?.messages_count ?? 0) > 0 || (dstSummary?.sessions_count ?? 0) > 0)
     );
     if (!dstHasData) {
-      srcDb.checkpointWal("TRUNCATE");
+      if (!srcDb.checkpointWal("TRUNCATE")) throw new Error("数据库 WAL 正忙，已取消迁移");
       const srcDbPath = ctx.getAccountDbPath(src);
       const dstDbPath = ctx.getAccountDbPath(dst);
+      sourceLease.release();
       ctx.closeAccountDbHandle(src);
       ctx.closeAccountDbHandle(dst);
       if (fs.existsSync(srcDbPath)) {
@@ -230,6 +233,7 @@ export function mergeAccountIntoImpl(
         dstDb.upsertSyncWatermark({ sess_wxid: sessWxid, ...wm });
       }
       dstDb.checkpointWal("PASSIVE");
+      sourceLease.release();
       ctx.deleteBackup(src);
     }
   } else {

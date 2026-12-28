@@ -89,7 +89,7 @@ function mapLiveAccountLogItem(u: Record<string, unknown>) {
 
 export function createAppRoutes(
   ctx: RouteContext,
-  sseClients?: Set<{ close: () => void }>
+  sseClients: Set<{ close: () => void }> = new Set()
 ): Record<string, RouteHandler> {
   const {
     cfg,
@@ -171,6 +171,9 @@ export function createAppRoutes(
   return {
     "/api/events/stream": async (req, reply) => {
       const cookieHeader = req.headers.cookie;
+      if (sseClients.size >= 64) {
+        return reply.code(429).header("Retry-After", "25").send({ code: 429, msg: "事件连接已满" });
+      }
       reply.hijack();
       const raw = reply.raw;
       raw.writeHead(200, {
@@ -210,7 +213,7 @@ export function createAppRoutes(
         closed = true;
         clearInterval(heartbeat);
         unsubscribe();
-        sseClients?.delete(clientHandle);
+        sseClients.delete(clientHandle);
         if (!raw.writableEnded) {
           try {
             raw.end();
@@ -221,8 +224,9 @@ export function createAppRoutes(
       };
 
       const clientHandle = { close: cleanup };
-      sseClients?.add(clientHandle);
-      req.raw.on("close", cleanup);
+      sseClients.add(clientHandle);
+      raw.once("close", cleanup);
+      raw.once("error", cleanup);
     },
 
     "/api/app/bootstrap": async (req, reply) => {

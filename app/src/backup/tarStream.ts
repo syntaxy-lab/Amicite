@@ -55,6 +55,7 @@ export interface UnpackTarOptions {
   directMediaCacheDir?: string;
   maxTotalBytes?: number;
   maxEntries?: number;
+  onMediaEntry?: (size: number) => void;
   onProgress?: (info: { bytesRead: number; totalBytes: number; extractedFiles: number }) => void;
 }
 
@@ -106,6 +107,7 @@ export async function unpackTarArchiveToDir(
         throw new Error(`非法归档路径: ${rawPath}`);
       }
 
+      if (safeRel.startsWith("media_cache/")) opts.onMediaEntry?.(size);
       let isDirectMedia = false;
       if (resolvedDirectMediaDir && safeRel.startsWith("media_cache/")) {
         const mediaSubRel = safeRel.slice("media_cache/".length);

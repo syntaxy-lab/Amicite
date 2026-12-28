@@ -1,3 +1,5 @@
+import { AccountDb } from "../db/accountDb.js";
+import { importBudget } from "./importLimits.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,6 +11,7 @@ import { inferAccountProfileFromDb } from "../db/accountDbInspector.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import { isCacheableMediaPath } from "../media/mediaServer.js";
 import {
+  DEFAULT_MAX_TAR_UNPACK_BYTES,
   TAR_BLOCK_SIZE,
   createTarHeader,
   listFilesRecursive,
@@ -91,6 +94,7 @@ export async function exportAccountArchivePackage(
   }
 
   const user = store.getUser(wxid);
+  using _lease = store.leaseAccountDb(wxid, db);
   const summary = db.getSummary();
   const includeMedia = opts.includeMedia !== false;
 
@@ -386,6 +390,7 @@ export async function importAccountArchiveFile(
     let manifest: ArchiveManifest | null = null;
     let sourceDbPath = "";
     let mediaDir = "";
+    let mediaBytes = 0;
 
     if (await isGzipFileAsync(uploadedFilePath)) {
       opts.onProgress?.({
@@ -394,6 +399,8 @@ export async function importAccountArchiveFile(
         msg: "正在流式解压迁移包...",
       });
       await unpackTarArchiveToDir(uploadedFilePath, workDir, {
+        maxTotalBytes: Math.min(DEFAULT_MAX_TAR_UNPACK_BYTES, await importBudget(workDir)),
+        onMediaEntry: (size) => { mediaBytes += size; },
         onProgress: ({ bytesRead, totalBytes, extractedFiles }) => {
           const ratio = totalBytes > 0 ? Math.min(1, bytesRead / totalBytes) : 0.5;
           const proc = 0.05 + ratio * 0.5;
@@ -467,54 +474,52 @@ export async function importAccountArchiveFile(
     });
     await yieldArchiveEventLoop();
 
-    store.closeAccountDbHandle(wxid);
     const targetDbPath = store.getAccountDbPath(wxid);
-    await fs.promises.mkdir(path.dirname(targetDbPath), { recursive: true });
-    for (const suffix of ["", "-wal", "-shm"]) {
-      const f = `${targetDbPath}${suffix}`;
-      await fs.promises.unlink(f).catch(() => undefined);
-    }
-
-    const resolvedWorkDir = path.resolve(workDir);
-    const resolvedSourceDb = path.resolve(sourceDbPath);
-    const isFromWorkDir =
-      resolvedSourceDb === resolvedWorkDir ||
-      resolvedSourceDb.startsWith(resolvedWorkDir + path.sep);
-
-    if (isFromWorkDir) {
-      try {
-        await fs.promises.rename(sourceDbPath, targetDbPath);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === "EXDEV") {
-          await fs.promises.copyFile(sourceDbPath, targetDbPath);
-        } else {
-          throw err;
+    const dir = path.dirname(targetDbPath);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const oldSize = (await fs.promises.stat(targetDbPath).catch((err) => {
+      if (err.code !== "ENOENT") throw err;
+      return null;
+    }))?.size ?? 0;
+    const dbBytes = (await fs.promises.stat(sourceDbPath)).size + oldSize;
+    const targetMediaCacheDir = store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
+    let sharedBytes = 0;
+    if (mediaBytes && targetMediaCacheDir) {
+      await fs.promises.mkdir(targetMediaCacheDir, { recursive: true });
+      if ((await fs.promises.stat(targetMediaCacheDir)).dev !== (await fs.promises.stat(workDir)).dev) {
+        await importBudget(targetMediaCacheDir, mediaBytes);
+        if ((await fs.promises.stat(targetMediaCacheDir)).dev === (await fs.promises.stat(dir)).dev) {
+          sharedBytes = mediaBytes;
         }
       }
-    } else {
-      await fs.promises.copyFile(sourceDbPath, targetDbPath);
     }
-
-    // Register metadata inside meta.db & ensure account DB initializes/migrates cleanly
-    store.upsertAccountProfile({
-      wxid,
-      nickname,
-      alias,
-      head,
-      status: 0,
-    });
+    await importBudget(dir, dbBytes + sharedBytes);
+    const staging = await fs.promises.mkdtemp(path.join(dir, ".amicite-stage-"));
+    const staged = path.join(staging, "account");
+    try {
+      await fs.promises.copyFile(sourceDbPath, staged, fs.constants.COPYFILE_FICLONE);
+      const candidate = new AccountDb(staged);
+      try {
+        candidate.setMetaEntries({
+          account_wxid: wxid, account_nickname: nickname, account_alias: alias, account_head: head,
+        });
+        if (manifest?.stars) candidate.restoreStarsBatch(manifest.stars);
+        candidate.getSummary();
+        if (!candidate.checkpointWal("TRUNCATE")) throw new Error("导入库 WAL 正忙");
+      } finally {
+        candidate.close();
+      }
+      inferAccountProfileFromDb(staged, wxid);
+      await store.replaceAccountDb(wxid, staged, targetDbPath);
+    } catch (err) {
+      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+    const cleanup = fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    store.upsertAccountProfile({ wxid, nickname, alias, head, status: 0 });
     const openedDb = store.openAccountDb(wxid);
-    openedDb.setMetaEntries({
-      account_wxid: wxid,
-      account_nickname: nickname,
-      account_alias: alias,
-      account_head: head,
-    });
-    if (manifest?.stars && Object.keys(manifest.stars).length > 0) {
-      store.restoreStarsForAccount(wxid, manifest.stars);
-    }
-
+    using _lease = store.leaseAccountDb(wxid, openedDb);
+    await cleanup;
     const finalSummary = openedDb.getSummary();
     store.updateAccountBackupStats(
       wxid,
@@ -523,7 +528,6 @@ export async function importAccountArchiveFile(
     );
 
     let mediaFilesRestored = 0;
-    const targetMediaCacheDir = store.getAccountMediaCacheDir(wxid, cfg.mediaCacheDir);
     if (mediaDir && (await pathExistsAsync(mediaDir)) && targetMediaCacheDir) {
       opts.onProgress?.({
         phase: "restoring_media",

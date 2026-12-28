@@ -589,7 +589,7 @@ export function createMessageAndAnalyticsRoutes(
       }
       if (body.create_ticket === true) {
         pruneExportTickets();
-        const summary = backupService.summarizeExport(opts);
+        const summary = await backupService.summarizeExport(opts);
         const ticket = `exp_${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
         exportTickets.set(ticket, {
           wxid: w,

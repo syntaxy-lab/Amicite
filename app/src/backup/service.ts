@@ -1,6 +1,7 @@
+import type { AccountDb } from "../db/accountDb.js";
+import { runAccountQuery } from "../db/accountQueryWorker.js";
 import { Readable } from "node:stream";
 import type { AppConfig } from "../core/config.js";
-import type { AccountDb } from "../db/accountDb.js";
 import {
   formatDateTimeCN,
   formatDateYMD,
@@ -182,7 +183,8 @@ export class BackupService {
   ) {
     const db = this.resolveAccountDb(wxid);
     if (!db) return { total: 0, chats: [] };
-    return db.searchGlobal(opts);
+    using _lease = this.store.leaseAccountDb(wxid, db);
+    return await runAccountQuery(db, "searchGlobal", opts);
   }
 
   async getMediaGallery(
@@ -280,24 +282,30 @@ export class BackupService {
       };
     }
 
-    return db.queryAnalytics(opts).analytics;
+    using _lease = this.store.leaseAccountDb(wxid, db);
+    return (await runAccountQuery(db, "queryAnalytics", opts)).analytics;
   }
 
   async getYears(wxid: string): Promise<string[]> {
     const db = this.store.findAccountDb(wxid);
-    return db?.queryAvailableYears() ?? [];
+    if (!db) return [];
+    using _lease = this.store.leaseAccountDb(wxid, db);
+    return await runAccountQuery(db, "queryAvailableYears");
   }
 
   async getYearlyInfo(wxid: string, year: string, scope: "all" | "dm" | "group" = "all") {
     const db = this.resolveAccountDb(wxid);
-    return db ? db.queryYearlyInfo(year, scope) : null;
+    if (!db) return null;
+    using _lease = this.store.leaseAccountDb(wxid, db);
+    return await runAccountQuery(db, "queryYearlyInfo", year, scope);
   }
 
   async previewExport(opts: ExportOptions) {
     const db = this.resolveAccountDb(opts.wxid);
     if (!db) return { session_count: 0, message_count: 0, sample: [] };
 
-    const { sessions, totalMessages } = db.countExportMessages(opts);
+    using _lease = this.store.leaseAccountDb(opts.wxid, db);
+    const { sessions, totalMessages } = await runAccountQuery(db, "countExportMessages", opts);
     const sample: Array<{
       session_name: string;
       time: string;
@@ -334,15 +342,11 @@ export class BackupService {
     return localUser?.nickname || wxid;
   }
 
-  summarizeExport(opts: ExportOptions): {
-    filename: string;
-    session_count: number;
-    message_count: number;
-    sessions: ReturnType<AccountDb["countExportMessages"]>["sessions"];
-  } {
+  async summarizeExport(opts: ExportOptions) {
     const db = this.resolveAccountDb(opts.wxid);
+    using _lease = db && this.store.leaseAccountDb(opts.wxid, db);
     const { sessions, totalMessages } = db
-      ? db.countExportMessages(opts)
+      ? await runAccountQuery(db, "countExportMessages", opts)
       : { sessions: [], totalMessages: 0 };
     const format = opts.format;
     const stamp = formatDateYMD(Math.floor(Date.now() / 1000)).replace(/-/g, "");
@@ -374,12 +378,13 @@ export class BackupService {
     message_count: number;
   }> {
     const db = this.resolveAccountDb(opts.wxid);
+    using _lease = db && this.store.leaseAccountDb(opts.wxid, db);
     const {
       filename,
       session_count,
       message_count: totalMessages,
       sessions,
-    } = this.summarizeExport(opts);
+    } = await this.summarizeExport(opts);
     const accountName = this.resolveAccountName(opts.wxid);
     const includeWxid = Boolean(opts.includeWxid);
     const format = opts.format;
@@ -419,10 +424,12 @@ export class BackupService {
       html: "text/html; charset=utf-8",
     };
 
+    const stream = Readable.from(generateChunks());
+    if (db) stream.once("close", this.store.leaseAccountDb(opts.wxid, db).release);
     return {
       filename,
       contentType: contentTypeMap[format],
-      stream: Readable.from(generateChunks()),
+      stream,
       session_count,
       message_count: totalMessages,
     };

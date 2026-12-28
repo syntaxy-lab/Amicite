@@ -1,3 +1,4 @@
+import { ImportSpaceError } from "./importLimits.js";
 import { ADMIN_SCOPE_KEY } from "../auth/accountAuth.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -91,6 +92,7 @@ export class ArchiveImportCoordinator {
 
   startAsyncImportJob(params: {
     uploadPath: string;
+    onFinished?: () => void;
     tmpDir: string;
     overrideWxid?: string;
     overrideNickname?: string;
@@ -142,7 +144,11 @@ export class ArchiveImportCoordinator {
               this.emitJobEvent(job);
             },
           }
-        );
+        ).finally(async () => {
+          // 轮询和 SSE 看到终态时，下一次导入应当已经可以开始。
+          await fs.promises.rm(params.tmpDir, { recursive: true, force: true }).catch(() => undefined);
+          params.onFinished?.();
+        });
         job.status = "completed";
         job.phase = "completed";
         job.proc = 1;
@@ -166,7 +172,7 @@ export class ArchiveImportCoordinator {
         const errMsg =
           err instanceof ArchiveAccountLockedError
             ? "该账号已设置访问口令，请先解锁后再导入迁移包"
-            : "导入备份文件失败";
+            : err instanceof ImportSpaceError ? err.message : "导入备份文件失败";
         job.status = "error";
         job.phase = "error";
         job.error = errMsg;
@@ -174,8 +180,6 @@ export class ArchiveImportCoordinator {
         job.updated_at = Math.floor(Date.now() / 1000);
         this.emitJobEvent(job);
         appLogStore.warn("backup", "导入迁移包失败", err instanceof Error ? err.message : errMsg);
-      } finally {
-        await fs.promises.rm(params.tmpDir, { recursive: true, force: true }).catch(() => undefined);
       }
     })();
 

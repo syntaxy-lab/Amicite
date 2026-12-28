@@ -28,6 +28,9 @@ function fixture(t: TestContext, overrides: Partial<WeChatTransportDriver> = {})
     listRemoteAccounts: async () => [],
     logout: async () => {},
     deleteAccount: async () => {},
+    // 删除会在后台同时中止备份和回传，不能让真实驱动去解析 protocol.test。
+    abortRemoteBackup: async () => {},
+    abortRemoteRestore: async () => {},
     startQrLogin: async () => ({
       state: "qr_ready" as const, sessionId: "test", qrData: "QR", expiresAt: Date.now() + 120000,
     }),
@@ -85,6 +88,9 @@ it("初次设密需要管理权限，无密码账号不能通过验证或取得�
 });
 
 it("全账号解锁可首次设密，已配置的管理员口令仍保护删除、导入和迁移", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("账号删除测试不应发起真实协议请求");
+  });
   const f = fixture(t);
   for (const id of ["protected", "open"]) f.store.upsertAccountProfile(account(id));
   await f.store.setPasswordAsync("protected", "", "account-pass");
@@ -112,6 +118,7 @@ it("全账号解锁可首次设密，已配置的管理员口令仍保护删除�
   assert.equal(set.json().isok, true);
   assert.equal((await remove(await unlock(app))).statusCode, 200);
   assert.equal(f.store.getUser("open"), undefined);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 it("强制刷新先鉴权，合并并发和五秒内的请求", async (t) => {

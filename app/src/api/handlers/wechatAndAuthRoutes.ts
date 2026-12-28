@@ -385,6 +385,9 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         auth.clearFailures(req.ip, w);
       }
 
+      if (store.accountDbBusy(w)) {
+        return reply.code(409).send({ code: 409, msg: "账号数据库使用中，请稍后再试" });
+      }
       if (scope === "index") {
         backupCoordinator.clearState(w);
         backupCoordinator.suppressAutoIngest(w);

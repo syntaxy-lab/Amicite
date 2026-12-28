@@ -1,3 +1,4 @@
+import type { AccountDb } from "../db/accountDb.js";
 import crypto from "node:crypto";
 import { appLogStore } from "../core/logger.js";
 import { estimateMessageSize, parseDateEnd, parseDateStart } from "../db/helpers.js";
@@ -24,7 +25,21 @@ import {
 export { applyRemoteTransferStatus, type BackupSyncRunnerDeps };
 
 const SYNC_HTTP_PAGE_SIZE = 1000;
-const SYNC_INGEST_BATCH_SIZE = 1000;
+const SYNC_INGEST_BATCH_SIZE = 250;
+
+export async function maintainBackupIndexes(db: AccountDb, wxid: string, nowSec: number) {
+  if (nowSec - db.getMetaNumber("last_fts_optimize") >= 86400) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    db.optimizeFts();
+    db.setMetaNumber("last_fts_optimize", nowSec);
+  }
+  if (nowSec - db.getMetaNumber("last_wal_truncate") >= 3600) {
+    if (db.checkpointWal("TRUNCATE")) db.setMetaNumber("last_wal_truncate", nowSec);
+    else appLogStore.warn("backup", `账号 ${wxid} WAL 正忙，留待下次备份重试`);
+  } else {
+    db.checkpointWal("PASSIVE");
+  }
+}
 
 export async function runLocalOrganize(
   deps: Pick<BackupSyncRunnerDeps, "store" | "emitProgress">,
@@ -101,6 +116,7 @@ export async function runRemoteSyncPipeline(
 ): Promise<void> {
   const { wxid } = req;
   const db = deps.store.openAccountDb(wxid);
+  using _lease = deps.store.leaseAccountDb(wxid, db);
   const ema = new EmaThroughputEstimator(0.3);
   const dedupe = new BoundedDedupeWindow(8192);
 
@@ -212,7 +228,8 @@ export async function runRemoteSyncPipeline(
 
     // 在 upsertSessions 覆盖 sessions.last_msg_time 前，先快照每个会话真实落库的 msg_count 与 last_msg_time
     const preSyncSessionStats = new Map<string, { msgCount: number; lastMsgTime: number }>();
-    for (const t of targets) {
+    for (const [index, t] of targets.entries()) {
+      if (index && index % 250 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
       const row = db.getSessionRow(t.wxid);
       if (row) {
         preSyncSessionStats.set(t.wxid, {
@@ -222,9 +239,10 @@ export async function runRemoteSyncPipeline(
       }
     }
 
-    if (targets.length > 0) {
+    for (let i = 0; i < targets.length; i += 250) {
+      if (i) await new Promise<void>((resolve) => setImmediate(resolve));
       db.upsertSessions(
-        targets.map((r) => ({
+        targets.slice(i, i + 250).map((r) => ({
           ...r,
           gateway_total: r.remote_total,
           gateway_size_bytes: r.remote_size_bytes,
@@ -265,6 +283,7 @@ export async function runRemoteSyncPipeline(
     try {
       for (let idx = 0; idx < targets.length; idx += 1) {
         if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
+        if (idx && idx % 250 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         const target = targets[idx];
         if (!target) continue;
 
@@ -333,6 +352,7 @@ export async function runRemoteSyncPipeline(
             controller.signal
           )) {
             if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
+            await new Promise<void>((resolve) => setImmediate(resolve));
             const uniqueBatch = chunk.messages.filter((m) => {
               if (
                 (minTimeSec !== null && m.create_time < minTimeSec) ||
@@ -493,7 +513,11 @@ export async function runRemoteSyncPipeline(
         backedSessionIdsSet.add(target.wxid);
       }
     } finally {
-      db.endBulkIngest();
+      try {
+        await db.flushBulkFtsChunked({ chunkSize: 1000 });
+      } finally {
+        db.endBulkIngest();
+      }
     }
 
     // 阶段 3：异步增量附件镜像 + FTS5 索引优化 + WAL 检查点
@@ -540,9 +564,8 @@ export async function runRemoteSyncPipeline(
       }
     }
     db.reconcileSessionTypes();
-    db.optimizeFts();
-    db.checkpointWal("TRUNCATE");
     const nowSec = Math.floor(Date.now() / 1000);
+    await maintainBackupIndexes(db, wxid, nowSec);
     const postSummary = db.getSummary();
     const nextLastSize = Math.max(
       preRunSummary.last_size + totalAddedBytesInRun,
