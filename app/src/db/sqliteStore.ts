@@ -739,7 +739,10 @@ export class SqliteStore {
   }
 
   close(): void {
-    if (this.leases.size || this.migratingAccounts.size) throw new Error("账号数据库使用中，请稍后再试");
+    // 租约防的是运行期 LRU 淘汰；最终关机时强制关闭，避免备份收尾的
+    // 异步租约未排空就抛错，导致 meta 库未 checkpoint、进程异常退出。
+    this.leases.clear();
+    this.migratingAccounts.clear();
     for (const db of this.accountPool.values()) {
       db.close();
     }
