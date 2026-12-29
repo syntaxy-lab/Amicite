@@ -1,6 +1,6 @@
 import { resolveDeviceNameInfo } from "../../core/config.js";
 import { appLogStore } from "../../core/logger.js";
-import { publicErrorMessage, sendProblem } from "../../errors/appError.js";
+import { sendProblem } from "../../errors/appError.js";
 import { LoginSessionMissingError } from "../../session/accountSessionManager.js";
 import { API_CODE } from "../../shared/constants.js";
 import { BridgeRateLimitError, BridgeUnavailableError } from "../../transport/resilientHttpClient.js";
@@ -124,7 +124,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         return sendProblem(reply, {
           status: 502,
           title: "发起扫码登录失败",
-          detail: publicErrorMessage(err, "发起扫码登录失败"),
+          detail: "发起扫码登录失败",
           errorCode: "QR_LOGIN_FAILED",
           legacyCode: API_CODE.BAD_PARAMS,
           extra: {
@@ -154,7 +154,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         return;
       }
       try {
-        const snap = await sessionManager.pollQrLogin(sessionId);
+        const snap = await sessionManager.pollQrLogin(sessionId, targetHint);
         return reply.send({
           code: API_CODE.OK,
           msg: snap.message,
@@ -177,7 +177,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
               ? 404
               : 400,
           title: "查询登录状态失败",
-          detail: isSessionMissing ? err.message : publicErrorMessage(err, "查询登录状态失败"),
+          detail: isSessionMissing ? err.message : "查询登录状态失败",
           errorCode: isSessionMissing ? "LOGIN_SESSION_NOT_FOUND" : "QR_POLL_FAILED",
           legacyCode:
             err instanceof BridgeUnavailableError
@@ -396,7 +396,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
         store.clearAccountStars(w);
         store.updateAccountBackupStats(w, 0, 0);
         sessionManager.emitAccountChanged(w, "index_cleared", localUser?.status ?? 0);
-        appLogStore.info("app", `已清理账号 ${w} 的本地聊天索引库（保留账号）`);
+        appLogStore.info("app", "已清理本地聊天索引库（保留账号）");
         return reply.send({ code: API_CODE.OK, msg: "ok", scope: "index" });
       }
 
@@ -408,15 +408,11 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       store.deletePassword(w);
       store.deleteUser(w);
       auth.revokeUnlockCookie(req, reply, w);
-      await sessionManager.deleteRemoteAccount(w).catch((err) => {
-        appLogStore.warn(
-          "app",
-          `通知协议端清理账号 ${w} 失败，本地账号与备份已移除`,
-          err instanceof Error ? err.message : undefined
-        );
+      await sessionManager.deleteRemoteAccount(w).catch(() => {
+        appLogStore.warn("app", "通知协议端清理账号失败，本地账号与备份已移除");
       });
       store.clearAccountAliases(w);
-      appLogStore.info("app", `已彻底删除账号 ${w} 及全部本地备份数据`);
+      appLogStore.info("app", "已彻底删除账号及全部本地备份数据");
       return reply.send({ code: API_CODE.OK, msg: "ok", scope: "all" });
     },
 

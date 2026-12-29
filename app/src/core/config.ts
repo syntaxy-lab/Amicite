@@ -477,7 +477,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     }),
     qrCancelledGraceMs: envPositiveNumber("WX_QR_CANCELLED_GRACE_MS", 180_000, env, {
       min: 1_000,
-      max: 300_000,
+      max: 180_000,
     }),
     watchdogFailureThreshold: Math.max(
       1,

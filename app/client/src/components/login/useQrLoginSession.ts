@@ -5,6 +5,21 @@ import { API_CODE } from "@/lib/constants";
 import type { LoginQrState } from "@/types/amicite";
 import { normalizeQrSrc, type LoginModalTarget } from "./loginTypes";
 
+function loginMessage(state: LoginQrState, msg?: string) {
+  if (msg?.trim() && msg.trim().toLowerCase() !== "ok") return msg.trim();
+  switch (state) {
+    case "scanned": return "已扫码，请在手机微信上点击确认登录";
+    case "confirming": return "正在等待手机确认或协议端完成登录…";
+    case "cancelled": return "登录未完成或已取消，请重新扫码";
+    case "expired": return "二维码已过期，请刷新重试";
+    case "timeout": return "登录超时，请刷新二维码重试";
+    case "error": return "登录失败，请重新获取二维码";
+    case "lan_verify": return "请在手机微信上完成局域网验证";
+    case "captcha_required": return "请在下方实时投屏画面中完成安全验证";
+    default: return "请使用手机微信扫描二维码确认";
+  }
+}
+
 const rateLimitedUntilByTarget = new Map<string, { until: number; msg: string }>();
 
 interface UseQrLoginSessionOptions {
@@ -43,6 +58,7 @@ export function useQrLoginSession({
 
   const pollTimerRef = useRef<number | null>(null);
   const recheckRef = useRef<number | null>(null);
+  const starts = useRef(new Map<string, ReturnType<typeof api.startQrLogin>>());
   const activeRunRef = useRef(0);
   const stateRef = useRef<LoginQrState>("init");
   const sessionIdRef = useRef("");
@@ -91,7 +107,10 @@ export function useQrLoginSession({
       const runId = ++activeRunRef.current;
       if (recheckRef.current !== null) window.clearTimeout(recheckRef.current);
       clearPollTimer();
-      const targetKey = targetWxid || "__new__";
+      const targetKey = targetWxid || "";
+      setSessionId("");
+      setNextRefreshAt(0);
+      setScannedProfile(null);
       if (!force) {
         const rl = rateLimitedUntilByTarget.get(targetKey);
         if (rl && rl.until > Date.now()) {
@@ -116,16 +135,17 @@ export function useQrLoginSession({
       setRateLimited(false);
       setQrSrc("");
       setExpiresAt(0);
-      setScannedProfile(null);
       setStatusMsg("正在生成扫码接入会话...");
 
       try {
         const currentDeviceName = deviceNameRef.current;
-        const res = await api.startQrLogin(
-          targetWxid,
-          currentDeviceName?.trim() || undefined,
-          force
-        );
+        let pending = starts.current.get(targetKey);
+        if (!pending) {
+          pending = api.startQrLogin(targetWxid, currentDeviceName?.trim() || undefined, force)
+            .finally(() => starts.current.delete(targetKey));
+          starts.current.set(targetKey, pending);
+        }
+        const res = await pending;
         if (runId !== activeRunRef.current) return;
 
         if (res.device_name) {
@@ -170,7 +190,7 @@ export function useQrLoginSession({
           }
           toast.success(hasTarget ? "账号重新连接成功" : "微信号接入成功");
           await onSuccessRef.current();
-          onOpenChangeRef.current(false);
+          if (runId === activeRunRef.current) onOpenChangeRef.current(false);
           return;
         }
 
@@ -183,11 +203,7 @@ export function useQrLoginSession({
         }
         setNowMs(Date.now());
         setPollEpoch((n) => n + 1);
-        const startMsg =
-          res.msg && res.msg.trim().toLowerCase() !== "ok"
-            ? res.msg.trim()
-            : "请使用手机微信扫描二维码确认";
-        setStatusMsg(startMsg);
+        setStatusMsg(loginMessage(res.state, res.msg));
       } catch (err) {
         if (runId !== activeRunRef.current) return;
         setState("error");
@@ -203,6 +219,8 @@ export function useQrLoginSession({
 
   useEffect(() => {
     if (!open) {
+      if (recheckRef.current !== null) window.clearTimeout(recheckRef.current);
+      setLoading(false);
       autoOpenedKeyRef.current = null;
       activeRunRef.current += 1;
       autoReacquiredRef.current = false;
@@ -217,17 +235,22 @@ export function useQrLoginSession({
       setState("init");
       return;
     }
-    const openKey = targetWxid || "__new__";
+    const openKey = targetWxid || "";
     if (autoOpenedKeyRef.current === openKey) {
       return;
     }
+    autoReacquiredRef.current = false;
     autoOpenedKeyRef.current = openKey;
     void fetchQrSession(false);
   }, [open, targetWxid, fetchQrSession, clearPollTimer]);
 
   useEffect(
     () => () => {
+      autoOpenedKeyRef.current = null;
       activeRunRef.current += 1;
+      if (stateRef.current === "captcha_required" && sessionIdRef.current) {
+        void api.stopCaptcha(sessionIdRef.current).catch(() => undefined);
+      }
       if (recheckRef.current !== null) window.clearTimeout(recheckRef.current);
       clearPollTimer();
     },
@@ -277,9 +300,7 @@ export function useQrLoginSession({
         if (res.qr) setQrSrc(normalizeQrSrc(res.qr));
         if (res.expires_at) setExpiresAt(res.expires_at);
         if (res.next_refresh_at) setNextRefreshAt(res.next_refresh_at);
-        const nextMsg =
-          res.msg && res.msg.trim().toLowerCase() !== "ok" ? res.msg.trim() : "";
-        if (nextMsg) setStatusMsg(nextMsg);
+        setStatusMsg(loginMessage(res.state, res.msg));
         if (res.account) {
           setScannedProfile({ nickname: res.account.nickname, head: res.account.head });
         }
@@ -319,7 +340,9 @@ export function useQrLoginSession({
             // 终态后只刷新账号列表，不再轮询已删除的会话。
             recheckRef.current = window.setTimeout(() => {
               recheckRef.current = null;
-              void onSuccessRef.current({ silent: true, forceRefresh: true });
+              if (runId === activeRunRef.current) {
+                void Promise.resolve(onSuccessRef.current({ silent: true, forceRefresh: true })).catch(() => undefined);
+              }
             }, 10_000);
           }
           return;

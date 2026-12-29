@@ -56,28 +56,37 @@ export interface ProtocolQrMeta {
   baselineOnlineWxids?: string[];
   /** 包含离线账号，避免将旧离线记录当作新同步。 */
   baselineWxids?: string[];
+  baselineAliases?: Map<string, string>;
+  reportedWxid?: string;
+  reportedAlias?: string;
+  identityConflict?: boolean;
+  concurrentLogin?: boolean;
+  invalidated?: boolean;
+  statusIdentity?: boolean;
+  statusFailed?: boolean;
+  observedOffline?: string;
+  lastDiagnostics?: string;
+  claimFailures?: Map<string, { at: number; count: number }>;
   sawReadyBeforeCancel?: boolean;
   /** 是否已收到 scanned/confirming（手机已扫码/确认），cancelled 时据此进入认领宽限 */
   sawScannedOrConfirming?: boolean;
-  /** 是否已进入 confirming（手机已点确认），宽限时长与仅扫码区分 */
+  /** 是否已进入 confirming（不代表手机确认成功），宽限时长与仅扫码区分 */
   sawConfirming?: boolean;
-  /** 本次是否要求强制新二维码（目标原本在线时 cancelled 不得凭仍在线认领成功） */
-  forceFreshQrRequested?: boolean;
+  captureCheckAt?: number;
+  capturePending?: boolean;
+  captureRunning?: boolean;
   /** 首次在已确认后收到 cancelled/timeout 的时间，宽限期内继续认领而非判取消 */
   cancelledGraceSince?: number;
 }
 
-export interface ProtocolLoginResponse {
-  code?: number;
-  msg?: string;
+export interface ProtocolLoginResponse extends ProtocolStatusResponse {
+  session_id?: string;
   cid?: string | number;
-  qr?: string;
-  qr_expired?: number | string;
   freq_qr_time?: number | string;
-  status?: number | string;
 }
 
 export interface ProtocolStatusResponse {
+  code?: number;
   status?: number | string;
   qr?: string;
   qr_expired?: number | string;
@@ -192,7 +201,7 @@ export function mapProtocolRestorePhase(statusNum: unknown): RemoteRestorePhase 
  * 将协议容器数字状态码映射为语义化扫码状态。
  */
 export function mapProtocolQrState(statusNum: unknown): LoginQrState {
-  const s = Number(statusNum);
+  const s = protocolQrNumber(statusNum);
   if (s === 1) return "confirmed";
   if (s === 2 || s === 3 || s === 10) return "qr_ready";
   if (s === 11 || s === -2) return "scanned";
@@ -210,8 +219,13 @@ export function mapProtocolQrState(statusNum: unknown): LoginQrState {
 
 const KNOWN_PROTOCOL_QR_STATUS = new Set([1, 2, 3, 10, 11, -2, -1, 12, 13, 14, 15, 16, 17, 18, 30]);
 
+export function protocolQrNumber(value: unknown): number {
+  return (typeof value === "number" || typeof value === "string") && /^-?\d+$/.test(String(value).trim())
+    ? Number(value) : NaN;
+}
+
 export function isKnownProtocolQrStatus(statusNum: unknown): boolean {
-  return KNOWN_PROTOCOL_QR_STATUS.has(Number(statusNum));
+  return KNOWN_PROTOCOL_QR_STATUS.has(protocolQrNumber(statusNum));
 }
 
 /**

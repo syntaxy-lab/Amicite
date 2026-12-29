@@ -218,7 +218,7 @@ describe("issue #2 慢 NAS: 扫码确认后 14 不误判取消", () => {
     );
   });
 
-  it("目标账号已自动同步在线时 14 认领为 already_online（cid=0 重登场景）", async () => {
+  it("目标账号基线已在线且未变化时 14 不认领（cid=0 重登场景）", async () => {
     await withServer(
       (url, res) => {
         if (url.pathname === "/api/wx/login") {
@@ -240,9 +240,8 @@ describe("issue #2 慢 NAS: 扫码确认后 14 不误判取消", () => {
         const driver = new DirectProtocolDriver(base, { localFreqSettleMs: 0 });
         const started = await driver.startQrLogin("wxid_target");
         const polled = await driver.pollQrLogin(started.sessionId);
-        // start 时 state=scanned 已标记 sawScannedOrConfirming，认领为 confirmed 亦可接受
-        assert.ok(polled.state === "confirmed" || polled.state === "already_online");
-        assert.equal(polled.account?.wxid, "wxid_target");
+        assert.equal(polled.state, "confirming");
+        assert.equal(polled.account, undefined);
       }
     );
   });
@@ -364,5 +363,6 @@ describe("issue #2 Neo 审查修复", () => {
       WX_PROTOCOL_PROBE_TIMEOUT_MS: "15",
     } as NodeJS.ProcessEnv);
     assert.equal(cfg.protocolProbeTimeoutMs, 1000);
+    assert.equal(loadConfig({ WX_QR_CANCELLED_GRACE_MS: "999999" }).qrCancelledGraceMs, 180_000);
   });
 });

@@ -16,6 +16,8 @@ export interface QrLoginPollResult {
   accountOnline?: boolean;
   /** 协议返回了不同目标，禁止上层按列表兜底认领。 */
   targetMismatch?: boolean;
+  awaitingIdentity?: boolean;
+  verifiedScan?: boolean;
   account?: {
     wxid: string;
     nickname: string;
@@ -131,6 +133,8 @@ export interface WeChatTransportDriver {
   isAvailable(timeoutMs?: number): Promise<boolean>;
   /** 是否有正在扫码/确认中的登录会话（看门狗重启前须让行，避免杀掉登录会话） */
   hasActiveQrLogin?(): boolean;
+  hasQrSession?(sessionId: string): boolean;
+  discardQrSession?(sessionId: string): void;
 
   startQrLogin(
     wxidHint?: string,

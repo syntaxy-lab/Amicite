@@ -265,7 +265,8 @@ export async function buildServer(
   const canResetProtocol = () =>
     !backupCoordinator.getActiveBackupProtectionState().protectProtocol &&
     !(driver.hasActiveQrLogin?.() ?? false);
-  driver.setProtocolResetGuard?.(canResetProtocol);
+  // 驱动在重启前独立复查登录，1104 仅排除本次尚未签发二维码的请求。
+  driver.setProtocolResetGuard?.(() => !backupCoordinator.getActiveBackupProtectionState().protectProtocol);
   // 单容器模式看门狗：protocol 挂起时自动重启子进程（备份/登录期间暂缓）
   const protocolWatchdog =
     cfg.allInOne && driver.isConfigured() && driver.resetProtocol

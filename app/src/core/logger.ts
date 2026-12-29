@@ -1,4 +1,10 @@
+import { createHash } from "node:crypto";
 import { getRequestId } from "../context/requestContext.js";
+
+/** 上游标识可能含账号信息，只保留可对照的摘要。 */
+export function loginLogId(value: unknown): string {
+  return value == null ? "-" : createHash("sha256").update(String(value)).digest("hex").slice(0, 12);
+}
 
 export type AppLogLevel = "info" | "warn" | "error";
 export type AppLogSource = "app" | "api" | "backup";

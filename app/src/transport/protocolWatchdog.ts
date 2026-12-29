@@ -89,7 +89,7 @@ export class ProtocolWatchdog {
       this.consecutiveFailures += 1;
       if (this.consecutiveFailures < this.failureThreshold) return "failing";
 
-      if (this.opts.canReset && !(await this.opts.canReset())) {
+      if ((this.opts.canReset && !(await this.opts.canReset())) || this.opts.hasActiveQrLogin?.()) {
         // 让行期间的探活失败多半是登录/备份抢资源所致，不累计：
         // 否则让行刚结束、单次超时就立即重启，正好打在同步高峰上。
         this.consecutiveFailures = 0;

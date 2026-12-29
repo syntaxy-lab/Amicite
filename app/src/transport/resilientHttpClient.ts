@@ -68,7 +68,7 @@ export class ResilientHttpClient {
       throw new BridgeUnavailableError();
     }
     if (
-      endpoint.split("?")[0] !== "/api/wx/status" &&
+      !["/api/wx/status", "/api/wx/login", "/api/wx/list"].includes(endpoint.split("?")[0] ?? "") &&
       this.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD &&
       Date.now() - this.circuitOpenedAt < CIRCUIT_COOLDOWN_MS
     ) {
@@ -126,7 +126,7 @@ export class ResilientHttpClient {
           this.recordFailure();
           appLogStore.warn(
             "app",
-            `协议网关不可用 reason=http_${res.status} endpoint=${endpoint} detail=${errMsg}`
+            `协议网关不可用 reason=http_${res.status} endpoint=${endpoint.split("?")[0]}`
           );
           throw new BridgeUnavailableError(errMsg, `http_${res.status}`);
         }
@@ -149,7 +149,7 @@ export class ResilientHttpClient {
       const reason = ac.signal.aborted ? "timeout" : "connect_failed";
       appLogStore.warn(
         "app",
-        `协议网关不可用 reason=${reason} endpoint=${endpoint} timeoutMs=${timeoutMs} detail=${detail}`
+        `协议网关不可用 reason=${reason} endpoint=${endpoint.split("?")[0]} timeoutMs=${timeoutMs}`
       );
       throw new BridgeUnavailableError(detail, reason);
     } finally {

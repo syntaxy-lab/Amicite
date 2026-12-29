@@ -24,6 +24,31 @@ afterEach(() => {
 });
 
 describe("useQrLoginSession custom hook", () => {
+  it("登录 POST 在途时连点只发一次，失败与成功后均可重试", async (t) => {
+    let reject!: (err: Error) => void;
+    const pending = new Promise<never>((_, fail) => { reject = fail; });
+    let first = true;
+    const post = t.mock.method(api, "startQrLogin", async () => {
+      if (first) {
+        first = false;
+        return pending;
+      }
+      return { code: API_CODE.OK, session_id: "retry", state: "qr_ready" };
+    });
+    const { result } = renderHook(() => useQrLoginSession({
+      open: true, target: null, onOpenChange: () => {}, onSuccess: () => {},
+    }));
+    act(() => { void result.current.fetchQrSession(true); });
+    assert.equal(post.mock.callCount(), 1);
+    await act(async () => { reject(new Error("network")); });
+    assert.equal(result.current.loading, false);
+    assert.equal(result.current.state, "error");
+    await act(async () => { await result.current.fetchQrSession(true); });
+    assert.equal(result.current.state, "qr_ready");
+    await act(async () => { await result.current.fetchQrSession(true); });
+    assert.equal(post.mock.callCount(), 3);
+  });
+
   it("后台确认继续轮询，切回时不重入，取消后延迟强制复查账号", async (t) => {
     t.mock.method(api, "startQrLogin", async () => ({
       code: API_CODE.OK, session_id: "hidden", state: "confirming",
@@ -48,6 +73,7 @@ describe("useQrLoginSession custom hook", () => {
       }));
       await act(async () => {});
       assert.equal(result.current.state, "confirming");
+      assert.match(result.current.statusMsg, /等待手机确认/);
       timers.get(800)!();
       assert.equal(poll.mock.callCount(), 1);
       Object.defineProperty(document, "hidden", { configurable: true, value: false });
@@ -55,6 +81,7 @@ describe("useQrLoginSession custom hook", () => {
       assert.equal(poll.mock.callCount(), 1);
       await act(async () => { finish(); });
       assert.equal(result.current.state, "cancelled");
+      assert.match(result.current.statusMsg, /登录未完成或已取消/);
       assert.equal(refresh.mock.callCount(), 0);
       timers.get(10_000)!();
       assert.deepEqual(refresh.mock.calls[0].arguments, [{ silent: true, forceRefresh: true }]);
@@ -610,5 +637,51 @@ describe("useAppController custom hook", () => {
       api.getWxList = origGetWxList;
       api.wxLogout = origLogout;
     }
+  });
+});
+
+describe("扫码 HTTP 与生命周期回归", () => {
+  it("真实请求层传递 404 补取和 429 倒计时，普通 404 仍抛出", async (t) => {
+    let posts = 0;
+    const signals: AbortSignal[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      signals.push(init.signal!);
+      if (url.includes("ordinary")) return Response.json({}, { status: 404 });
+      if (url.includes("status")) return Response.json({
+        code: 400, session_missing: true, detail: "会话不存在",
+      }, { status: 404 });
+      if (++posts === 1) return Response.json({ code: API_CODE.OK, session_id: "id", state: "qr_ready" });
+      return Response.json({
+        code: 400, rate_limited: true, retry_after_sec: 42, detail: "稍后再试",
+      }, { status: 429 });
+    });
+    const { result } = renderHook(() => useQrLoginSession({
+      open: true, target: { wxid: "http-test" }, onOpenChange: () => {}, onSuccess: () => {},
+    }), { reactStrictMode: true });
+    await waitFor(() => assert.equal(result.current.state, "qr_ready"));
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    assert.equal(posts, 2);
+    assert.equal(result.current.rateLimited, true);
+    assert.equal(result.current.statusMsg, "稍后再试");
+    assert.ok(result.current.refreshRemainingSec > 40);
+    await assert.rejects(api.pollQrLogin("ordinary"), /404/);
+    assert.ok(signals.every(Boolean));
+  });
+
+  it("卸载后迟到的即时成功回调不能关闭新弹窗", async (t) => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    t.mock.method(api, "startQrLogin", async () => ({
+      code: API_CODE.OK, state: "already_online", session_id: "instant",
+    }));
+    const close = t.mock.fn();
+    const success = t.mock.fn(() => gate);
+    const { unmount } = renderHook(() => useQrLoginSession({
+      open: true, target: { wxid: "instant" }, onOpenChange: close, onSuccess: success,
+    }));
+    await waitFor(() => assert.equal(success.mock.callCount(), 1));
+    unmount();
+    await act(async () => { finish(); });
+    assert.equal(close.mock.callCount(), 0);
   });
 });

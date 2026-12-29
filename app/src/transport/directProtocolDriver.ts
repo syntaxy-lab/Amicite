@@ -1,8 +1,10 @@
-import { appLogStore } from "../core/logger.js";
+import { randomUUID } from "node:crypto";
+import { appLogStore, loginLogId } from "../core/logger.js";
 import { restartProtocolContainerIfPresent } from "../docker/dockerEngineClient.js";
 import type { AccountConnState, LoginQrState } from "../shared/constants.js";
 import {
   isKnownProtocolQrStatus,
+  protocolQrNumber,
   mapProtocolBackupPhase,
   mapProtocolQrState,
   normalizeProgressRatio,
@@ -57,11 +59,24 @@ export {
 function validAccountList(list: ProtocolListResponse): list is ProtocolListResponse & {
   users: ProtocolUserRaw[];
 } {
-  return list?.code === 1 && Array.isArray(list.users) && list.users.every((u) =>
-    typeof u?.wxid === "string" && u.wxid.trim() &&
+  return list?.code === 1 && Array.isArray(list.users) &&
+    new Set(list.users.map((u) => u?.wxid)).size === list.users.length && list.users.every((u) =>
+    typeof u?.wxid === "string" && u.wxid.trim() && u.wxid.trim() === u.wxid &&
     (typeof u.status === "number" || typeof u.status === "string") &&
     String(u.status).trim() && Number.isFinite(Number(u.status))
   );
+}
+
+function loginDiagnostics(data: ProtocolStatusResponse) {
+  // 自由文本、cid 乃至错误正文都可能携带未出现在本次响应字段中的账号。
+  const clean = (value: unknown) => value == null || value === "" ? "-"
+    : typeof value === "number" || value === "ok" ? String(value) : loginLogId(value);
+  return `code=${clean(data.code)} err=${clean(data.err)} msg=${clean(data.msg)}`;
+}
+
+function qrLifetime(value: unknown): number {
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, PROTOCOL_SESSION_TTL_MS) : 240_000;
 }
 
 const MAX_PROTOCOL_SESSIONS = 64;
@@ -117,7 +132,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       opts.unknownQrStatusTimeoutMs ?? DEFAULT_UNKNOWN_QR_STATUS_TIMEOUT_MS;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROTOCOL_PROBE_TIMEOUT_MS;
     this.loginTimeoutMs = opts.loginTimeoutMs ?? DEFAULT_PROTOCOL_LOGIN_TIMEOUT_MS;
-    this.qrCancelledGraceMs = opts.qrCancelledGraceMs ?? DEFAULT_QR_CANCELLED_GRACE_MS;
+    this.qrCancelledGraceMs = Math.min(opts.qrCancelledGraceMs ?? DEFAULT_QR_CANCELLED_GRACE_MS, DEFAULT_QR_CANCELLED_GRACE_MS);
     this.customResetProtocol = opts.resetProtocolProcess;
     this.canResetProtocol = opts.canResetProtocol;
   }
@@ -134,7 +149,16 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     return this.http.baseUrl;
   }
 
-  async getCaptchaStatus(): Promise<CaptchaStatusResult> {
+  private captureProbe?: { until: number; result: Promise<CaptchaStatusResult> };
+
+  getCaptchaStatus(): Promise<CaptchaStatusResult> {
+    if (this.captureProbe && this.captureProbe.until > Date.now()) return this.captureProbe.result;
+    const result = this.readCapture();
+    this.captureProbe = { until: Date.now() + 4000, result };
+    return result;
+  }
+
+  private async readCapture(): Promise<CaptchaStatusResult> {
     if (!this.isConfigured()) {
       return { available: false, running: false, viewerWsPath: "/api/wx/captcha/ws" };
     }
@@ -145,29 +169,57 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       )
       .catch(() => null);
     return {
-      available: Boolean(data),
-      running: Boolean(data?.running),
+      available: typeof data?.running === "boolean" && (data.code == null || data.code === 1),
+      running: data?.running === true && (data.code == null || data.code === 1),
       viewerWsPath: "/api/wx/captcha/ws",
     };
   }
 
+  private legacyCaptchaCid(sessionId: string): string | undefined {
+    // 旧版直接暴露数字 cid。已有或正在创建本地会话时，禁止绕过本地 ID 停止投屏。
+    if (this.sessions.size || this.pendingLoginStarts) return undefined;
+    return /^proto_([0-9]+)$/.exec(sessionId)?.[1];
+  }
+
   async stopCaptcha(sessionId?: string, opts?: { aborted?: boolean }): Promise<void> {
     if (!this.isConfigured()) return;
+    const abortId = opts?.aborted !== false ? sessionId : undefined;
+    const meta = abortId ? this.sessions.get(abortId) : undefined;
+    const legacyCid = abortId && !meta ? this.legacyCaptchaCid(abortId) : undefined;
+    if (abortId && !meta && !legacyCid) return;
+    if ([...this.sessions].some(([id, other]) =>
+      id !== sessionId && other.lastState === "captcha_required" && Date.now() - other.updatedAt < 90_000
+    )) return;
+    this.captureProbe = undefined;
     await this.http
       .requestJson("/api/capture/stop", { method: "GET", timeoutMs: 4000 })
       .catch(() => null);
-    if (opts?.aborted !== false && sessionId) {
-      const meta = this.sessions.get(sessionId);
-      const cid =
-        meta?.cid || (sessionId.startsWith("proto_") ? sessionId.slice(6) : "");
-      if (cid) {
-        await this.http
-          .requestJson(`/api/wx/swipvalid_err?cid=${encodeURIComponent(cid)}`, {
-            method: "GET",
-            timeoutMs: 4000,
-          })
-          .catch(() => null);
+    if (!abortId) return;
+    // 等待投屏停止期间，会话可能被替换，或有新登录开始。
+    if (meta ? this.sessions.get(abortId) !== meta : !this.legacyCaptchaCid(abortId)) return;
+    const cid = meta?.cid ?? legacyCid;
+    if (cid) {
+      await this.http
+        .requestJson(`/api/wx/swipvalid_err?cid=${encodeURIComponent(cid)}`, {
+          method: "GET",
+          timeoutMs: 4000,
+        })
+        .catch(() => null);
+    }
+  }
+
+  hasQrSession(id: string): boolean {
+    return this.sessions.has(id);
+  }
+
+  discardQrSession(id: string): void {
+    const meta = this.sessions.get(id);
+    if (meta) {
+      for (const [reason, entry] of meta.claimFailures ?? []) {
+        if (entry.count) appLogStore.warn("app",
+          `扫码登录认领汇总 cid=${loginLogId(meta.cid)} reason=${reason} attempts=${entry.count}`);
       }
+      this.sessions.delete(id);
     }
   }
 
@@ -175,26 +227,33 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     for (const [id, meta] of this.sessions) {
       // 活跃会话的绝对 TTL 交给 poll 处理，避免新登录抢先清掉最后一次认领机会。
       if (now - meta.updatedAt > PROTOCOL_SESSION_TTL_MS && !this.polls.has(id)) {
-        this.sessions.delete(id);
+        this.discardQrSession(id);
       }
     }
     while (this.sessions.size >= MAX_PROTOCOL_SESSIONS) {
-      const oldest = this.sessions.keys().next().value as string | undefined;
+      const oldest = [...this.sessions.keys()].find((id) => !this.polls.has(id));
       if (!oldest) break;
-      this.sessions.delete(oldest);
+      this.discardQrSession(oldest);
     }
   }
 
   /** 看门狗/1104 共用的协议重置入口（单容器走 s6 子进程重启，双容器走容器重启） */
   async resetProtocol(): Promise<boolean> {
     if (this.canResetProtocol && !(await this.canResetProtocol())) return false;
+    if (this.hasActiveQrLogin()) return false;
     return this.resetProtocolAndAwaitReady();
   }
 
   private listPending?: Promise<ProtocolListResponse>;
   private listCache?: { value: ProtocolListResponse; until: number };
 
-  // 普通读取短暂复用成功结果。登录、认领和保护检查只合并在途请求。
+  // 在途列表可能早于本轮状态变化。等待其结束后再读，多个等待者共享下一次请求。
+  private async freshList(): Promise<ProtocolListResponse> {
+    if (this.listPending) await this.listPending.catch(() => undefined);
+    return this.readList();
+  }
+
+  // 普通读取短暂复用成功结果。
   private readList(cached = false): Promise<ProtocolListResponse> {
     if (this.listPending) return this.listPending;
     if (cached && this.listCache && this.listCache.until > Date.now()) {
@@ -221,9 +280,15 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   }
 
   private async readBaseline() {
-    const list = await this.readList();
+    const list = await this.freshList();
     if (!validAccountList(list)) return undefined;
+    const baselineAliases = new Map<string, string>();
+    for (const user of list.users) {
+      const alias = String(user.alias || "").trim();
+      if (alias) baselineAliases.set(alias, baselineAliases.has(alias) ? "" : String(user.wxid));
+    }
     return {
+      baselineAliases,
       baselineWxids: list.users.map((u) => String(u.wxid)),
       baselineOnlineWxids: list.users.filter((u) => Number(u.status) === 1).map((u) => String(u.wxid)),
     };
@@ -249,9 +314,15 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
    * 只看最近 90s 内被轮询过的未终态会话，放弃轮询的会话不会长期堵住看门狗。
    */
   hasActiveQrLogin(now: number = Date.now()): boolean {
-    if (this.pendingLoginStarts > 0) return true;
+    return this.pendingLoginStarts > 0 || this.hasActiveSession(now);
+  }
+
+  private hasActiveSession(now = Date.now()): boolean {
+    if (this.polls.size) return true;
     for (const meta of this.sessions.values()) {
       if (now - (meta.createdAt ?? meta.updatedAt) > PROTOCOL_SESSION_TTL_MS) continue;
+      if (meta.cancelledGraceSince != null && (meta.sawConfirming || meta.sawReadyBeforeCancel) &&
+          now - meta.cancelledGraceSince < this.qrCancelledGraceMs) return true;
       if (now - meta.updatedAt > 90_000) continue;
       const state = meta.lastState;
       if (
@@ -276,11 +347,17 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     if (hint) sp.set("w", hint);
     if (cleanDeviceName) sp.set("device_name", cleanDeviceName);
     const query = sp.size > 0 ? `?${sp.toString()}` : "";
-    return this.http.requestJson<ProtocolLoginResponse>(`/api/wx/login${query}`, {
+    const response = await this.http.requestJson<ProtocolLoginResponse>(`/api/wx/login${query}`, {
       method: "GET",
       timeoutMs: this.loginTimeoutMs,
       ...(headerDeviceName ? { headers: { "X-Trim-Username": headerDeviceName } } : {}),
     });
+    appLogStore.info("app", `扫码登录协议响应 cid=${loginLogId(response.cid ?? response.session_id)} ${loginDiagnostics(response)}`);
+    if ((response.wxid && response.w && response.wxid !== response.w) ||
+        (hint && (response.wxid || response.w) && (response.wxid || response.w) !== hint)) {
+      throw new BridgeClientError("账号与登录目标不匹配，请重新扫码");
+    }
+    return response;
   }
 
   /**
@@ -289,7 +366,14 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
    */
   private resetProtocolAndAwaitReady(): Promise<boolean> {
     if (this.resetInFlight) return this.resetInFlight;
-    const inFlight = this.doResetProtocolAndAwaitReady().finally(() => {
+    const inFlight = this.doResetProtocolAndAwaitReady().then((ok) => {
+      if (ok) {
+        for (const id of this.sessions.keys()) this.discardQrSession(id);
+        this.captureProbe = undefined;
+        this.invalidateList();
+      }
+      return ok;
+    }).finally(() => {
       if (this.resetInFlight === inFlight) this.resetInFlight = null;
     });
     this.resetInFlight = inFlight;
@@ -328,6 +412,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   ): Promise<QrLoginStartResult> {
     this.pendingLoginStarts += 1;
     try {
+      if (this.resetInFlight) await this.resetInFlight;
       return await this.startQrLoginInner(wxidHint, deviceName, opts);
     } finally {
       this.pendingLoginStarts -= 1;
@@ -337,7 +422,8 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private async startQrLoginInner(
     wxidHint?: string,
     deviceName?: string,
-    opts?: { forceFreshQr?: boolean }
+    opts?: { forceFreshQr?: boolean },
+    restarting?: ProtocolQrMeta
   ): Promise<QrLoginStartResult> {
     const cleanHint = wxidHint?.trim() || "";
     const cleanDeviceName = deviceName?.trim() || "";
@@ -348,7 +434,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     // 任意 HTTP 响应（含 4xx）都说明协议进程在应答，只有连接失败/超时才判定不可用。
     // 超时须给足：慢 NAS 上 list 正常就要 3-6s，4s 预检会把活进程误判为未就绪。
     // 顺带记录已在线账号基线，扫码确认后若协议端回 cancelled，可据此认领新上线账号。
-    let baseline;
+    let baseline: Awaited<ReturnType<DirectProtocolDriver["readBaseline"]>>;
     if (this.isConfigured()) {
       try {
         baseline = await this.readBaseline();
@@ -366,13 +452,21 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     let effectiveHint = cleanHint;
     let data = await this.requestLoginEndpoint(effectiveHint, cleanDeviceName, headerDeviceName);
 
+    const checkAlias = (alias?: string) => {
+      if (alias && cleanHint && baseline?.baselineAliases.has(alias.trim()) &&
+          baseline.baselineAliases.get(alias.trim()) !== cleanHint) {
+        throw new BridgeClientError("账号与登录目标不匹配，请重新扫码");
+      }
+    };
+    checkAlias(data.alias);
+
     // 仅当协议端内存中仍残留旧在线态（未返回二维码且 status=1/10）时，才主动执行一次远端登出并在 3.2s 频控窗口后拉取全新二维码
     if (
       forceFreshQr &&
       effectiveHint &&
       data.code === 1 &&
       !data.qr &&
-      (Number(data.status) === 1 || Number(data.status) === 10)
+      (protocolQrNumber(data.status) === 1 || protocolQrNumber(data.status) === 10)
     ) {
       await this.http
         .requestJson(`/api/wx/logout?w=${encodeURIComponent(effectiveHint)}`, {
@@ -413,7 +507,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
         }
         if (allowReset && this.isConfigured()) {
           try {
-            const listData = await this.readList();
+            const listData = await this.freshList();
             if (!validAccountList(listData) || listData.users.some((u) =>
               u.backup_status == null || !Number.isFinite(Number(u.backup_status))
             )) {
@@ -438,7 +532,8 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
             appLogStore.warn("app", "无法核实协议备份状态，已跳过 1104 自动重启");
           }
         }
-        if (allowReset) {
+        if (allowReset && this.canResetProtocol) allowReset = await this.canResetProtocol();
+        if (allowReset && this.pendingLoginStarts === 1 && !this.hasActiveSession()) {
           this.lastProtocolResetAt = Date.now();
           appLogStore.info(
             "app",
@@ -446,6 +541,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
           );
           const resetOk = await this.resetProtocolAndAwaitReady();
           if (resetOk) {
+            baseline = await this.readBaseline().catch(() => undefined);
             effectiveHint = "";
             data = await this.requestLoginEndpoint("", cleanDeviceName, headerDeviceName);
           }
@@ -471,10 +567,13 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
 
     const now = Date.now();
     this.pruneQrSessions(now);
-    const cid = String(data.cid ?? now);
-    const sessionId = `proto_${cid}`;
-    const expiresSec = Number(data.qr_expired || 240);
-    const rawStatus = Number(data.status);
+    const cid = String(data.cid ?? data.session_id ?? "").trim();
+    const sessionId = `proto_${randomUUID()}`;
+    const rawStatus = protocolQrNumber(data.status);
+    const reportedWxid = (data.wxid || data.w || "").trim();
+    if (cleanHint && reportedWxid && cleanHint !== reportedWxid) {
+      throw new BridgeClientError("账号与登录目标不匹配，请重新扫码");
+    }
     if (!data.qr && rawStatus === -2) {
       throw new BridgeClientError("暂不支持当前账号扫码登录", 400);
     }
@@ -487,31 +586,56 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       ? "already_online"
       : mapProtocolQrState(data.status);
 
+    checkAlias(data.alias);
+    if (!effectiveHint && cleanHint && state === "confirmed" && reportedWxid !== cleanHint) {
+      throw new BridgeClientError("无法核验登录目标，请重新扫码");
+    }
+    if (!cid && state !== "already_online" && state !== "confirmed") {
+      throw new BridgeClientError("协议未返回登录会话标识，请重新扫码");
+    }
+    // cid 是上游路由，不能让两个会话共享同一条未知归属的状态流。
+    let concurrentLogin = this.pendingLoginStarts > 1;
+    for (const [id, other] of this.sessions) {
+      if (other === restarting) continue;
+      if (cid && other.cid === cid) {
+        other.invalidated = true;
+        this.discardQrSession(id);
+        if (other.wxidHint !== cleanHint || this.polls.has(id)) {
+          throw new BridgeClientError("协议重复使用登录标识，请重新扫码");
+        }
+      } else if (now - (other.createdAt ?? other.updatedAt) < PROTOCOL_SESSION_TTL_MS &&
+          !["cancelled", "timeout", "error", "expired"].includes(other.lastState ?? "")) {
+        other.concurrentLogin = concurrentLogin = true;
+      }
+    }
     // 登录可能已改变在线状态，后续列表不可复用登录前快照。
     this.invalidateList();
+    appLogStore.info("app", `扫码登录基线 cid=${loginLogId(cid)} session_id=${loginLogId(sessionId)} baseline_total=${baseline?.baselineWxids.length ?? "unknown"} baseline_online=${baseline?.baselineOnlineWxids.length ?? "unknown"}`);
     this.sessions.set(sessionId, {
       cid,
       wxidHint: cleanHint,
+      reportedWxid,
+      reportedAlias: data.alias?.trim(),
+      concurrentLogin,
       statusWxid: effectiveHint,
       deviceName: cleanDeviceName || undefined,
       updatedAt: now,
       createdAt: now,
-      lastState: state,
+      lastState: state === "already_online" || state === "confirmed" ? "confirming" : state,
       lastRawStatus: data.status === undefined || data.status === null || data.status === "" ? "missing" : String(data.status),
       unknownStatusSince:
         !issuedFreshQr && !isKnownProtocolQrStatus(data.status) ? now : undefined,
       restartCount: 0,
-      forceFreshQr: forceFreshQr && !issuedFreshQr,
+      forceFreshQr,
       ...baseline,
-      sawScannedOrConfirming: state === "scanned" || (state === "confirming" && isKnownProtocolQrStatus(data.status)),
+      sawScannedOrConfirming: state === "scanned" || state === "captcha_required" || state === "lan_verify" || (state === "confirming" && isKnownProtocolQrStatus(data.status)),
       sawConfirming: state === "confirming" && isKnownProtocolQrStatus(data.status),
-      forceFreshQrRequested: forceFreshQr,
     });
 
     return {
       sessionId,
       qrData: String(data.qr || ""),
-      expiresAt: now + expiresSec * 1000,
+      expiresAt: now + qrLifetime(data.qr_expired),
       state,
     };
   }
@@ -574,89 +698,66 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   private async resolveProtocolAccount(
     meta: ProtocolQrMeta,
     data: ProtocolStatusResponse,
-    opts?: { retryOnEmpty?: boolean }
-  ): Promise<{ account?: QrLoginPollResult["account"]; online: boolean }> {
-    const directWxid = String(data.wxid || data.w || "");
-    const hintWxid = String(meta.wxidHint || "");
-    if (directWxid && data.nickname && data.head) {
-      return {
-        account: {
-          wxid: directWxid,
-          nickname: String(data.nickname),
-          alias: data.alias ? String(data.alias) : undefined,
-          head: String(data.head || ""),
-        },
-        online: true,
-      };
+    opts: { confirmed: boolean }
+  ): Promise<{ account?: QrLoginPollResult["account"]; online: boolean; mismatch?: boolean }> {
+    const alias = meta.reportedAlias;
+    const proven = alias && meta.baselineAliases?.get(alias);
+    const id = meta.reportedWxid || meta.wxidHint || proven;
+    if (!id) return { online: false };
+    // 1104/强刷可能已退回无目标二维码，不用原 hint 冒充本次扫码身份。
+    const untargeted = meta.wxidHint && !meta.statusWxid && !meta.reportedWxid && proven !== id;
+    if (untargeted && (!opts.confirmed || !meta.sawScannedOrConfirming || !meta.baselineOnlineWxids ||
+        meta.baselineOnlineWxids.includes(id) || meta.concurrentLogin)) return { online: false };
+    const list = await this.freshList();
+    if (!validAccountList(list)) {
+      throw new BridgeUnavailableError("协议账号列表无效", "invalid_response");
     }
-
-    const retryDelays = opts?.retryOnEmpty ? [150, 300] : [];
-    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-      const listRes = await this.readList();
-      if (!validAccountList(listRes)) {
-        throw new BridgeUnavailableError("协议账号列表无效", "invalid_response");
-      }
-      const users = listRes.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw);
-      const onlineUsers = users.filter((u) => Number(u.status) === 1 && u.wxid);
-      const hintUser = hintWxid ? users.find((u) => u.wxid === hintWxid) : undefined;
-      const directUser = directWxid ? users.find((u) => u.wxid === directWxid) : undefined;
-
-      // 有明确目标账号（hint 或协议端回传 wxid）时只认 wxid 精确匹配：
-      // 昵称可能重名，onlineUsers[0] 兜底会在多账号时把第一个在线账号
-      // 顶替成本次登录结果。无明确目标时昵称也必须唯一，且只允许单账号兜底。
-      const hasExplicitTarget = Boolean(hintWxid || directWxid);
-      const nicknameMatches =
-        !hasExplicitTarget && data.nickname
-          ? users.filter((u) => u.nickname === data.nickname)
-          : [];
-      const matched =
-        directUser ||
-        hintUser ||
-        (nicknameMatches.length === 1 ? nicknameMatches[0] : undefined) ||
-        (!hasExplicitTarget
-          ? onlineUsers.length === 1
-            ? onlineUsers[0]
-            : users.length === 1
-            ? users[0]
-            : undefined
-          : undefined);
-
-      // directWxid 是协议端明确回传的账号，可信；hint 只是本地期望，
-      // 协议端列表里找不到时不能凭 hint 捏造一个已确认账号。
-      const resolvedWxid = String(directWxid || matched?.wxid || "");
-      if (resolvedWxid && (matched || !opts?.retryOnEmpty || attempt === retryDelays.length)) {
-        return {
-          account: {
-            wxid: resolvedWxid,
-            nickname: String(data.nickname || matched?.nickname || resolvedWxid),
-            alias: data.alias
-              ? String(data.alias)
-              : matched?.alias
-              ? String(matched.alias)
-              : undefined,
-            head: String(data.head || matched?.head || ""),
-          },
-          online: Number(matched?.status) === 1,
-        };
-      }
-      if (attempt < retryDelays.length) {
-        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
-      }
+    const matched = list.users.find((u) => u.wxid === id);
+    if (alias && ((proven !== undefined && proven !== id) ||
+        (matched && (matched.alias !== alias || list.users.filter((u) => u.alias === alias).length !== 1)))) {
+      return { online: false, mismatch: true };
     }
-    return { account: undefined, online: false };
+    // 状态 1 但列表尚未同步时交给下一轮，避免一次 poll 连续请求三次慢列表。
+    if (untargeted && Number(matched?.status) !== 1) return { online: false };
+    if (opts.confirmed && !meta.statusIdentity && meta.forceFreshQr &&
+        (!meta.baselineOnlineWxids || meta.baselineOnlineWxids.includes(id))) return { online: false };
+    if (!matched && (opts.confirmed || !meta.reportedWxid)) return { online: false };
+    return {
+      account: {
+        wxid: id,
+        nickname: String(data.nickname || matched?.nickname || id),
+        alias: alias || matched?.alias,
+        head: String(data.head || matched?.head || ""),
+      },
+      online: Number(matched?.status) === 1,
+    };
+  }
+
+  private graceMs(meta: ProtocolQrMeta): number {
+    return meta.sawConfirming || meta.sawReadyBeforeCancel
+      ? this.qrCancelledGraceMs : Math.min(this.qrCancelledGraceMs, 15_000);
   }
 
   private async claimAccount(
-    meta: ProtocolQrMeta,
-    data: ProtocolStatusResponse
+    meta: ProtocolQrMeta
   ): Promise<QrLoginPollResult | undefined> {
+    let counts = "total=unknown online=unknown";
     const fail = (reason: string) => {
-      appLogStore.warn("app", `扫码登录认领失败 cid=${meta.cid} reason=${reason}`);
+      const failures = meta.claimFailures ??= new Map();
+      const key = reason.split(" ")[0];
+      const now = Date.now();
+      const entry = failures.get(key);
+      if (entry) {
+        entry.count++;
+        if (now - entry.at < 30_000) return undefined;
+      }
+      failures.set(key, { at: now, count: 0 });
+      appLogStore.warn("app", `扫码登录认领失败 cid=${loginLogId(meta.cid)} reason=${reason} ${counts} attempts=${entry?.count ?? 1}`);
       return undefined;
     };
     let list;
     try {
-      list = await this.readList();
+      list = await this.freshList();
     } catch (err) {
       return fail(err instanceof BridgeUnavailableError && err.reason === "timeout"
         ? "list_timeout" : "list_failed");
@@ -666,60 +767,55 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     }
     const users = list.users.map((u) => stripCommercialFields(u) as ProtocolUserRaw);
     const online = users.filter((u) => Number(u.status) === 1);
+    counts = `total=${users.length} online=${online.length}`;
     const eligible = meta.sawScannedOrConfirming || meta.sawReadyBeforeCancel;
     const baseline = meta.baselineWxids && new Set(meta.baselineWxids);
     const isNewOffline = (u: ProtocolUserRaw) =>
       eligible && baseline && !baseline.has(String(u.wxid)) && Number(u.status) !== 1;
-    const hint = meta.wxidHint;
-    const direct = String(data.wxid || data.w || "");
+    if (!baseline || !meta.baselineOnlineWxids) return fail("baseline_missing");
+    if (meta.statusFailed) return fail("status_failed");
+    if (meta.identityConflict) return fail("identity_conflict");
+    if (!eligible) return fail("no_scan");
+    const alias = meta.reportedAlias;
+    const aliasTarget = alias && meta.baselineAliases?.get(alias);
+    const targetId = meta.wxidHint || meta.reportedWxid || aliasTarget;
     let matched: ProtocolUserRaw | undefined;
-    if (hint || direct) {
-      const target = users.find((u) => u.wxid === (hint || direct));
-      const alias = String(target?.alias || data.alias || "").trim();
-      const conflict = hint && direct && hint !== direct;
-      const candidates = users.filter((u) =>
-        (!conflict && u === target) ||
-        (alias && (!conflict || u.wxid === direct) && String(u.alias || "").trim() === alias)
-      );
-      const active = candidates.filter((u) => Number(u.status) === 1);
-      if (target && !conflict && active.includes(target)) matched = target;
-      else if (active.length === 1) matched = active[0];
-      else if (!active.length) {
-        const offline = candidates.filter(isNewOffline);
-        if (offline.length === 1) matched = offline[0];
+    if (targetId) {
+      const targets = users.filter((u) => u.wxid === targetId);
+      const target = targets[0];
+      if (targets.length > 1 || (alias && aliasTarget === "") || (aliasTarget && aliasTarget !== targetId) ||
+          (alias &&
+            (target?.alias !== alias || users.filter((u) => u.alias === alias).length !== 1))) {
+        return fail("identity_conflict");
       }
-      if (!matched || (meta.forceFreshQrRequested &&
-          (!meta.baselineOnlineWxids || meta.baselineOnlineWxids.includes(String(matched.wxid))))) {
-        return fail(`target_status status=${target?.status ?? "missing"} baseline=${meta.baselineWxids ? "known" : "missing"}`);
+      // 基线已在线时，只接受本会话观察到同一目标离线后再次上线。
+      if (Number(target?.status) === 0) meta.observedOffline = targetId;
+      const changed = !meta.baselineOnlineWxids.includes(targetId) || meta.observedOffline === targetId;
+      if (!target || (!isNewOffline(target) && !(Number(target.status) === 1 && changed))) {
+        return fail(`target_status status=${target?.status ?? "missing"} changed=${changed}`);
       }
+      matched = target;
     } else {
-      if (!eligible) return fail("no_scan");
-      if ([...this.sessions.values()].some((other) =>
-        other !== meta && !other.wxidHint && Date.now() - other.updatedAt <= 90_000 &&
-        Date.now() - (other.createdAt ?? other.updatedAt) < PROTOCOL_SESSION_TTL_MS &&
-        (other.lastState === "qr_ready" || other.lastState === "scanned" ||
-          other.lastState === "confirming")
-      )) return fail("concurrent_login");
-      if (!meta.baselineOnlineWxids) {
-        if (!meta.sawConfirming || online.length !== 1) {
-          return fail(`baseline_missing online=${online.length}`);
-        }
-        matched = online[0];
-      } else {
-        const previouslyOnline = new Set(meta.baselineOnlineWxids);
-        const fresh = online.filter((u) => !previouslyOnline.has(String(u.wxid)));
-        const offline = users.filter(isNewOffline);
-        if (fresh.length === 1) matched = fresh[0];
-        else if (!fresh.length && offline.length === 1) matched = offline[0];
-        else return fail(`new_online count=${fresh.length} new_offline=${offline.length}`);
-      }
+      if (alias) return fail("unproven_alias");
+      if (meta.concurrentLogin || this.pendingLoginStarts) return fail("concurrent_login");
+      const previous = new Set(meta.baselineOnlineWxids);
+      const fresh = online.filter((u) => !previous.has(String(u.wxid)));
+      if (fresh.some((u) => baseline.has(String(u.wxid)))) return fail("baseline_identity_missing");
+      const offline = users.filter(isNewOffline);
+      if (fresh.length === 1 && !offline.length) matched = fresh[0];
+      else if (!fresh.length && offline.length === 1) matched = offline[0];
+      else return fail(`new_online count=${fresh.length} new_offline=${offline.length}`);
+    }
+    if (meta.cancelledGraceSince != null && Date.now() - meta.cancelledGraceSince >= this.graceMs(meta)) {
+      return fail("grace_expired");
     }
     if (!matched?.wxid) return fail("missing_wxid");
     const accountOnline = Number(matched.status) === 1;
-    appLogStore.info("app", `扫码登录认领成功 cid=${meta.cid} wxid=${matched.wxid} status=${matched.status}`);
+    appLogStore.info("app", `扫码登录认领成功 cid=${loginLogId(meta.cid)} status=${matched.status}`);
     return {
-      state: eligible || !accountOnline ? "confirmed" : "already_online",
+      state: "confirmed",
       accountOnline,
+      verifiedScan: Boolean(meta.statusIdentity && meta.sawScannedOrConfirming),
       message: accountOnline ? "登录已确认，账号已同步上线" : "已关联离线账号，请从账号列表重新登录",
       account: {
         wxid: String(matched.wxid),
@@ -735,22 +831,33 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
   pollQrLogin(sessionId: string): Promise<QrLoginPollResult> {
     const pending = this.polls.get(sessionId);
     if (pending) return pending;
-    const task = this.pollQrLoginInner(sessionId).finally(() => this.polls.delete(sessionId));
+    const meta = this.sessions.get(sessionId);
+    const task = this.pollQrLoginInner(sessionId).then((result): QrLoginPollResult =>
+      meta?.invalidated ? { state: "expired", message: "登录会话已失效，请重新扫码" } : result
+    ).finally(() => this.polls.delete(sessionId));
     this.polls.set(sessionId, task);
     return task;
   }
 
   private async pollQrLoginInner(sessionId: string): Promise<QrLoginPollResult> {
+    if (this.resetInFlight) await this.resetInFlight;
     const meta = this.sessions.get(sessionId);
     if (!meta) {
       return { state: "expired", message: "会话已过期，请刷新二维码" };
     }
     const now = Date.now();
+    if (meta.cancelledGraceSince != null && now - meta.cancelledGraceSince >= this.graceMs(meta)) {
+      this.discardQrSession(sessionId);
+      return { state: meta.lastRawStatus === "14" ? "cancelled" : "timeout" };
+    }
     // 会话寿命按绝对创建时间计算：poll 只刷新 updatedAt 做 LRU 排序，
     // 不能让 confirming/未知状态靠持续轮询无限续命。
-    if (now - (meta.createdAt ?? meta.updatedAt) >= PROTOCOL_SESSION_TTL_MS) {
-      const claimed = await this.claimAccount(meta, {});
-      this.sessions.delete(sessionId);
+    const age = now - (meta.createdAt ?? meta.updatedAt);
+    if (age >= PROTOCOL_SESSION_TTL_MS) {
+      // 只给临界点的一次迟到轮询收尾，休眠很久的旧页面不得认领日后新增的账号。
+      const claimed = age <= PROTOCOL_SESSION_TTL_MS + this.probeTimeoutMs
+        ? await this.claimAccount(meta) : undefined;
+      this.discardQrSession(sessionId);
       return claimed ?? { state: "expired", message: "会话已过期，请刷新二维码" };
     }
 
@@ -758,6 +865,10 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     meta.updatedAt = now;
     this.sessions.set(sessionId, meta);
 
+    if (!meta.cid) {
+      this.discardQrSession(sessionId);
+      return { state: "expired", message: "无法核验在线账号，请重新扫码" };
+    }
     const queryWxid = meta.statusWxid !== undefined ? meta.statusWxid : meta.wxidHint;
     const sp = new URLSearchParams({
       cid: meta.cid,
@@ -767,28 +878,36 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       `/api/wx/status?${sp.toString()}`,
       { method: "GET", timeoutMs: this.probeTimeoutMs }
     );
-    const rawStatusText =
-      data.status === undefined || data.status === null || data.status === ""
-        ? "missing"
-        : String(data.status);
-    const rawNum = Number(data.status);
+    if (this.sessions.get(sessionId) !== meta) return { state: "expired" };
+    if (!data || (data.code != null && data.code !== 1 && protocolQrNumber(data.status) === 1)) {
+      throw new BridgeUnavailableError("协议登录状态无效", "invalid_response");
+    }
+    const rawNum = protocolQrNumber(data.status);
+    const rawStatusText = Number.isSafeInteger(rawNum) ? String(rawNum) : "missing";
+    meta.statusFailed = data.code != null && data.code !== 1;
     const knownStatus = isKnownProtocolQrStatus(data.status);
     let state: LoginQrState = mapProtocolQrState(data.status);
     // 按原始状态码变化记录，而不是语义 state：12(confirming)->99(未知,confirming)
     // 这类序列正是定位 14/15/17 前置状态所需的证据，不能被去重吞掉。
-    if (meta.lastRawStatus !== rawStatusText) {
+    const diagnostics = loginDiagnostics(data);
+    if (meta.lastRawStatus !== rawStatusText || meta.lastDiagnostics !== diagnostics) {
+      meta.lastDiagnostics = diagnostics;
       appLogStore.info(
         "app",
-        `扫码登录状态变化 cid=${meta.cid} raw_status=${rawStatusText} state=${state}` +
-          (meta.wxidHint ? ` target=${meta.wxidHint}` : "")
+        `扫码登录状态变化 cid=${loginLogId(meta.cid)} raw_status=${rawStatusText} state=${state} ${diagnostics}`
       );
       if (!knownStatus) {
         appLogStore.warn(
           "app",
-          `扫码登录收到未知协议状态码 cid=${meta.cid} raw_status=${rawStatusText}，已按 confirming 继续等待` +
-            (meta.wxidHint ? ` target=${meta.wxidHint}` : "")
+          `扫码登录收到未知协议状态码 cid=${loginLogId(meta.cid)} raw_status=${rawStatusText}，已按 confirming 继续等待`
         );
       }
+    }
+    if (state === "qr_ready" && meta.sawScannedOrConfirming) {
+      meta.statusIdentity = false;
+      meta.reportedWxid = meta.reportedAlias = undefined;
+      meta.sawScannedOrConfirming = meta.sawConfirming = false;
+      meta.observedOffline = undefined;
     }
     if (rawNum !== 13 && rawNum !== 14) {
       meta.cancelledGraceSince = undefined;
@@ -798,13 +917,28 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
       meta.sawReadyBeforeCancel = true;
     }
     meta.lastRawStatus = rawStatusText;
+    const reportedWxid = String(data.wxid || data.w || "").trim();
+    if (reportedWxid) {
+      if ((data.wxid && data.w && data.wxid !== data.w) ||
+          (meta.wxidHint && meta.wxidHint !== reportedWxid) ||
+          (meta.reportedWxid && meta.reportedWxid !== reportedWxid)) meta.identityConflict = true;
+      meta.reportedWxid = reportedWxid;
+      if (!meta.statusFailed && data.wxid && (state === "scanned" || (knownStatus && state === "confirming") ||
+          state === "confirmed")) meta.statusIdentity = true;
+    }
+    const alias = String(data.alias || "").trim();
+    if (alias) {
+      if (meta.reportedAlias && meta.reportedAlias !== alias) meta.identityConflict = true;
+      meta.reportedAlias = alias;
+    }
+
     if (!knownStatus) {
       // 未知/缺失/0 状态只允许短暂等待协议端恢复；正常 confirming(12) 是已知码，
       // 不受此超时影响。超时转 error 并带原始码，避免前端无限轮询死等。
       meta.unknownStatusSince ??= now;
-      if (now - meta.unknownStatusSince > this.unknownQrStatusTimeoutMs) {
-        const claimed = await this.claimAccount(meta, data);
-        this.sessions.delete(sessionId);
+      if (now - meta.unknownStatusSince >= this.unknownQrStatusTimeoutMs) {
+        const claimed = await this.claimAccount(meta);
+        this.discardQrSession(sessionId);
         return claimed ?? {
           state: "error",
           message:
@@ -816,7 +950,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     } else {
       meta.unknownStatusSince = undefined;
     }
-    if (knownStatus && (state === "scanned" || state === "confirming")) {
+    if (!meta.statusFailed && knownStatus && (state === "scanned" || state === "confirming" || state === "captcha_required" || state === "lan_verify")) {
       meta.sawScannedOrConfirming = true;
       if (state === "confirming") meta.sawConfirming = true;
     }
@@ -824,48 +958,68 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     let accountOnline: boolean | undefined;
     let fallbackMsg: string | undefined;
 
-    const reportedWxid = String(data.wxid || data.w || "").trim();
-    if (meta.wxidHint && reportedWxid && reportedWxid !== meta.wxidHint &&
+    if (meta.identityConflict &&
         (rawNum === 17 || state === "confirmed" || state === "already_online")) {
-      this.sessions.delete(sessionId);
+      this.discardQrSession(sessionId);
       return { state, targetMismatch: true, message: "账号与登录目标不匹配，请重新扫码" };
     }
 
-    if (rawNum === 17) {
-      const resolved = await this.resolveProtocolAccount(meta, data);
+    if (rawNum === 17 && meta.statusFailed) {
+      this.discardQrSession(sessionId);
+      return { state: "error", message: "协议端未能确认账号，请重新扫码" };
+    }
+    if (rawNum === 17 || state === "confirmed" || state === "already_online") {
+      const resolved = await this.resolveProtocolAccount(meta, data, { confirmed: rawNum !== 17 });
+      if (resolved.mismatch) {
+        this.discardQrSession(sessionId);
+        return { state: "error", targetMismatch: true, message: "账号与登录目标不匹配，请重新扫码" };
+      }
       account = resolved.account;
       accountOnline = resolved.online;
-      if (!account?.wxid && meta.wxidHint) {
+    }
+    if (rawNum === 17) {
+      if (!account?.wxid && meta.wxidHint && meta.statusWxid) {
         // 协议端说账号已存在但列表里解析不到（别名未绑定等），
         // 仍可用明确的目标账号定向重登，而不是报错让用户手动重试。
         account = { wxid: meta.wxidHint, nickname: meta.wxidHint, head: "" };
         accountOnline = false;
       }
-      if (account?.wxid && resolved.online && !meta.forceFreshQr) {
+      const changed = account && meta.baselineOnlineWxids && !meta.baselineOnlineWxids.includes(account.wxid);
+      if (account?.wxid && accountOnline &&
+          (!meta.forceFreshQr || (changed && meta.sawScannedOrConfirming))) {
         state = "already_online";
         fallbackMsg = "该微信号已在协议端在线，已自动接入本地账号列表";
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
       } else if (account?.wxid && (meta.restartCount ?? 0) >= MAX_QR_RESTARTS_ON_STATUS_17) {
         // 状态 17 反复出现说明定向重登没有被协议端接受（如别名未绑定），
         // 继续请求登录接口只会触发 1104 频控。封顶后转 error 让用户从账号列表重试。
         state = "error";
         fallbackMsg =
           "该微信号已在协议端存在，但多次定向重登未被接受，请从账号列表点击重新登录";
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
       } else if (account?.wxid) {
         try {
-          const restarted = await this.startQrLogin(account.wxid, meta.deviceName);
+          if (this.sessions.get(sessionId) !== meta) return { state: "expired" };
+          const restarted = await this.startQrLoginInner(account.wxid, meta.deviceName, {
+            forceFreshQr: meta.forceFreshQr,
+          }, meta);
           const nextMeta = this.sessions.get(restarted.sessionId);
           if (restarted.sessionId !== sessionId) {
             this.sessions.delete(restarted.sessionId);
           }
-          if (restarted.state === "already_online") {
-            this.sessions.delete(sessionId);
+          if (this.sessions.get(sessionId) !== meta) return { state: "expired" };
+          if (restarted.state === "already_online" || restarted.state === "confirmed") {
+            const verified = await this.freshList();
+            if (!validAccountList(verified) ||
+                !verified.users.some((u) => u.wxid === account?.wxid && Number(u.status) === 1)) {
+              throw new BridgeClientError("账号尚未上线");
+            }
+            this.discardQrSession(sessionId);
           } else if (nextMeta) {
             // 保留原会话的绝对创建时间与重启计数，避免每次重启都重置寿命/上限。
             nextMeta.createdAt = meta.createdAt ?? meta.updatedAt;
             nextMeta.restartCount = (meta.restartCount ?? 0) + 1;
-            nextMeta.lastRawStatus = meta.lastRawStatus;
+            this.discardQrSession(sessionId);
             this.sessions.set(sessionId, nextMeta);
           }
           return {
@@ -873,7 +1027,7 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
             qrData: restarted.qrData || undefined,
             expiresAt: restarted.expiresAt,
             account,
-            accountOnline: restarted.state === "already_online",
+            accountOnline: restarted.state === "already_online" || restarted.state === "confirmed",
             message:
               restarted.state === "scanned"
                 ? "已在协议端关联该账号，请在手机微信点击确认登录"
@@ -883,52 +1037,70 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
           };
         } catch (err) {
           state = "error";
-          appLogStore.warn("app", "协议定向重登失败", err instanceof Error ? err.message : undefined);
+          appLogStore.warn("app", "协议定向重登失败", err instanceof Error ? loginDiagnostics({ err: err.message }) : undefined);
           fallbackMsg = "已在本地同步该账号，请从账号列表点击重新登录";
-          this.sessions.delete(sessionId);
+          this.discardQrSession(sessionId);
         }
       } else {
         state = "error";
         fallbackMsg = "该微信号已在协议端存在，请从账号列表中点击重新登录";
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
       }
     } else if (rawNum === 14 || rawNum === 13) {
-      const claimed = await this.claimAccount(meta, data);
+      if (meta.sawScannedOrConfirming || meta.sawReadyBeforeCancel) meta.cancelledGraceSince ??= now;
+      const claimed = await this.claimAccount(meta);
       if (claimed) {
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
         return claimed;
       }
-      if (meta.sawScannedOrConfirming || meta.sawReadyBeforeCancel) {
-        meta.cancelledGraceSince ??= now;
-        // 已点确认给足宽限等同步；仅扫码未确认（可能真取消）只给短宽限
-        const graceMs = meta.sawConfirming || meta.sawReadyBeforeCancel
-          ? this.qrCancelledGraceMs
-          : Math.min(this.qrCancelledGraceMs, 15_000);
-        if (now - meta.cancelledGraceSince < graceMs) {
+      if (meta.cancelledGraceSince != null) {
+        if (Date.now() - meta.cancelledGraceSince < this.graceMs(meta)) {
           state = "confirming";
           fallbackMsg = "正在确认登录结果，等待协议端同步账号...";
         } else {
           state = rawNum === 14 ? "cancelled" : "timeout";
-          this.sessions.delete(sessionId);
+          this.discardQrSession(sessionId);
         }
       } else {
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
       }
     } else if (rawNum === 15) {
+      this.discardQrSession(sessionId);
       fallbackMsg = "请使用匹配的微信账号扫码登录";
     } else if (rawNum === 18) {
+      this.discardQrSession(sessionId);
       fallbackMsg = "当前微信客户端版本过低，请升级手机微信后重试";
     } else if (state === "confirmed" || state === "already_online") {
-      const resolved = await this.resolveProtocolAccount(meta, data, { retryOnEmpty: true });
-      account = resolved.account;
-      accountOnline = resolved.online;
       if (account?.wxid) {
         this.invalidateList();
-        this.sessions.delete(sessionId);
+        this.discardQrSession(sessionId);
       }
     }
 
-    meta.lastState = state;
+    // 投屏端点可能很慢。后台探测，下一轮读取结果，不阻塞主状态请求。
+    // capture/status 没有 cid。会话重叠时只信任各自 status 明示的 16。
+    if (!meta.concurrentLogin && state === "confirming" && (rawNum === -1 || rawNum === 12)) {
+      if (!meta.capturePending && now >= (meta.captureCheckAt ?? 0)) {
+        meta.capturePending = true;
+        meta.captureCheckAt = now + 10_000;
+        void this.getCaptchaStatus().then((capture) => {
+          if (this.sessions.get(sessionId) !== meta || meta.concurrentLogin) return;
+          if (capture.available) {
+            if (capture.running && !meta.captureRunning) {
+              appLogStore.info("app", `扫码登录需安全验证 cid=${loginLogId(meta.cid)} capture_running=true`);
+            }
+            meta.captureRunning = capture.running;
+          }
+        }).catch(() => undefined).finally(() => { meta.capturePending = false; });
+      }
+      if (meta.captureRunning) {
+        state = "captcha_required";
+        fallbackMsg = "请在下方实时投屏画面中完成安全验证";
+      }
+    } else {
+      meta.captureRunning = state === "captcha_required";
+    }
+    meta.lastState = (state === "confirmed" || state === "already_online") && !account ? "confirming" : state;
 
     const rawMsg =
       (data.err && String(data.err).trim()) ||
@@ -940,10 +1112,13 @@ export class DirectProtocolDriver implements WeChatTransportDriver {
     return {
       state,
       qrData: data.qr ? String(data.qr) : undefined,
-      expiresAt: data.qr_expired ? Date.now() + Number(data.qr_expired) * 1000 : undefined,
-      message: state === "confirming" && meta.cancelledGraceSince !== undefined ? fallbackMsg : rawMsg,
+      expiresAt: data.qr_expired ? Date.now() + qrLifetime(data.qr_expired) : undefined,
+      message: state === "confirming" || state === "cancelled" || (state === "captcha_required" && fallbackMsg)
+        ? fallbackMsg : rawMsg,
       accountOnline,
       account,
+      awaitingIdentity: state === "confirmed" && !account,
+      verifiedScan: state === "confirmed" && Boolean(meta.statusIdentity && meta.sawScannedOrConfirming),
     };
   }
 

@@ -714,6 +714,56 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
     }
   });
 
+  it("routes captcha stop by local session and only accepts legacy numeric ids without local logins", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/wx/list") return Response.json({ code: 1, users: [] });
+      if (url.pathname === "/api/wx/login") {
+        return Response.json({ code: 1, cid: "7722", status: 3, qr: "QR" });
+      }
+      calls.push(url.pathname + url.search);
+      return Response.json({ code: 1 });
+    });
+    const cfg = { ...makeConfig(makeTempDir("amicite-captcha-stop-")), protocolUrl: "http://protocol.test" };
+    const store = SqliteStore.open(cfg.dataDir);
+    const driver = new DirectProtocolDriver(cfg.protocolUrl);
+    const app = await buildServer(cfg, store, { enableAccessLog: false, transportDriver: driver });
+    const stop = async (sessionId: string) => {
+      const res = await app.inject({
+        method: "POST", url: "/api/wx/captcha/stop", payload: { session_id: sessionId },
+      });
+      assert.equal(res.json().code, API_CODE.OK);
+    };
+    try {
+      await stop("unknown");
+      await stop("proto_unknown");
+      await stop("proto_8899&cid=7722");
+      await stop(`proto_${crypto.randomUUID()}`);
+      assert.deepEqual(calls, []);
+
+      await stop("proto_8899");
+      assert.deepEqual(calls, ["/api/capture/stop", "/api/wx/swipvalid_err?cid=8899"]);
+      calls.length = 0;
+
+      const { sessionId } = await driver.startQrLogin("wxid_alice");
+      assert.notEqual(sessionId, "proto_7722");
+      await stop("proto_7722");
+      await stop("proto_8899");
+      assert.deepEqual(calls, []);
+
+      await stop(sessionId);
+      assert.deepEqual(calls, ["/api/capture/stop", "/api/wx/swipvalid_err?cid=7722"]);
+      calls.length = 0;
+      driver.discardQrSession(sessionId);
+      await stop(sessionId);
+      assert.deepEqual(calls, []);
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
   it("proxies captcha screencast status, stop controls, and WebSocket upgrade tunnel", async () => {
     let stopCalled = false;
     let swipErrCid = "";

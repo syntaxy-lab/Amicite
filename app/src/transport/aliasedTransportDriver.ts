@@ -95,6 +95,8 @@ export function createAliasedTransportDriver(
     },
     isConfigured: () => inner.isConfigured(),
     isAvailable: (timeoutMs) => inner.isAvailable(timeoutMs),
+    hasQrSession: inner.hasQrSession ? (id) => inner.hasQrSession!(id) : undefined,
+    discardQrSession: inner.discardQrSession ? (id) => inner.discardQrSession!(id) : undefined,
     hasActiveQrLogin: inner.hasActiveQrLogin
       ? () => inner.hasActiveQrLogin!()
       : undefined,

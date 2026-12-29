@@ -290,3 +290,99 @@ for (const action of ["logout", "delete"]) {
     assert.equal(f.store.getUser("late"), undefined);
   });
 }
+
+it("无直接扫码证据的 confirmed 不得清除删除标志，旧二维码不能跨重启复用", async (t) => {
+  let id = 0;
+  let live = true;
+  const f = fixture(t, {
+    hasQrSession: () => live,
+    startQrLogin: async () => ({
+      state: "qr_ready", sessionId: String(++id), qrData: "QR", expiresAt: Date.now() + 120000,
+    }),
+    pollQrLogin: async () => ({ state: "confirmed", account: account("gone"), accountOnline: true }),
+  });
+  const manager = f.manager();
+  manager.markAccountDeleted("gone");
+  const first = await manager.startQrLogin();
+  assert.equal((await manager.startQrLogin(undefined, undefined, { force: true })).sessionId, first.sessionId);
+  live = false;
+  const second = await manager.startQrLogin();
+  assert.notEqual(first.sessionId, second.sessionId);
+  await assert.rejects(manager.pollQrLogin(first.sessionId), LoginSessionMissingError);
+  assert.equal((await manager.pollQrLogin(second.sessionId)).state, "error");
+  assert.equal(f.store.getKV("deleted_account:gone"), "1");
+  assert.equal(f.store.getUser("gone"), undefined);
+});
+
+it("离线重登请求 fresh，二维码剩余时间不滑动，过期及超时终态不可复活", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let id = 0;
+  let polls = 0;
+  const f = fixture(t, {
+    hasQrSession: () => true,
+    startQrLogin: async (_hint, _name, opts) => {
+      assert.equal(opts?.forceFreshQr, true);
+      return { state: "qr_ready", sessionId: String(++id), qrData: "QR", expiresAt: now + 12000 };
+    },
+    pollQrLogin: async () => ({
+      state: ++polls === 1 ? "qr_ready" : "timeout", expiresAt: now + 12000,
+    }),
+  });
+  f.store.upsertAccountProfile(account("offline", 0));
+  const manager = f.manager();
+  const first = await manager.startQrLogin("offline");
+  now += 6000;
+  await manager.pollQrLogin(first.sessionId);
+  now += 6000;
+  for (let i = 0; i < 2; i++) assert.equal((await manager.pollQrLogin(first.sessionId)).state, "expired");
+  const second = await manager.startQrLogin("offline");
+  for (let i = 0; i < 2; i++) assert.equal((await manager.pollQrLogin(second.sessionId)).state, "timeout");
+  assert.equal(polls, 2);
+});
+
+it("切换目标不能借用在途 poll，确认中重开复用同一会话，强刷后迟到结果不落库", async (t) => {
+  let id = 0;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const gate = Promise.withResolvers<void>();
+  const f = fixture(t, {
+    hasQrSession: () => true,
+    startQrLogin: async () => ({
+      state: "confirming", sessionId: String(++id), qrData: "", expiresAt: now + 120000,
+    }),
+    pollQrLogin: async () => {
+      await gate.promise;
+      return { state: "confirmed", account: account("a"), accountOnline: true };
+    },
+  });
+  const manager = f.manager();
+  const a = await manager.startQrLogin("a");
+  const pending = manager.pollQrLogin(a.sessionId, "a");
+  await assert.rejects(manager.pollQrLogin(a.sessionId, "b"), LoginSessionMissingError);
+  assert.equal((await manager.startQrLogin("a")).sessionId, a.sessionId);
+  now += 31000;
+  assert.notEqual((await manager.startQrLogin("a", undefined, { force: true })).sessionId, a.sessionId);
+  gate.resolve();
+  await assert.rejects(pending, LoginSessionMissingError);
+  assert.equal(f.store.getUser("a"), undefined);
+});
+
+it("匿名扫码转成 17 定向重登后，新接入请求不复用该账号的定向二维码", async (t) => {
+  let id = 0;
+  const f = fixture(t, {
+    hasQrSession: () => true,
+    startQrLogin: async () => ({
+      state: "qr_ready", sessionId: String(++id), qrData: "generic", expiresAt: Date.now() + 120000,
+    }),
+    pollQrLogin: async () => ({
+      state: "qr_ready", qrData: "personal", account: account("only-a", 0), accountOnline: false,
+    }),
+  });
+  const manager = f.manager();
+  const a = await manager.startQrLogin();
+  assert.equal((await manager.pollQrLogin(a.sessionId)).qrData, "personal");
+  const b = await manager.startQrLogin();
+  assert.notEqual(b.sessionId, a.sessionId);
+  assert.equal(b.qrData, "generic");
+});
