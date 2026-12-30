@@ -285,15 +285,24 @@ export async function buildServer(
   const sseClients = new Set<{ close: () => void }>();
   const wsSockets = new Set<import("node:stream").Duplex>();
   let remoteWatcherTimer: ReturnType<typeof setTimeout> | null = null;
+  const hasCustomWatcherInterval = options.remoteWatcherIntervalMs !== undefined;
   const watcherIntervalMs = options.remoteWatcherIntervalMs ?? 2500;
+  const idleWatcherIntervalMs = hasCustomWatcherInterval ? watcherIntervalMs : 12_000;
   if (
     driver.isConfigured() &&
     typeof driver.listRemoteAccounts === "function" &&
     watcherIntervalMs > 0
   ) {
-    // 自适应调度：同步完成后再排下一次，间隔至少与本次耗时相当（封顶 30s）。
-    // 慢 NAS 上 list 要 3-6s，固定 2.5s 间隔会让网关被 list 占满、与登录/status 抢资源；
-    // 扫码登录进行中直接让行，登录认领路径自会同步账号。
+    // 自适应调度：备份/回传活跃期或新登录 30s 窗口内保持 2.5s 快速采样，常态空闲期降频至 12s；
+    // 扫码登录或后台异步删号/登出进行中直接让行，彻底消除与协议网关内部锁的争用。
+    const computeNextInterval = (elapsedMs: number): number => {
+      const isBusy =
+        backupCoordinator.getActiveBackupProtectionState().busy ||
+        restoreCoordinator.hasActiveRestore() ||
+        sessionManager.isInFastWatchWindow();
+      const baseMs = isBusy ? watcherIntervalMs : idleWatcherIntervalMs;
+      return Math.min(30_000, Math.max(baseMs, elapsedMs));
+    };
     const scheduleWatcher = (delayMs: number) => {
       if (isShuttingDown) return;
       remoteWatcherTimer = setTimeout(() => {
@@ -303,8 +312,8 @@ export async function buildServer(
     };
     const runWatcher = async (): Promise<void> => {
       if (isShuttingDown) return;
-      if (driver.hasActiveQrLogin?.()) {
-        scheduleWatcher(Math.max(watcherIntervalMs, 5000));
+      if (driver.hasActiveQrLogin?.() || sessionManager.hasPendingRemoteMutations()) {
+        scheduleWatcher(Math.max(watcherIntervalMs, 4000));
         return;
       }
       const startedAt = Date.now();
@@ -312,7 +321,7 @@ export async function buildServer(
         .syncAccountsWithDriver({ blocking: true, respectRecentDisconnect: true })
         .catch(() => undefined);
       const elapsed = Date.now() - startedAt;
-      scheduleWatcher(Math.min(30_000, Math.max(watcherIntervalMs, elapsed)));
+      scheduleWatcher(computeNextInterval(elapsed));
     };
     scheduleWatcher(watcherIntervalMs);
   }
@@ -360,10 +369,10 @@ export async function buildServer(
 
   if (cfg.localMediaDir) {
     setImmediate(() => {
-      if (isShuttingDown) return;
+      if (isShuttingDown || backupCoordinator.getActiveBackupProtectionState().busy) return;
       try {
         for (const u of store.listUsers()) {
-          if (isShuttingDown) break;
+          if (isShuttingDown || backupCoordinator.getActiveBackupProtectionState().busy) break;
           const accDb = store.findAccountDb(u.wxid);
           if (!accDb) continue;
           const healed = backfillMissingEmojiUrlsFromSharedXb({
@@ -407,6 +416,7 @@ export async function buildServer(
     sessionManager,
     backupCoordinator,
     restoreCoordinator,
+    hasActiveUiClients: () => sseClients.size > 0,
     onRestartRequested: options.onRestartRequested,
     toLocalAccountDto: (u, req) =>
       buildLocalAccountDto(

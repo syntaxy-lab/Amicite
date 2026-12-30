@@ -6,7 +6,9 @@ import {
   ChevronDown,
   Copy,
   Database,
+  HelpCircle,
   History,
+  KeyRound,
   Loader2,
   MessageSquareText,
   RefreshCw,
@@ -16,6 +18,7 @@ import {
   Smartphone,
   Square,
   UploadCloud,
+  Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { SegmentedBackupProgress } from "@/components/SegmentedBackupProgress";
@@ -76,6 +79,11 @@ const INITIAL_PHONE_STEPS = [
   "传输完成后，系统将自动基于本地历史水印完成增量去重入库与全文索引。",
 ];
 
+const XWECHAT_INCREMENTAL_STEPS = [
+  "点击下方「立即触发增量备份」，协议引擎将直接扫描容器内 Linux 微信的 SQLCipher 4 分片库与实时 WAL 日志帧，按会话水位线秒级增量去重入库。",
+  "若当前登录的是微信 4.1.13+（零驻留密钥保护模式），首次同步前可展开下方「配置数据库解密密钥」填入 64 位十六进制密钥，验证通过后将自动持久化，后续无需重复输入。",
+];
+
 function buildIncrementalPhoneSteps(recommendedStartDate?: string): string[] {
   const dateTip = recommendedStartDate
     ? `在「选择聊天记录」界面点开底部「选择时间」，起始日期仅需选择「${recommendedStartDate} 至今」（或只勾选有更新的会话），即可避免每次全量导出历史记录。`
@@ -125,6 +133,11 @@ export function SelectiveBackupDialog({
   const [onlyPendingSessions, setOnlyPendingSessions] = useState(true);
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
 
+  const [keyConfigOpen, setKeyConfigOpen] = useState(false);
+  const [dbKeyHex, setDbKeyHex] = useState("");
+  const [savingDbKey, setSavingDbKey] = useState(false);
+  const [lanHelpOpen, setLanHelpOpen] = useState(false);
+
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [dateStart, setDateStart] = useState("");
@@ -141,17 +154,41 @@ export function SelectiveBackupDialog({
       const list = stRes.sessions ?? [];
       setSessions(list);
       setHistory(stRes.history ?? []);
-      setAnchor(stRes.incremental_anchor ?? null);
+      setAnchor(
+        stRes.incremental_anchor
+          ? {
+              ...stRes.incremental_anchor,
+              ...(stRes.transfer_mode && !stRes.incremental_anchor.transfer_mode
+                ? { transfer_mode: stRes.transfer_mode }
+                : {}),
+            }
+          : stRes.transfer_mode
+          ? {
+              latest_msg_time: 0,
+              last_backup_time: 0,
+              recommended_since_time: 0,
+              archived_sessions: 0,
+              archived_messages: 0,
+              transfer_mode: stRes.transfer_mode,
+              protocol_has_checkpoint: stRes.transfer_mode.startsWith("xwechat"),
+            }
+          : null
+      );
 
       const pendingIds = list.filter(isSessionPendingSync).map((s) => s.wxid);
       setSelectedSessionIds(new Set(pendingIds));
       setOnlyPendingSessions(pendingIds.length > 0);
 
       if (stRes.status === TASK_STATUS.RUNNING) {
+        const isXWeChat = Boolean(
+          (stRes.transfer_mode || stRes.incremental_anchor?.transfer_mode || "").startsWith(
+            "xwechat"
+          )
+        );
         setProgress({
           wxid: account.wxid,
           status: stRes.status,
-          stage: stRes.stage || "waiting_phone",
+          stage: stRes.stage || (isXWeChat ? "fetching" : "waiting_phone"),
           remote_phase: stRes.remote_phase,
           proc: stRes.proc ?? stRes.backup_proc ?? 0,
           stage_fetch_proc: stRes.stage_fetch_proc ?? 0,
@@ -182,6 +219,9 @@ export function SelectiveBackupDialog({
   useEffect(() => {
     if (!open || !account) return;
     setSessionFilterOpen(false);
+    setKeyConfigOpen(false);
+    setLanHelpOpen(false);
+    setDbKeyHex("");
     setAdvancedOpen(false);
     setHistoryOpen(false);
     setSessionSearch("");
@@ -205,7 +245,7 @@ export function SelectiveBackupDialog({
       stage_parse_proc: account.stage_parse_proc,
       stage_sync_proc: account.stage_sync_proc ?? 0,
       stage_index_proc: account.stage_index_proc ?? 0,
-      msg: account.backup_msg || "正在同步手机端聊天记录...",
+      msg: account.backup_msg || "正在同步聊天记录...",
       session_count: account.backup_sessions_count ?? 0,
       sessions_done: 0,
       message_count: account.backup_messages_count ?? 0,
@@ -311,6 +351,7 @@ export function SelectiveBackupDialog({
   if (!account) return null;
 
   const isOnline = isAccountOnline(account);
+  const isXWeChatMode = Boolean(anchor?.transfer_mode?.startsWith("xwechat"));
   const archivedSessions = anchor?.archived_sessions ?? account.backup_sessions_count ?? 0;
   const archivedMessages = anchor?.archived_messages ?? account.backup_messages_count ?? 0;
   const hasExistingArchive = archivedMessages > 0 || archivedSessions > 0;
@@ -320,6 +361,7 @@ export function SelectiveBackupDialog({
   const isPushOnlyProtocol =
     anchor?.transfer_mode === "v3.5" || anchor?.transfer_mode === "migration";
   const missingProtocolCheckpoint =
+    !isXWeChatMode &&
     hasExistingArchive &&
     (isPushOnlyProtocol || anchor?.protocol_has_checkpoint === false);
   const phoneSteps = hasExistingArchive
@@ -355,6 +397,32 @@ export function SelectiveBackupDialog({
       toast.error(err instanceof Error ? err.message : "发起备份失败");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSaveDbKey = async () => {
+    const cleaned = dbKeyHex.trim().replace(/^0x/i, "").replace(/\s+/g, "");
+    if (!/^[0-9a-fA-F]{64}$/.test(cleaned)) {
+      toast.error("请输入合法的 64 位十六进制密钥（32 字节 Passphrase 或 Raw Key）");
+      return;
+    }
+    setSavingDbKey(true);
+    try {
+      const res = await api.setAccountDbKey({
+        w: account.wxid,
+        passphrase: cleaned,
+        rawKey: cleaned,
+      });
+      toast.success(
+        `密钥校验通过并已持久化绑定（成功解锁 ${res.verified_dbs ?? 0} 个数据库分片）`
+      );
+      setDbKeyHex("");
+      setKeyConfigOpen(false);
+      await loadSessionsAndStatus();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "数据库密钥校验未通过");
+    } finally {
+      setSavingDbKey(false);
     }
   };
 
@@ -403,10 +471,12 @@ export function SelectiveBackupDialog({
             </DialogTitle>
             <DialogDescription>
               {isOnline
-                ? hasExistingArchive
+                ? isXWeChatMode
+                  ? "支持一键触发容器内微信 4.x 数据库与实时 WAL 日志增量扫描，按本地水印自动去重入库。"
+                  : hasExistingArchive
                   ? "支持基于本地水印自动增量去重；在手机微信选「选择时间」仅传新增日期，无需每次全量导出。"
                   : "首次备份后将建立增量水位线，后续只需在手机微信选择新增时段或会话即可增量入库。"
-                : "账号当前处于离线状态，可执行本地归档一致性核验，或扫码重登后从手机增量同步新消息。"}
+                : "账号当前处于离线状态，可执行本地归档一致性核验，或扫码重登后增量同步新消息。"}
             </DialogDescription>
           </DialogHeader>
 
@@ -417,17 +487,19 @@ export function SelectiveBackupDialog({
                   <Smartphone className="size-4" />
                   <AlertTitle>等待手机端发起传输</AlertTitle>
                   <AlertDescription className="text-xs leading-relaxed">
-                    请打开手机微信「我 → 设置 → 聊天 → 聊天记录迁移与备份 → 备份到电脑」，
-                    {recommendedStartDate ? (
-                      <>
-                        选择需要同步的会话并点击底部 <strong>「选择时间」</strong>（建议从{" "}
-                        <strong>{recommendedStartDate}</strong> 至今）开始传输。
-                      </>
-                    ) : (
-                      <>
-                        选择 <strong>「选择聊天备份」</strong> 或 <strong>「全部备份」</strong> 并确认。
-                      </>
-                    )}
+                    <p>
+                      请打开手机微信「我 → 设置 → 聊天 → 聊天记录迁移与备份 → 备份到电脑」，
+                      {recommendedStartDate ? (
+                        <>
+                          选择需要同步的会话并点击底部 <strong>「选择时间」</strong>（建议从{" "}
+                          <strong>{recommendedStartDate}</strong> 至今）开始传输。
+                        </>
+                      ) : (
+                        <>
+                          选择 <strong>「选择聊天备份」</strong> 或 <strong>「全部备份」</strong> 并确认。
+                        </>
+                      )}
+                    </p>
                   </AlertDescription>
                 </Alert>
               )}
@@ -445,12 +517,14 @@ export function SelectiveBackupDialog({
               <div className="rounded-xl border bg-muted/25 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold truncate">{progress.msg}</p>
+                    <p className="text-sm font-semibold leading-snug break-words">{progress.msg}</p>
                     <p className="text-xs text-muted-foreground mt-0.5 tabular-nums">
                       {progress.stage === "waiting_phone"
                         ? "保持手机与电脑处于同一局域网，手机确认后将自动开始接收"
                         : progress.stage === "fetching"
-                        ? progress.session_count > 0
+                        ? isXWeChatMode
+                          ? "正在扫描容器内微信数据库与实时 WAL 增量帧，完成后将自动去重写入本地库"
+                          : progress.session_count > 0
                           ? `正在接收/解析手机迁移数据（${progress.sessions_done}/${progress.session_count}），完成后将自动写入本地库`
                           : "正在接收并解析手机端迁移数据，完成后将自动写入本地库"
                         : `已处理 ${progress.sessions_done}/${progress.session_count} 会话 · 累计 ${progress.message_count.toLocaleString()} 条消息${
@@ -477,7 +551,23 @@ export function SelectiveBackupDialog({
               {progress.status === TASK_STATUS.ERROR && (
                 <Alert variant="destructive">
                   <AlertTitle>备份未完成</AlertTitle>
-                  <AlertDescription className="text-xs">{progress.msg}</AlertDescription>
+                  <AlertDescription className="space-y-2 text-xs leading-relaxed">
+                    <p>{progress.msg}</p>
+                    {isXWeChatMode && /加密数据库|解密密钥/.test(progress.msg) && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          setProgress(null);
+                          setKeyConfigOpen(true);
+                        }}
+                      >
+                        <KeyRound className="size-3" />
+                        返回配置 64 位解密密钥
+                      </Button>
+                    )}
+                  </AlertDescription>
                 </Alert>
               )}
               {progress.status === TASK_STATUS.CANCELLED && (
@@ -542,7 +632,7 @@ export function SelectiveBackupDialog({
                           <p className="text-xs font-medium text-foreground truncate">
                             最新已归档时间：{formatUnixTime(recommendedSinceTime)}
                           </p>
-                          {recommendedStartDate && (
+                          {recommendedStartDate && !isXWeChatMode && (
                             <p className="text-[11px] text-muted-foreground">
                               手机端「选择时间」起始日期建议选{" "}
                               <strong className="text-foreground tabular-nums">
@@ -604,32 +694,51 @@ export function SelectiveBackupDialog({
                 )}
 
                 {isOnline ? (
-                  <Alert variant="info">
-                    <Smartphone className="size-4" />
-                    <AlertTitle>
-                      {hasExistingArchive
-                        ? "手机微信增量导出指引（免全量重复传输）"
-                        : "请在手机微信选择「聊天备份」或「全部备份」"}
-                    </AlertTitle>
-                    <AlertDescription className="mt-2 space-y-2 text-xs">
-                      <ol className="space-y-2">
-                        {phoneSteps.map((step, idx) => (
-                          <li key={step} className="flex items-start gap-2.5">
-                            <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary tabular-nums">
-                              {idx + 1}
-                            </span>
-                            <span className="leading-relaxed text-foreground/90">{step}</span>
-                          </li>
-                        ))}
-                      </ol>
-                    </AlertDescription>
-                  </Alert>
+                  isXWeChatMode ? (
+                    <Alert variant="info">
+                      <Zap className="size-4" />
+                      <AlertTitle>一键触发容器内微信增量同步（含实时 WAL 日志）</AlertTitle>
+                      <AlertDescription className="mt-2 space-y-2 text-xs">
+                        <ol className="space-y-2">
+                          {XWECHAT_INCREMENTAL_STEPS.map((step, idx) => (
+                            <li key={step} className="flex items-start gap-2.5">
+                              <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary tabular-nums">
+                                {idx + 1}
+                              </span>
+                              <span className="leading-relaxed text-foreground/90">{step}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      </AlertDescription>
+                    </Alert>
+                  ) : (
+                    <Alert variant="info">
+                      <Smartphone className="size-4" />
+                      <AlertTitle>
+                        {hasExistingArchive
+                          ? "手机微信增量导出指引（免全量重复传输）"
+                          : "请在手机微信选择「聊天备份」或「全部备份」"}
+                      </AlertTitle>
+                      <AlertDescription className="mt-2 space-y-2 text-xs">
+                        <ol className="space-y-2">
+                          {phoneSteps.map((step, idx) => (
+                            <li key={step} className="flex items-start gap-2.5">
+                              <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary tabular-nums">
+                                {idx + 1}
+                              </span>
+                              <span className="leading-relaxed text-foreground/90">{step}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      </AlertDescription>
+                    </Alert>
+                  )
                 ) : (
                   <Alert>
                     <Database className="size-4" />
                     <AlertTitle>当前处于离线浏览模式</AlertTitle>
                     <AlertDescription className="text-xs">
-                      如需同步手机微信中的新消息，请先在首页点击「扫码重登」；当前可直接执行本地存档核验与索引优化。
+                      如需同步新消息，请先在首页点击「扫码重登」；当前可直接执行本地存档核验与索引优化。
                     </AlertDescription>
                   </Alert>
                 )}
@@ -794,6 +903,98 @@ export function SelectiveBackupDialog({
                       </Collapsible>
                     </AlertDescription>
                   </Alert>
+                )}
+
+                {isOnline && isXWeChatMode && (
+                  <Collapsible open={keyConfigOpen} onOpenChange={setKeyConfigOpen}>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 px-2 text-xs text-muted-foreground"
+                      >
+                        <KeyRound className="size-3.5" />
+                        配置数据库解密密钥（微信 4.1+ 加密库解锁）
+                        <ChevronDown
+                          className={`size-3.5 transition-transform ${
+                            keyConfigOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2">
+                      <div className="rounded-xl border bg-muted/20 p-3 space-y-2.5 text-xs">
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          微信 4.1.13+ 采用零驻留密钥保护机制（进程空闲堆内存中不常驻明文密钥）。填入该账号的{" "}
+                          <span className="font-mono text-foreground">64 位十六进制密钥</span>
+                          （支持账号级 Passphrase 自动派生全部分片库密钥，或单库 Raw Key），引擎将执行{" "}
+                          <span className="font-mono text-foreground">SQLCipher 4 HMAC-SHA512</span>{" "}
+                          第 1 页完整性校验并持久化保存至本地密钥库。
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            value={dbKeyHex}
+                            onChange={(e) => setDbKeyHex(e.target.value)}
+                            placeholder="粘贴 64 位十六进制 Passphrase 或 Raw Key..."
+                            className="h-8 font-mono text-xs flex-1"
+                            aria-label="数据库解密密钥"
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-8 shrink-0"
+                            disabled={savingDbKey || !dbKeyHex.trim()}
+                            onClick={() => void handleSaveDbKey()}
+                          >
+                            {savingDbKey && <Loader2 className="size-3.5 animate-spin" />}
+                            验证并绑定
+                          </Button>
+                        </div>
+                      </div>
+                    </CollapsibleContent>
+                  </Collapsible>
+                )}
+
+                {isOnline && (
+                  <Collapsible open={lanHelpOpen} onOpenChange={setLanHelpOpen}>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-7 px-2 text-xs text-muted-foreground"
+                      >
+                        <HelpCircle className="size-3.5" />
+                        手机「导出聊天记录」提示“暂无法连接另一台设备”？
+                        <ChevronDown
+                          className={`size-3.5 transition-transform ${
+                            lanHelpOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2">
+                      <div className="rounded-xl border bg-muted/20 p-3 space-y-2 text-[11px] text-muted-foreground leading-relaxed">
+                        <p>
+                          <strong className="text-foreground">原因说明：</strong>
+                          手机微信「导出聊天记录 / 备份到电脑」需要通过局域网直连桌面微信监听的 TCP{" "}
+                          <span className="font-mono text-foreground">8015</span> 端口（以及{" "}
+                          <span className="font-mono text-foreground">8011 / 9014 / 24011</span>{" "}
+                          辅助端口）。
+                        </p>
+                        <p>
+                          <strong className="text-foreground">1. Linux 服务器 / 飞牛 NAS 部署：</strong>
+                          使用官方 <span className="font-mono text-foreground">network_mode: host</span>{" "}
+                          启动容器，确保手机与 NAS 连接同一局域网 Wi-Fi、手机系统设置中已允许微信访问「本地网络」，即可直接连接导出。
+                        </p>
+                        <p>
+                          <strong className="text-foreground">2. macOS 本地 Docker Desktop 环境：</strong>
+                          macOS 版 Docker 运行在独立轻量虚拟机网桥（<span className="font-mono text-foreground">172.17.x.x</span>）内，容器内微信上报的是虚拟内网地址，Wi-Fi 局域网上的手机无法跨虚拟网桥回连。在 Mac 本地体验时，请直接使用本弹窗的「立即触发增量备份」同步容器内新消息，或通过首页「导入备份」导入历史备份包。
+                        </p>
+                      </div>
+                    </CollapsibleContent>
+                  </Collapsible>
                 )}
 
                 <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
@@ -992,7 +1193,9 @@ export function SelectiveBackupDialog({
                     <UploadCloud className="size-4" />
                   )}
                   {isOnline
-                    ? hasExistingArchive
+                    ? isXWeChatMode
+                      ? "立即触发增量备份"
+                      : hasExistingArchive
                       ? "开始等待手机增量备份"
                       : "开始等待手机备份"
                     : "开始本地归档核验"}

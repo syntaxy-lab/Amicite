@@ -76,6 +76,9 @@ export function useAppController() {
   );
   const lastSessionByWxidRef = useRef<Record<string, string | undefined>>({});
   const fetchReqSeqRef = useRef(0);
+  const inFlightNormalFetchRef = useRef<Promise<void> | null>(null);
+  const lastNormalFetchDoneAtRef = useRef(0);
+  const lastPrewarmAtByKeyRef = useRef<Record<string, number>>({});
   const [pwdDialog, setPwdDialog] = useState<PasswordDialogState>({
     open: false,
     account: null,
@@ -157,35 +160,58 @@ export function useAppController() {
 
   const fetchAccounts = useCallback(
     async (opts?: { silent?: boolean; forceRefresh?: boolean }) => {
+      const isForce = Boolean(opts?.forceRefresh);
+      if (!isForce && opts?.silent) {
+        if (inFlightNormalFetchRef.current) {
+          return inFlightNormalFetchRef.current;
+        }
+        if (Date.now() - lastNormalFetchDoneAtRef.current < 120) {
+          return;
+        }
+      }
       fetchReqSeqRef.current += 1;
       const reqSeq = fetchReqSeqRef.current;
       if (!opts?.silent) {
         setListLoading(true);
       }
-      try {
-        const res = await api.getWxList(opts?.forceRefresh);
-        if (reqSeq !== fetchReqSeqRef.current) {
-          return;
-        }
-        if (res.code === 1) {
-          const list = res.users ?? [];
-          setAccounts(list);
-          try {
-            localStorage.setItem(ACCOUNT_COUNT_STORAGE_KEY, String(list.length));
-          } catch {
-            // ignore storage failure
+      const run = (async () => {
+        try {
+          const res = await api.getWxList(isForce);
+          if (reqSeq !== fetchReqSeqRef.current) {
+            return;
           }
+          if (res.code === 1) {
+            const list = res.users ?? [];
+            setAccounts(list);
+            if (!isForce) {
+              lastNormalFetchDoneAtRef.current = Date.now();
+            }
+            try {
+              localStorage.setItem(ACCOUNT_COUNT_STORAGE_KEY, String(list.length));
+            } catch {
+              // ignore storage failure
+            }
+          }
+        } catch {
+          if (!opts?.silent && reqSeq === fetchReqSeqRef.current) {
+            toast.error("获取微信账号列表失败");
+          }
+        } finally {
+          if (!opts?.silent && reqSeq === fetchReqSeqRef.current) {
+            setListLoading(false);
+          }
+          setListReady(true);
         }
-      } catch {
-        if (!opts?.silent && reqSeq === fetchReqSeqRef.current) {
-          toast.error("获取微信账号列表失败");
-        }
-      } finally {
-        if (!opts?.silent && reqSeq === fetchReqSeqRef.current) {
-          setListLoading(false);
-        }
-        setListReady(true);
+      })();
+      if (!isForce) {
+        inFlightNormalFetchRef.current = run;
+        void run.finally(() => {
+          if (inFlightNormalFetchRef.current === run) {
+            inFlightNormalFetchRef.current = null;
+          }
+        });
       }
+      return run;
     },
     []
   );
@@ -199,6 +225,23 @@ export function useAppController() {
     setDeviceName,
     setChatRefreshSignal,
   });
+
+  const prewarmLogin = useCallback(
+    (wxid?: string) => {
+      const cleanWxid = wxid?.trim() || "";
+      const key = cleanWxid || "__new__";
+      const now = Date.now();
+      if (now - (lastPrewarmAtByKeyRef.current[key] ?? 0) < 15_000) {
+        return;
+      }
+      lastPrewarmAtByKeyRef.current[key] = now;
+      void api.prewarmQrLogin(cleanWxid || undefined, deviceName || undefined).catch(() => null);
+    },
+    [deviceName]
+  );
+
+  // 仅在用户主动点击“扫码登录 / 新增微信号”时才向协议层申请二维码，
+  // 禁止挂载或鼠标悬停时后台自动预热消耗微信二维码频控配额。
 
   const startNewAccountFlow = () => {
     setLoginTarget(null);
@@ -466,6 +509,7 @@ export function useAppController() {
     resolvedDeleteTarget,
     setDeleteTarget,
     fetchAccounts,
+    prewarmLogin,
     startNewAccountFlow,
     startReloginFlow,
     handleOpenChat,

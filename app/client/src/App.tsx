@@ -61,6 +61,7 @@ export function App() {
     resolvedDeleteTarget,
     setDeleteTarget,
     fetchAccounts,
+    prewarmLogin,
     startNewAccountFlow,
     startReloginFlow,
     handleOpenChat,
@@ -183,6 +184,7 @@ export function App() {
             listReady={listReady}
             deviceName={deviceName}
             onRefresh={() => fetchAccounts({ forceRefresh: true })}
+            onPrewarmLogin={prewarmLogin}
             onStartAddAccount={startNewAccountFlow}
             onStartBackup={handleRequestBackup}
             onStartRestore={handleRequestRestore}

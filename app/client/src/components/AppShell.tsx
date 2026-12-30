@@ -40,7 +40,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
-  SidebarRail,
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 import {
@@ -140,7 +139,7 @@ export function AppShell({
     <SidebarProvider
       defaultOpen
       disableMobileSheet
-      className="h-dvh min-h-0 overflow-hidden"
+      className="fixed inset-0 h-dvh w-full min-h-0 overflow-hidden overscroll-none"
     >
       <Sidebar variant="sidebar" collapsible="icon">
         <SidebarHeader className="h-14 shrink-0 justify-center border-b px-4 py-0 group-data-[collapsible=icon]:px-2">
@@ -251,12 +250,10 @@ export function AppShell({
             </SidebarGroup>
           )}
         </SidebarContent>
-
-        <SidebarRail />
       </Sidebar>
 
-      <SidebarInset className="h-dvh min-h-0 min-w-0 overflow-hidden">
-        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-4 sm:px-6 backdrop-blur-md">
+      <SidebarInset className="h-full max-h-dvh min-h-0 min-w-0 overflow-hidden overscroll-none">
+        <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background px-4 sm:px-6 select-none touch-none overscroll-none">
           <div className="flex items-center gap-2.5 min-w-0">
             <SidebarTrigger className="-ml-1.5 hidden md:inline-flex" />
             <Separator orientation="vertical" className="hidden h-4 md:block" />

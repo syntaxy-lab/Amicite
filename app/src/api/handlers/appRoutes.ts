@@ -13,6 +13,7 @@ import { SelfUpdateManager, type RegistryCredentials } from "../../update/selfUp
 import {
   extractAccountWxid,
   extractWxidFromBodyOrQuery,
+  expandUserTilde,
   isDisallowedStoragePathAsync,
   parseBoundedIntParam,
   readBodyObject,
@@ -230,7 +231,16 @@ export function createAppRoutes(
     },
 
     "/api/app/bootstrap": async (req, reply) => {
-      await sessionManager.syncAccountsWithDriver();
+      let syncTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        sessionManager.syncAccountsWithDriver().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          syncTimer = setTimeout(resolve, 150);
+          syncTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (syncTimer) clearTimeout(syncTimer);
+      });
       const users = store.listUsers().map((u) => toLocalAccountDto(u, req));
       const device = resolveDeviceNameInfo(cfg, () => store.getKV("device_name"));
       const hasAdmin = auth.hasAdminAccess(req);
@@ -242,6 +252,7 @@ export function createAppRoutes(
           store,
           mediaServer,
           activeUploadWxids,
+          backgroundFirstScan: true,
         }).catch(() => null);
       }
       return reply.send({
@@ -493,7 +504,7 @@ export function createAppRoutes(
         return reply.send({ code: API_CODE.OK, msg: "ok", path: "/", folds, roots });
       }
 
-      const target = path.resolve(rawTarget || cfg.dataDir);
+      const target = path.resolve(expandUserTilde(rawTarget) || cfg.dataDir);
       if (
         await isDisallowedStoragePathAsync(target, cfg, {
           metaDbPath: store.metaDbPath,
@@ -736,16 +747,32 @@ export function createAppRoutes(
       const force = q.force === "1" || q.force === "true";
       const bridgeConfigured = sessionManager.isDriverConfigured();
       if (bridgeConfigured && (req.method === "POST" || force)) {
-        await sessionManager
-          .syncAccountsWithDriver({ blocking: true, respectRecentDisconnect: true })
-          .catch(() => undefined);
+        let syncTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          sessionManager
+            .syncAccountsWithDriver({ blocking: true, respectRecentDisconnect: true })
+            .catch(() => undefined),
+          new Promise<void>((resolve) => {
+            syncTimer = setTimeout(resolve, 2500);
+            syncTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (syncTimer) clearTimeout(syncTimer);
+        });
       }
+      // 常规 GET 轮询绝不同步探测协议网关 /api/wx/list：既消除每次 3~15s 串行阻塞，
+      // 又避免网关抖动造成 minEncryptedAgeMs 缓存键跳变引发顶部横幅反复闪烁；
+      // 仅在 POST 执行真实物理删除时以 2.5s 有界超时探活兜底离线孤儿分片账龄保护。
       const bridgeReachable =
-        bridgeConfigured && ctx.driver
-          ? await ctx.driver.isAvailable().catch(() => false)
-          : false;
+        req.method === "POST"
+          ? bridgeConfigured && ctx.driver
+            ? await ctx.driver.isAvailable(2500).catch(() => false)
+            : false
+          : true;
       const fallbackMinEncryptedAgeMs =
-        bridgeConfigured && !bridgeReachable ? DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS : 0;
+        req.method === "POST" && bridgeConfigured && !bridgeReachable
+          ? DEFAULT_ORPHAN_CHUNK_MIN_AGE_MS
+          : 0;
       const { activeUploadWxids, activeWxBackupImportWxids, protection } = collectActiveUploadState();
 
       if (req.method === "POST") {

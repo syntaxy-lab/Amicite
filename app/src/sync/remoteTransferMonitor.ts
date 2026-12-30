@@ -26,6 +26,8 @@ export { linkOrCopyFile };
 const MAX_TRANSIENT_POLL_ERRORS = 12;
 const DEFAULT_TRANSFER_STALL_WARN_MS = 90_000;
 const DEFAULT_TRANSFER_PAUSE_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_PARSE_STALL_WARN_MS = 3 * 60_000;
+const DEFAULT_PARSE_STALL_TIMEOUT_MS = 15 * 60_000;
 
 function isExplicitPauseMessage(msg: string): boolean {
   return /暂停/.test(msg);
@@ -33,6 +35,10 @@ function isExplicitPauseMessage(msg: string): boolean {
 
 function buildTransferProgressKey(remote: RemoteBackupStatus): string {
   return `${remote.proc1}:${remote.proc}:${remote.transferredCount}`;
+}
+
+function buildParseProgressKey(remote: RemoteBackupStatus): string {
+  return `${remote.phase}:${remote.proc}:${remote.proc1}:${remote.proc2}:${remote.proc3}:${remote.transferredCount}:${remote.msg}`;
 }
 
 /** 备份失败诊断串：协议端 msg 往往只有「数据库出错」这类粗粒度文案，
@@ -64,6 +70,8 @@ export interface BackupSyncRunnerDeps {
   pollIntervalMs: number;
   transferStallWarnMs?: number;
   transferPauseTimeoutMs?: number;
+  parseStallWarnMs?: number;
+  parseStallTimeoutMs?: number;
   manualCancelCooldownUntil: Map<string, number>;
   activeJobs: Map<string, ActiveJobEntry>;
   emitProgress: (state: BackupProgressState) => void;
@@ -267,6 +275,32 @@ export async function waitForRemoteTransferIfNeeded(
   const initialPhase = prep.status.phase;
   deps.onRemotePhaseObserved?.(wxid, prep.status.phase);
 
+  if (prep.keyRequired) {
+    throw new Error(
+      prep.status.msg ||
+        "检测到微信 4.1+ 加密数据库已落盘，请先在备份弹窗中配置 64 位解密密钥（passphrase 或 raw_key）后再触发增量同步"
+    );
+  }
+
+  if (prep.triggerMode === "pc_pull") {
+    if (initialPhase === "error") {
+      throw new Error(
+        `${prep.status.msg || "容器内微信增量扫描失败"}（${formatRemoteBackupDiagnostics(prep.status)}）`
+      );
+    }
+    if (initialPhase === "idle" || initialPhase === "ready") {
+      state.stage = "fetching";
+      state.stage_fetch_proc = 1;
+      state.stage_transfer_proc = 1;
+      state.stage_parse_proc = 1;
+      state.proc = 0.72;
+      state.msg = prep.status.msg || "容器内微信增量日志扫描完成，正在自动执行无损合并入库...";
+      state.updated_at = Math.floor(Date.now() / 1000);
+      deps.emitProgress(state);
+      return { usedPhoneTransfer: false };
+    }
+  }
+
   let seenActivePhase =
     initialPhase === "waiting" ||
     initialPhase === "transferring" ||
@@ -305,13 +339,22 @@ export async function waitForRemoteTransferIfNeeded(
     50,
     deps.transferPauseTimeoutMs ?? DEFAULT_TRANSFER_PAUSE_TIMEOUT_MS
   );
+  const parseStallWarnMs = Math.max(50, deps.parseStallWarnMs ?? DEFAULT_PARSE_STALL_WARN_MS);
+  const parseStallTimeoutMs = Math.max(
+    parseStallWarnMs,
+    deps.parseStallTimeoutMs ?? DEFAULT_PARSE_STALL_TIMEOUT_MS
+  );
   let lastTransferProgressKey = buildTransferProgressKey(prep.status);
   let lastTransferAdvanceAt = Date.now();
+  let lastParseProgressKey = buildParseProgressKey(prep.status);
+  let lastParseAdvanceAt = Date.now();
   let pausedSinceAt: number | null = null;
   let pauseNoticeSent = false;
   let stallNoticeSent = false;
+  let parseStallNoticeSent = false;
   let pausedProgressKey = "";
   let activeStallDetail = "";
+  let activeParseStallDetail = "";
 
   const emitTransferWarning = (title: string, message: string) => {
     if (deps.emitNotice) {
@@ -321,19 +364,64 @@ export async function waitForRemoteTransferIfNeeded(
     }
   };
 
+  const resetTransferWarnings = () => {
+    if (pauseNoticeSent || stallNoticeSent || pausedSinceAt !== null) {
+      pauseNoticeSent = false;
+      stallNoticeSent = false;
+      pausedSinceAt = null;
+      pausedProgressKey = "";
+      activeStallDetail = "";
+    }
+  };
+
+  const resetParseWarnings = () => {
+    if (parseStallNoticeSent) {
+      parseStallNoticeSent = false;
+      activeParseStallDetail = "";
+    }
+  };
+
   const inspectTransferPauseOrStall = (remote: RemoteBackupStatus) => {
-    if (remote.phase !== "transferring") {
-      if (pauseNoticeSent || stallNoticeSent || pausedSinceAt !== null) {
-        pauseNoticeSent = false;
-        stallNoticeSent = false;
-        pausedSinceAt = null;
-        pausedProgressKey = "";
-        activeStallDetail = "";
+    const now = Date.now();
+    if (remote.phase === "parsing" || remote.phase === "finalizing") {
+      resetTransferWarnings();
+      const parseKey = buildParseProgressKey(remote);
+      if (parseKey !== lastParseProgressKey) {
+        lastParseProgressKey = parseKey;
+        lastParseAdvanceAt = now;
+        if (parseStallNoticeSent) {
+          resetParseWarnings();
+          appLogStore.info(
+            "backup",
+            `账号 ${wxid} 协议端解密整理进度已恢复`,
+            `当前阶段 ${remote.phase}，进度 ${(Math.max(remote.proc2, remote.proc3, remote.proc) * 100).toFixed(1)}%`
+          );
+        }
+        return;
+      }
+      if (!parseStallNoticeSent && now - lastParseAdvanceAt >= parseStallWarnMs) {
+        parseStallNoticeSent = true;
+        const pct = Math.min(99, Math.round(Math.max(remote.proc2, remote.proc3, remote.proc) * 100));
+        const elapsedSec = Math.max(1, Math.round((now - lastParseAdvanceAt) / 1000));
+        const elapsedLabel =
+          elapsedSec >= 60 ? `${Math.round(elapsedSec / 60)} 分钟` : `${elapsedSec} 秒`;
+        activeParseStallDetail = `解密整理已停滞超过 ${elapsedLabel}（当前 ${pct}%），协议端可能仍在建索引或已断开；超时后将自动尝试抢救已解析数据`;
+        emitTransferWarning("协议端解密整理疑似停滞", activeParseStallDetail);
       }
       return;
     }
 
-    const now = Date.now();
+    if (remote.phase !== "transferring") {
+      resetTransferWarnings();
+      resetParseWarnings();
+      lastParseProgressKey = buildParseProgressKey(remote);
+      lastParseAdvanceAt = now;
+      return;
+    }
+
+    resetParseWarnings();
+    lastParseProgressKey = buildParseProgressKey(remote);
+    lastParseAdvanceAt = now;
     const progressKey = buildTransferProgressKey(remote);
     const progressAdvanced = progressKey !== lastTransferProgressKey || remote.speedBps > 0;
     const explicitPause = isExplicitPauseMessage(remote.msg);
@@ -405,6 +493,12 @@ export async function waitForRemoteTransferIfNeeded(
     applyRemoteTransferStatus(state, remote, seenActivePhase);
     if ((stallNoticeSent || pauseNoticeSent) && remote.phase === "transferring" && activeStallDetail) {
       state.msg = activeStallDetail;
+    } else if (
+      parseStallNoticeSent &&
+      (remote.phase === "parsing" || remote.phase === "finalizing") &&
+      activeParseStallDetail
+    ) {
+      state.msg = activeParseStallDetail;
     }
     deps.emitProgress(state);
   };
@@ -478,6 +572,43 @@ export async function waitForRemoteTransferIfNeeded(
         deps.emitProgress(state);
         return { usedPhoneTransfer: true };
       }
+    }
+
+    if (
+      (lastPoll.phase === "parsing" || lastPoll.phase === "finalizing") &&
+      Date.now() - lastParseAdvanceAt >= parseStallTimeoutMs
+    ) {
+      const { preRemotes, xbState, hasPartialData } = await probePartialParsedData();
+      if (hasPartialData) {
+        deps.manualCancelCooldownUntil.set(wxid, Date.now() + 15_000);
+        state.stage = "fetching";
+        state.stage_fetch_proc = 1;
+        state.stage_transfer_proc = 1;
+        state.stage_parse_proc = 1;
+        state.proc = 0.72;
+        state.speed_bps = 0;
+        state.eta_ms = 0;
+        state.msg =
+          preRemotes.length > 0
+            ? `协议端解密整理长时间无进展，正在自动抢救合并已解析的 ${preRemotes.length} 个会话记录...`
+            : `协议端解密整理长时间无进展，正在自动抢救合并已解析的 ${xbState.totalMessages.toLocaleString()} 条消息...`;
+        state.updated_at = Math.floor(Date.now() / 1000);
+        deps.emitProgress(state);
+        return {
+          usedPhoneTransfer: true,
+          endedEarly: "error",
+          endedReason: "协议端解密整理长时间无进展，已自动抢救合并已解析记录",
+        };
+      }
+      deps.manualCancelCooldownUntil.set(wxid, Date.now() + 15_000);
+      appLogStore.error(
+        "backup",
+        `账号 ${wxid} 协议端解密整理超时无进展`,
+        formatRemoteBackupDiagnostics(lastPoll)
+      );
+      throw new Error(
+        `协议端解密整理长时间无进展，已自动结束等待（${formatRemoteBackupDiagnostics(lastPoll)}）；请检查协议容器日志后重试`
+      );
     }
 
     if (

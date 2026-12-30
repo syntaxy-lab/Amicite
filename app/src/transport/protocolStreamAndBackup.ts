@@ -197,7 +197,14 @@ export async function prepareProtocolRemoteBackup(
   }
 
   const trig = await http
-    .requestJson<{ code?: number; msg?: string }>(
+    .requestJson<{
+      code?: number;
+      msg?: string;
+      backup_msg?: string;
+      transfer_mode?: string;
+      have_chat?: boolean;
+      key_required?: boolean;
+    }>(
       `/api/wx/backup?w=${encodeURIComponent(wxid)}`,
       { method: "GET", signal, timeoutMs: 12_000 }
     )
@@ -212,10 +219,23 @@ export async function prepareProtocolRemoteBackup(
 
   if (trig && trig.code === 1) {
     const updated = await pollProtocolRemoteBackup(http, wxid, signal).catch(() => enriched);
+    const resolvedTransferMode = trig.transfer_mode || transferMode;
+    const resolvedHaveChat =
+      typeof trig.have_chat === "boolean" ? trig.have_chat : updated.haveChat ?? haveChat;
+    const trigMsg =
+      typeof trig.backup_msg === "string" && trig.backup_msg.trim()
+        ? trig.backup_msg.trim()
+        : "";
     return {
       triggerMode: "pc_pull",
-      transferMode,
-      status: { ...updated, transferMode, haveChat },
+      transferMode: resolvedTransferMode,
+      keyRequired: trig.key_required === true,
+      status: {
+        ...updated,
+        transferMode: resolvedTransferMode,
+        haveChat: resolvedHaveChat,
+        ...(trigMsg && (!updated.msg || updated.msg === "未备份") ? { msg: trigMsg } : {}),
+      },
     };
   }
 
@@ -224,6 +244,38 @@ export async function prepareProtocolRemoteBackup(
     transferMode,
     status: enriched,
   };
+}
+
+export async function configureProtocolAccountKey(
+  http: ResilientHttpClient,
+  wxid: string,
+  opts: { passphrase?: string; rawKey?: string }
+): Promise<{ verifiedDbs: number }> {
+  const cleanWxid = wxid.trim();
+  if (!cleanWxid) {
+    throw new BridgeClientError("缺少账号标识", 400);
+  }
+  if (!http.isConfigured()) {
+    throw new BridgeClientError("未配置本地协议服务地址 (WX_PROTOCOL_URL)", 503);
+  }
+  const data = await http.requestJson<{
+    code?: number;
+    msg?: string;
+    verified_dbs?: number;
+  }>("/api/wx/db_key", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      wxid: cleanWxid,
+      ...(opts.passphrase ? { passphrase: opts.passphrase.trim() } : {}),
+      ...(opts.rawKey ? { raw_key: opts.rawKey.trim() } : {}),
+    }),
+    timeoutMs: 30_000,
+  });
+  if (!data || data.code !== 1) {
+    throw new BridgeClientError(data?.msg || "数据库解密密钥校验未通过", 400);
+  }
+  return { verifiedDbs: Math.max(0, Number(data.verified_dbs ?? 0) || 0) };
 }
 
 export async function abortProtocolRemoteBackup(

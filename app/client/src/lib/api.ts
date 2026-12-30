@@ -115,7 +115,7 @@ export class ApiHttpError extends Error {
 async function requestJson<T>(
   url: string,
   init?: RequestInit,
-  opts?: { silentUnauthorized?: boolean }
+  opts?: { silentUnauthorized?: boolean; loginProblem?: 404 | 429 }
 ): Promise<T> {
   const res = await fetch(url, { credentials: "same-origin", ...init });
   if (res.status === 401) {
@@ -127,10 +127,19 @@ async function requestJson<T>(
     try {
       const body = (await res.json()) as {
         detail?: string;
+        session_missing?: boolean;
+        rate_limited?: boolean;
         msg?: string;
         blocked?: boolean;
         code?: number;
       };
+      if (
+        opts?.loginProblem === res.status &&
+        body &&
+        (res.status === 404 ? body.session_missing === true : body.rate_limited === true)
+      ) {
+        return { ...body, state: "error", msg: body.detail || body.msg } as T;
+      }
       if (body?.detail || body?.msg) {
         msg = body.detail || body.msg || msg;
       }
@@ -147,13 +156,22 @@ async function requestJson<T>(
   return (await res.json()) as T;
 }
 
-function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  return requestJson<T>(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
+function postJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+  loginProblem?: 429
+): Promise<T> {
+  return requestJson<T>(
+    url,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    },
+    { loginProblem }
+  );
 }
 
 function deleteJson<T>(url: string, body?: unknown): Promise<T> {
@@ -264,24 +282,40 @@ export const api = {
     requestJson<WxListResponse>(forceRefresh ? "/api/wx/list?refresh=1" : "/api/wx/list", {
       signal: AbortSignal.timeout(45_000),
     }),
-  startQrLogin: (w?: string, deviceName?: string, force?: boolean) =>
-    postJson<WxLoginResponse>("/api/wx/login", {
+  prewarmQrLogin: (w?: string, deviceName?: string) =>
+    postJson<ApiBaseResponse & { prewarming?: boolean }>("/api/wx/login", {
+      prewarm: true,
       ...(w ? { wxid: w } : {}),
       ...(deviceName ? { device_name: deviceName } : {}),
-      ...(force ? { force: true } : {}),
-    }, AbortSignal.timeout(180_000)),
-  pollQrLogin: (sessionId: string) =>
-    requestJson<WxLoginResponse>(`/api/wx/status?${qs({ session_id: sessionId })}`, {
-      signal: AbortSignal.timeout(60_000),
     }),
+  startQrLogin: (w?: string, deviceName?: string, force?: boolean) =>
+    postJson<WxLoginResponse>(
+      "/api/wx/login",
+      {
+        ...(w ? { wxid: w } : {}),
+        ...(deviceName ? { device_name: deviceName } : {}),
+        ...(force ? { force: true } : {}),
+      },
+      AbortSignal.timeout(180_000),
+      429
+    ),
+  pollQrLogin: (sessionId: string) =>
+    requestJson<WxLoginResponse>(
+      `/api/wx/status?${qs({ session_id: sessionId })}`,
+      { signal: AbortSignal.timeout(60_000) },
+      { loginProblem: 404 }
+    ),
   getCaptchaStatus: () =>
     requestJson<ApiBaseResponse & { available: boolean; running: boolean; viewer_ws?: string }>(
-      "/api/wx/captcha/status"
+      "/api/wx/captcha/status",
+      { signal: AbortSignal.timeout(10_000) }
     ),
   stopCaptcha: (sessionId?: string) =>
-    postJson<ApiBaseResponse>("/api/wx/captcha/stop", {
-      ...(sessionId ? { session_id: sessionId } : {}),
-    }),
+    postJson<ApiBaseResponse>(
+      "/api/wx/captcha/stop",
+      { ...(sessionId ? { session_id: sessionId } : {}) },
+      AbortSignal.timeout(10_000)
+    ),
   wxLogout: (w: string) =>
     postJson<ApiBaseResponse & { users?: WxAccount[] }>("/api/wx/logout", { w }),
   wxDisconnect: (w: string, reason?: string) =>
@@ -327,6 +361,13 @@ export const api = {
       w,
       action: "cancel",
       ...(opts?.abortRemote ? { abortRemote: true } : {}),
+    }),
+  setAccountDbKey: (params: { w: string; passphrase?: string; rawKey?: string }) =>
+    postJson<ApiBaseResponse & { verified_dbs?: number }>("/api/wx/backup", {
+      w: params.w,
+      action: "set_db_key",
+      ...(params.passphrase ? { passphrase: params.passphrase } : {}),
+      ...(params.rawKey ? { rawKey: params.rawKey } : {}),
     }),
 
   getRestoreStatus: (w: string, opts?: { includeReadiness?: boolean; includeSessions?: boolean }) => {

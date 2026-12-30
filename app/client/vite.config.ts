@@ -12,9 +12,9 @@ export default defineConfig({
     },
   },
   build: {
-    // Vite 8 default; pinned explicitly so future majors don't silently raise
-    // the browser floor (chrome111/edge111/firefox114/safari16.4).
-    target: "baseline-widely-available",
+    // Baseline Widely Available browser floor (chrome111/edge111/firefox114/safari16.4),
+    // compatible with both esbuild and rolldown/lightningcss targets.
+    target: ["chrome111", "edge111", "firefox114", "safari16.4"],
     outDir: "../web",
     emptyOutDir: true,
     rolldownOptions: {

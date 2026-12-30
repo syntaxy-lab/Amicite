@@ -1,13 +1,11 @@
-# Amicite · 兰言 单容器（all-in-one，推荐新部署使用）
-# protocol 网关与 app 同容器、版本绑定、内置看门狗自动重启挂起的 protocol；
-# 数据目录与旧双容器完全一致，可直接沿用 ./deploy/data 与 ./protocol-bridge/data。
-# 回滚：改回 docker-compose.yml（双容器）up -d 即可，无数据迁移。
-# 注意：单容器镜像仅 linux/amd64（协议网关为 amd64 闭源二进制）；
-# arm64 设备请继续使用双容器 docker-compose.yml 中的 amicite-app（归档模式）或等待协议端支持。
+# Amicite · 兰言 单容器（all-in-one，推荐部署使用）
+# Go amicite-protocol 监督控制面 (:20367) + Mac 微信协议扫码/滑块底座 (:20365) + Node 26 app (:20385) 同容器运行；
+# 数据目录与双容器完全一致，可直接沿用 ./deploy/data 与 ./protocol-bridge/data。
 # 中国大陆加速：export IMAGE_REGISTRY=ghcr.1ms.run/syntaxy-lab
 name: amicite
 services:
   amicite:
+    platform: linux/amd64
     image: ${IMAGE_REGISTRY:-ghcr.io/syntaxy-lab}/amicite-allinone:${IMAGE_TAG:-latest}
     container_name: amicite
     logging:
@@ -15,7 +13,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    platform: linux/amd64
     network_mode: host
     shm_size: "512m"
     environment:
@@ -23,6 +20,8 @@ services:
       # 切勿将 20385 端口转发/反代到公网。设置后访问管理功能需先验证口令。
       WX_ADMIN_PASSWORD: "${WX_ADMIN_PASSWORD:-}"
       WX_ADDR: ":${WX_PORT:-20385}"
+      WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20367}"
+      AMICITE_PROTO_ADDR: ":20367"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
       DEVICE_NAME: "${WX_DEVICE_NAME:-}"
       backUpIp: "${BACKUP_IP:-}"

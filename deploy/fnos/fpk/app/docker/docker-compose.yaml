@@ -1,4 +1,4 @@
-# 单容器（all-in-one）：protocol + app 同容器，版本绑定、看门狗自愈，不再挂载 docker.sock。
+# 单容器（all-in-one）：Go amicite-protocol 监督控制面 (:20367) + 独立 Mac 微信协议扫码/滑块底座 (:20365) + app (:20385) 同容器运行。
 services:
   amicite:
     image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.38
@@ -15,6 +15,8 @@ services:
       # 管理员访问口令（强烈建议在安装向导中设置）：未设置且账号未设密码时局域网内任何人可查看聊天记录，切勿公网暴露。
       WX_ADMIN_PASSWORD: "${wizard_admin_password:-}"
       WX_ADDR: ":${wizard_web_port:-20385}"
+      WX_PROTOCOL_URL: "http://127.0.0.1:20367"
+      AMICITE_PROTO_ADDR: ":20367"
       WX_DEVICE_NAME: "${wizard_device_name:-FNOS}"
       DEVICE_NAME: "${wizard_device_name:-FNOS}"
       backUpIp: "${wizard_backup_ip:-}"

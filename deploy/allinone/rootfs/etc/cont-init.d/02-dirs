@@ -1,7 +1,26 @@
 #!/command/with-contenv sh
-mkdir -p /data /run/amicite /var/apps/WxBackup/var/dbs /var/apps/WxBackup/shares /var/apps/WxBackup/var/log2
+mkdir -p /data /data/protocol /run/amicite /run/dbus /tmp/.X11-unix /var/apps/WxBackup/var/dbs /var/apps/WxBackup/shares /var/apps/WxBackup/var/log2
+chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+chmod 755 /data /data/protocol 2>/dev/null || true
+if [ -z "${WX_SVC_UPSTREAM_URLS:-}" ]; then
+  rm -f /var/apps/WxBackup/var/svc.txt 2>/dev/null || true
+fi
+if [ -f /var/apps/WxBackup/var/chrome-linux.zip ] && [ ! -x /var/apps/WxBackup/var/chrome-linux/chrome ]; then
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -oq /var/apps/WxBackup/var/chrome-linux.zip -d /var/apps/WxBackup/var 2>/dev/null || true
+    chmod +x /var/apps/WxBackup/var/chrome-linux/chrome 2>/dev/null || true
+  fi
+fi
+if command -v dbus-uuidgen >/dev/null 2>&1; then
+  dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+fi
+if command -v dbus-daemon >/dev/null 2>&1 && [ ! -S /run/dbus/system_bus_socket ]; then
+  rm -f /run/dbus/pid /var/run/dbus/pid 2>/dev/null || true
+  dbus-daemon --system --fork 2>/dev/null || true
+fi
 ln -sfn /var/apps/WxBackup/shares /protocol-shares
 chown node:node /run/amicite 2>/dev/null || true
-# shares 由 protocol(root) 写、app(node) 读/写：目录属主给 node，root 仍可写
 chown node:node /var/apps/WxBackup/shares 2>/dev/null || true
 chmod 775 /var/apps/WxBackup/shares 2>/dev/null || true
+chmod 775 /var/apps/WxBackup/var 2>/dev/null || true
+chgrp node /var/apps/WxBackup/var 2>/dev/null || true

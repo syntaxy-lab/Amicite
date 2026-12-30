@@ -95,6 +95,12 @@ export function createAliasedTransportDriver(
     },
     isConfigured: () => inner.isConfigured(),
     isAvailable: (timeoutMs) => inner.isAvailable(timeoutMs),
+    hasQrSession: inner.hasQrSession
+      ? (sessionId) => inner.hasQrSession!(sessionId)
+      : undefined,
+    discardQrSession: inner.discardQrSession
+      ? (sessionId) => inner.discardQrSession!(sessionId)
+      : undefined,
     hasActiveQrLogin: inner.hasActiveQrLogin
       ? () => inner.hasActiveQrLogin!()
       : undefined,
@@ -210,6 +216,9 @@ export function createAliasedTransportDriver(
             candidates.map((remote) => inner.abortRemoteBackup!(remote).catch(() => undefined))
           );
         }
+      : undefined,
+    configureAccountKey: inner.configureAccountKey
+      ? (wxid, opts) => inner.configureAccountKey!(toRemote(wxid), opts)
       : undefined,
 
     listRemoteSessions: (wxid) => inner.listRemoteSessions(toRemote(wxid)),

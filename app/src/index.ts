@@ -3,6 +3,7 @@ import { isAutoProtocolDisabled, loadConfig, probeAutoProtocolUrl } from "./core
 import { appLogStore, maskSensitiveLogText } from "./core/logger.js";
 import { assertSupportedNodeRuntime } from "./core/runtime.js";
 import { SqliteStore } from "./db/sqliteStore.js";
+import { startWxSvcLoopbackServer } from "./transport/wxSvcLoopback.js";
 
 function formatSafeError(err: unknown): string {
   const raw = err instanceof Error ? err.stack || err.message : String(err);
@@ -12,6 +13,17 @@ function formatSafeError(err: unknown): string {
 async function main(): Promise<void> {
   assertSupportedNodeRuntime();
   const cfg = loadConfig();
+  const svcLoopback = await startWxSvcLoopbackServer({
+    addr: cfg.wxSvcLoopbackAddr,
+    protocolVarDir: cfg.wxProtocolVarDir,
+    upstreamOrigins: cfg.wxSvcUpstreamOrigins,
+  });
+  if (svcLoopback) {
+    appLogStore.info(
+      "app",
+      `协议本地回环服务已就绪 (${svcLoopback.listenAddr}${svcLoopback.svcFileSynced ? ", svc.txt 已同步" : ""})`
+    );
+  }
   if (!cfg.protocolUrl && !isAutoProtocolDisabled()) {
     // 单容器模式 protocol 可能比 app 晚就绪：持续重试探测（最长 60s），
     // 而不是探测一次失败就永久进入本地归档模式。
@@ -52,6 +64,9 @@ async function main(): Promise<void> {
     try {
       if (appRef) {
         await appRef.close();
+      }
+      if (svcLoopback) {
+        await svcLoopback.close();
       }
       store.close();
       process.exit(exitCode);

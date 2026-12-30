@@ -99,6 +99,52 @@ export function createBackupAndArchiveRoutes(ctx: RouteContext): Record<string, 
       return reply.send({ code: API_CODE.OK, msg: state.msg, state });
     }
 
+    if (body.action === "set_db_key" || q.action === "set_db_key") {
+      const passphrase =
+        typeof body.passphrase === "string" ? body.passphrase.trim() : "";
+      const rawKey =
+        typeof body.rawKey === "string"
+          ? body.rawKey.trim()
+          : typeof body.raw_key === "string"
+          ? body.raw_key.trim()
+          : "";
+      if (!passphrase && !rawKey) {
+        return sendProblem(reply, {
+          status: 400,
+          title: "缺少解密密钥",
+          detail: "请输入 64 位十六进制数据库解密密钥（passphrase 或 raw_key）",
+          errorCode: "MISSING_DB_KEY",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
+      try {
+        const res = await backupCoordinator.configureAccountKey(w, {
+          ...(passphrase ? { passphrase } : {}),
+          ...(rawKey ? { rawKey } : {}),
+        });
+        await sessionManager
+          .syncAccountsWithDriver({ blocking: true })
+          .catch(() => undefined);
+        appLogStore.info(
+          "backup",
+          `账号 ${w} 已绑定数据库解密密钥（成功校验 ${res.verifiedDbs} 个分片库）`
+        );
+        return reply.send({
+          code: API_CODE.OK,
+          msg: "ok",
+          verified_dbs: res.verifiedDbs,
+        });
+      } catch (err) {
+        return sendProblem(reply, {
+          status: 400,
+          title: "配置数据库解密密钥失败",
+          detail: publicErrorMessage(err, "密钥 HMAC-SHA512 校验未通过"),
+          errorCode: "INVALID_DB_KEY",
+          legacyCode: API_CODE.BAD_PARAMS,
+        });
+      }
+    }
+
     const hasExplicitSessionIds = Array.isArray(body.sessionIds) || q.sessions !== undefined;
     const rawSessionIds = Array.isArray(body.sessionIds)
       ? extractStringArray(body.sessionIds)

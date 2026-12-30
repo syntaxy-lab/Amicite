@@ -46,6 +46,12 @@ export interface AppConfig {
   qrCancelledGraceMs?: number;
   /** 看门狗连续探活失败多少次才重启 protocol，默认 5 */
   watchdogFailureThreshold?: number;
+  /** 本地协议授权与极速回环监听地址（默认 127.0.0.1:20386，设 off 关闭） */
+  wxSvcLoopbackAddr?: string;
+  /** 协议网关运行工作目录（用于按需同步 svc.txt） */
+  wxProtocolVarDir?: string;
+  /** 可选协议网关上游服务源列表（配置后自动启用 svc.txt 本地回环加速） */
+  wxSvcUpstreamOrigins?: string[];
 }
 
 export interface UpdateRuntimeEnv {
@@ -102,13 +108,23 @@ export function detectDefaultLocalMediaDir(
 export function defaultProtocolCandidates(inDocker = fs.existsSync("/.dockerenv")): string[] {
   return inDocker
     ? [
+        "http://127.0.0.1:20367",
         "http://127.0.0.1:20365",
+        "http://protocol:20367",
         "http://protocol:20365",
+        "http://amicite-protocol:20367",
         "http://amicite-protocol:20365",
         "http://host.docker.internal:20390",
         "http://127.0.0.1:20390",
       ]
-    : ["http://127.0.0.1:20390", "http://localhost:20390"];
+    : [
+        "http://127.0.0.1:20367",
+        "http://localhost:20367",
+        "http://127.0.0.1:20365",
+        "http://localhost:20365",
+        "http://127.0.0.1:20390",
+        "http://localhost:20390",
+      ];
 }
 
 export async function probeAutoProtocolUrl(
@@ -233,22 +249,6 @@ function sanitizeDetectedHost(raw: string): string {
   return cleaned.slice(0, 64);
 }
 
-function readDarwinComputerName(): string {
-  for (const key of ["ComputerName", "LocalHostName"]) {
-    try {
-      const out = execFileSync("scutil", ["--get", key], {
-        encoding: "utf8",
-        timeout: 500,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      if (out) return out.slice(0, 64);
-    } catch {
-      // ignore if scutil unavailable
-    }
-  }
-  return "";
-}
-
 function readLinuxPrettyHostname(): string {
   try {
     const content = fs.readFileSync("/etc/machine-info", "utf8");
@@ -273,15 +273,14 @@ export function detectLocalDeviceName(env: NodeJS.ProcessEnv = process.env): str
   ).trim();
   if (fromEnv) return fromEnv.slice(0, 64);
 
-  if (process.platform === "darwin") {
-    const macName = readDarwinComputerName();
-    if (macName) return macName;
-  } else if (process.platform === "linux") {
+  if (process.platform === "linux") {
     const pretty = readLinuxPrettyHostname();
     if (pretty) return pretty;
+    const host = sanitizeDetectedHost(os.hostname());
+    if (host) return host;
   }
 
-  return sanitizeDetectedHost(os.hostname());
+  return "Amicite NAS";
 }
 
 export interface ResolvedDeviceNameInfo {
@@ -403,6 +402,10 @@ export function isAutoProtocolDisabled(env: NodeJS.ProcessEnv = process.env): bo
   return env.WX_DISABLE_AUTO_PROTOCOL === "1";
 }
 
+export function isQrPrewarmDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.WX_DISABLE_QR_PREWARM === "1";
+}
+
 export function readUpdateRuntimeEnv(env: NodeJS.ProcessEnv = process.env): UpdateRuntimeEnv {
   return {
     dataDir: env.WX_DATA?.trim() || "/data",
@@ -483,5 +486,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       1,
       Math.round(envPositiveNumber("WX_WATCHDOG_FAILURE_THRESHOLD", 5, env))
     ),
+    wxSvcLoopbackAddr: envOr("WX_SVC_LOOPBACK_ADDR", "127.0.0.1:20386", env),
+    wxProtocolVarDir: envOr("WX_PROTOCOL_VAR_DIR", "/var/apps/WxBackup/var", env),
+    wxSvcUpstreamOrigins: (env.WX_SVC_UPSTREAM_URLS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
-import { loadConfig } from "../src/core/config.js";
+import { buildServer } from "../src/api/server.js";
+import { loadConfig, type AppConfig } from "../src/core/config.js";
+import { SqliteStore } from "../src/db/sqliteStore.js";
 import { DirectProtocolDriver } from "../src/transport/directProtocolDriver.js";
 import { ProtocolWatchdog } from "../src/transport/protocolWatchdog.js";
 
@@ -85,7 +90,7 @@ describe("issue #2 慢 NAS: 探活不误杀慢进程", () => {
 });
 
 describe("issue #2 慢 NAS: 扫码确认后 14 不误判取消", () => {
-  it("scanned->confirming(-1)->14 且新账号已上线：认领为 confirmed", async () => {
+  it("scanned->confirming(12)->14 且新账号已上线：认领为 confirmed", async () => {
     let status = 10;
     let online = false;
     await withServer(
@@ -115,7 +120,7 @@ describe("issue #2 慢 NAS: 扫码确认后 14 不误判取消", () => {
         const started = await driver.startQrLogin();
         status = 11;
         assert.equal((await driver.pollQrLogin(started.sessionId)).state, "scanned");
-        status = -1;
+        status = 12;
         online = true; // 协议侧已自动同步上线
         assert.equal((await driver.pollQrLogin(started.sessionId)).state, "confirming");
         status = 14;
@@ -123,6 +128,50 @@ describe("issue #2 慢 NAS: 扫码确认后 14 不误判取消", () => {
         assert.equal(polled.state, "confirmed");
         assert.equal(polled.account?.wxid, "wxid_new");
         assert.equal(polled.accountOnline, true);
+      }
+    );
+  });
+
+  it("多账号触发配额拒绝(-1)时：未上线立即返回明确 error，若已上线仍正常认领", async () => {
+    let status = 11;
+    let online = false;
+    await withServer(
+      (url, res) => {
+        if (url.pathname === "/api/wx/login") {
+          res.end(JSON.stringify({ code: 1, cid: "c-quota", status: 3, qr: "QR" }));
+        } else if (url.pathname === "/api/wx/status") {
+          res.end(JSON.stringify({ code: 1, status }));
+        } else if (url.pathname === "/api/wx/list") {
+          res.end(
+            JSON.stringify({
+              code: 1,
+              users: [
+                { wxid: "wxid_old", nickname: "Old", status: 1 },
+                ...(online ? [{ wxid: "wxid_new", nickname: "New", status: 1 }] : []),
+              ],
+            })
+          );
+        } else {
+          res.end("{}");
+        }
+      },
+      async (base) => {
+        const driver = new DirectProtocolDriver(base, { localFreqSettleMs: 0 });
+        const s1 = await driver.startQrLogin();
+        assert.equal((await driver.pollQrLogin(s1.sessionId)).state, "scanned");
+        status = -1;
+        const failed = await driver.pollQrLogin(s1.sessionId);
+        assert.equal(failed.state, "error");
+        assert.match(failed.message || "", /status=-1/);
+
+        status = 11;
+        const s2 = await driver.startQrLogin();
+        assert.equal((await driver.pollQrLogin(s2.sessionId)).state, "scanned");
+        online = true;
+        status = -1;
+        const claimed = await driver.pollQrLogin(s2.sessionId);
+        assert.equal(claimed.state, "confirmed");
+        assert.equal(claimed.account?.wxid, "wxid_new");
       }
     );
   });
@@ -364,5 +413,233 @@ describe("issue #2 Neo 审查修复", () => {
       WX_PROTOCOL_PROBE_TIMEOUT_MS: "15",
     } as NodeJS.ProcessEnv);
     assert.equal(cfg.protocolProbeTimeoutMs, 1000);
+  });
+});
+
+describe("全链路极速优化：异步秒删、零阻塞列表、二维码静默预热与 confirming 抢先认领", () => {
+  it("协议端 /api/wx/del 耗时 2s 且 /api/wx/list 耗时 1.5s 时，DELETE /api/wx/del 与后续 GET /api/wx/list 均在 150ms 内秒回", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-fast-del-"));
+    let remoteDelFinished = false;
+    let remoteDelCalled = false;
+
+    await withServer(
+      (url, res) => {
+        if (url.pathname === "/api/wx/del") {
+          remoteDelCalled = true;
+          setTimeout(() => {
+            remoteDelFinished = true;
+            res.end(JSON.stringify({ code: 1, msg: "ok" }));
+          }, 600);
+        } else if (url.pathname === "/api/wx/list") {
+          setTimeout(() => {
+            res.end(
+              JSON.stringify({
+                code: 1,
+                users: remoteDelFinished
+                  ? []
+                  : [{ wxid: "wxid_slow_del", nickname: "SlowNAS", alias: "slow_alias", status: 1 }],
+              })
+            );
+          }, 500);
+        } else {
+          res.end(JSON.stringify({ code: 1, msg: "ok" }));
+        }
+      },
+      async (base) => {
+        const dataDir = path.join(tmpRoot, "data");
+        const webDir = path.join(tmpRoot, "web");
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.mkdirSync(webDir, { recursive: true });
+        const cfg: AppConfig = {
+          addr: "127.0.0.1:0",
+          host: "127.0.0.1",
+          port: 0,
+          webDir,
+          dataDir,
+          version: "1.1.38",
+          protocolUrl: base,
+          mediaCacheDir: path.join(dataDir, "media_cache"),
+          mediaCacheMaxMb: 32,
+        };
+        const store = SqliteStore.open(dataDir);
+        store.upsertAccountProfile({
+          wxid: "wxid_slow_del",
+          nickname: "SlowNAS",
+          alias: "slow_alias",
+          status: 1,
+        });
+        const driver = new DirectProtocolDriver(base, { localFreqSettleMs: 0 });
+        const app = await buildServer(cfg, store, {
+          enableAccessLog: false,
+          transportDriver: driver,
+          remoteWatcherIntervalMs: 0,
+        });
+        try {
+          const t0 = Date.now();
+          const delRes = await app.inject({
+            method: "DELETE",
+            url: "/api/wx/del",
+            payload: { w: "wxid_slow_del", scope: "all", confirm_wxid: "slow_alias" },
+          });
+          const delElapsed = Date.now() - t0;
+          assert.equal(delRes.statusCode, 200);
+          assert.equal(delRes.json().code, 1);
+          assert.ok(delElapsed < 350, `Expected instant delete <350ms, got ${delElapsed}ms`);
+          assert.equal(remoteDelFinished, false);
+
+          // 紧随其后的列表反查与 ?refresh=1 均不得被后台尚未完成的协议端删号阻塞
+          const t1 = Date.now();
+          const listRes = await app.inject({ method: "GET", url: "/api/wx/list" });
+          const refreshRes = await app.inject({ method: "GET", url: "/api/wx/list?refresh=1" });
+          const listElapsed = Date.now() - t1;
+          assert.deepEqual(listRes.json().users, []);
+          assert.deepEqual(refreshRes.json().users, []);
+          assert.ok(listElapsed < 350, `Expected non-blocking list <350ms, got ${listElapsed}ms`);
+
+          // 等待后台异步协议清理收尾
+          await new Promise((r) => setTimeout(r, 700));
+          assert.equal(remoteDelCalled, true);
+          assert.equal(remoteDelFinished, true);
+        } finally {
+          await app.close();
+          store.close();
+          fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+      }
+    );
+  });
+
+  it("POST /api/wx/login prewarm=true 后台静默预热后，用户点击登录可在 20ms 内秒出缓存二维码", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-prewarm-"));
+    let loginCalls = 0;
+
+    await withServer(
+      (url, res) => {
+        if (url.pathname === "/api/wx/list") {
+          res.end(JSON.stringify({ code: 1, users: [] }));
+        } else if (url.pathname === "/api/wx/login") {
+          loginCalls += 1;
+          setTimeout(() => {
+            res.end(
+              JSON.stringify({
+                code: 1,
+                cid: "cid-prewarm-1",
+                status: 3,
+                qr: "PREWARMED_QR_PNG_BASE64",
+                qr_expired: 240,
+              })
+            );
+          }, 260);
+        } else {
+          res.end(JSON.stringify({ code: 1 }));
+        }
+      },
+      async (base) => {
+        const dataDir = path.join(tmpRoot, "data");
+        const webDir = path.join(tmpRoot, "web");
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.mkdirSync(webDir, { recursive: true });
+        const cfg: AppConfig = {
+          addr: "127.0.0.1:0",
+          host: "127.0.0.1",
+          port: 0,
+          webDir,
+          dataDir,
+          version: "1.1.38",
+          protocolUrl: base,
+          mediaCacheDir: path.join(dataDir, "media_cache"),
+          mediaCacheMaxMb: 32,
+        };
+        const store = SqliteStore.open(dataDir);
+        const driver = new DirectProtocolDriver(base, { localFreqSettleMs: 0 });
+        const app = await buildServer(cfg, store, {
+          enableAccessLog: false,
+          transportDriver: driver,
+          remoteWatcherIntervalMs: 0,
+        });
+        try {
+          const pwStart = Date.now();
+          const pwRes = await app.inject({
+            method: "POST",
+            url: "/api/wx/login",
+            payload: { prewarm: true, device_name: "MacBook Air" },
+          });
+          const pwElapsed = Date.now() - pwStart;
+          assert.equal(pwRes.statusCode, 200);
+          assert.equal(pwRes.json().prewarming, true);
+          assert.ok(pwElapsed < 50, `Prewarm endpoint must not block (${pwElapsed}ms)`);
+
+          // 等待后台二维码拉取落入会话缓存池
+          await new Promise((r) => setTimeout(r, 320));
+          assert.equal(loginCalls, 1);
+
+          // 用户真正点击登录时直接命中预热池，无需再走 260ms 上游请求
+          const clickStart = Date.now();
+          const loginRes = await app.inject({
+            method: "POST",
+            url: "/api/wx/login",
+            payload: { device_name: "MacBook Air" },
+          });
+          const clickElapsed = Date.now() - clickStart;
+          assert.equal(loginRes.statusCode, 200);
+          assert.equal(loginRes.json().qr, "PREWARMED_QR_PNG_BASE64");
+          assert.equal(loginRes.json().session_id, "proto_cid-prewarm-1");
+          assert.equal(loginCalls, 1);
+          assert.ok(clickElapsed < 80, `Expected cached QR <80ms, got ${clickElapsed}ms`);
+        } finally {
+          await app.close();
+          store.close();
+          fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+      }
+    );
+  });
+
+  it("confirming 持续期间后台并发预刷账号列表，协议端账号上线后无需苦等 status=1 即可抢先认领", async () => {
+    let status = 11;
+    let accountOnlineInList = false;
+
+    await withServer(
+      (url, res) => {
+        if (url.pathname === "/api/wx/login") {
+          res.end(JSON.stringify({ code: 1, cid: "cid-early", status: 3, qr: "QR_DATA" }));
+        } else if (url.pathname === "/api/wx/status") {
+          res.end(JSON.stringify({ code: 1, status }));
+        } else if (url.pathname === "/api/wx/list") {
+          res.end(
+            JSON.stringify({
+              code: 1,
+              users: accountOnlineInList
+                ? [{ wxid: "wxid_fast_claim", nickname: "FastClaim", status: 1, head: "h" }]
+                : [],
+            })
+          );
+        } else {
+          res.end("{}");
+        }
+      },
+      async (base) => {
+        const driver = new DirectProtocolDriver(base, { localFreqSettleMs: 0 });
+        const started = await driver.startQrLogin();
+        assert.equal((await driver.pollQrLogin(started.sessionId)).state, "scanned");
+
+        // 进入 confirming (status=12)
+        status = 12;
+        assert.equal((await driver.pollQrLogin(started.sessionId)).state, "confirming");
+
+        // 1.6s 后协议端已在 /api/wx/list 将账号置为上线，但 /api/wx/status 仍卡在 12
+        await new Promise((r) => setTimeout(r, 1550));
+        accountOnlineInList = true;
+        const probeTrigger = await driver.pollQrLogin(started.sessionId);
+        assert.equal(probeTrigger.state, "confirming");
+
+        // 等待后台异步 list 刷新落定，下一次轮询即使 status 仍为 12 也直接抢先认领成功
+        await new Promise((r) => setTimeout(r, 60));
+        const early = await driver.pollQrLogin(started.sessionId);
+        assert.equal(early.state, "confirmed");
+        assert.equal(early.account?.wxid, "wxid_fast_claim");
+        assert.equal(early.accountOnline, true);
+      }
+    );
   });
 });

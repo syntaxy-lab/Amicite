@@ -57,6 +57,7 @@ interface HomePageProps {
   listReady: boolean;
   deviceName?: string;
   onRefresh: () => Promise<void>;
+  onPrewarmLogin?: (wxid?: string) => void;
   onStartAddAccount: () => void;
   onStartBackup: (account: WxAccount) => void;
   onStartRestore: (account: WxAccount) => void;
@@ -73,6 +74,7 @@ export function HomePage({
   listReady,
   deviceName,
   onRefresh,
+  onPrewarmLogin: _onPrewarmLogin,
   onStartAddAccount,
   onStartBackup,
   onStartRestore,
@@ -138,9 +140,7 @@ export function HomePage({
       <StorageCacheBanner
         variant="banner"
         refreshSignal={
-          accounts.reduce((sum, acc) => sum + (acc.last_time ?? 0), 0) +
-          accounts.length * 2 +
-          (accounts.some((acc) => acc.backup_status === 1 || acc.restore_status === 1) ? 1 : 0)
+          accounts.reduce((sum, acc) => sum + (acc.last_time ?? 0), 0) + accounts.length * 2
         }
         onCleaned={() => onRefresh()}
         onReviewMigration={(dirPath) => onStartImport(dirPath)}
@@ -211,7 +211,11 @@ export function HomePage({
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent className="flex-row flex-wrap justify-center gap-2.5">
-              <Button size="lg" className="px-6" onClick={onStartAddAccount}>
+              <Button
+                size="lg"
+                className="px-6"
+                onClick={onStartAddAccount}
+              >
                 <Plus className="size-4" />
                 扫码接入微信号
               </Button>
@@ -276,7 +280,10 @@ export function HomePage({
                       </Badge>
                     )}
                     {!isOnline && (
-                      <Button size="sm" onClick={() => onReloginAccount(acc)}>
+                      <Button
+                        size="sm"
+                        onClick={() => onReloginAccount(acc)}
+                      >
                         <LogIn className="size-3.5" />
                         {needsRelogin ? "扫码重登" : "扫码登录"}
                       </Button>
@@ -374,7 +381,7 @@ export function HomePage({
                         onClick={() => onStartBackup(acc)}
                       >
                         <UploadCloud className="size-3.5" />
-                        {isBackingUp && !isMigratingWxBackup ? "备份进度" : "选择备份"}
+                        {isBackingUp && !isMigratingWxBackup ? "备份进度" : "增量备份"}
                       </Button>
                     ) : (
                       acc.have_chat && (
@@ -385,7 +392,7 @@ export function HomePage({
                           onClick={() => onStartBackup(acc)}
                         >
                           <UploadCloud className="size-3.5" />
-                          选择备份
+                          增量备份
                         </Button>
                       )
                     )}

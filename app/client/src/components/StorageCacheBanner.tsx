@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, FolderSearch, HardDrive, Loader2, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { RedundantDirsCleanupDialog } from "@/components/RedundantDirsCleanupDialog";
@@ -44,6 +44,7 @@ export function StorageCacheBanner({
   onReviewMigration,
 }: StorageCacheBannerProps) {
   const [report, setReport] = useState<StorageTempCacheReport | null>(null);
+  const [backgroundScanning, setBackgroundScanning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [includeMediaCache, setIncludeMediaCache] = useState(false);
@@ -53,9 +54,16 @@ export function StorageCacheBanner({
   const [pendingRedundantDirs, setPendingRedundantDirs] = useState<RedundantImportedDir[] | null>(
     null
   );
+  const reqSeqRef = useRef(0);
 
   const applyReport = useCallback(
     (next: StorageTempCacheReport, nextReadonlyBlocked?: boolean) => {
+      if (next.scanning) {
+        setBackgroundScanning(true);
+        setReport((prev) => (prev && !prev.scanning ? prev : next));
+        return;
+      }
+      setBackgroundScanning(false);
       setReport(next);
       if (nextReadonlyBlocked !== undefined) {
         setReadonlyBlocked(nextReadonlyBlocked);
@@ -71,16 +79,20 @@ export function StorageCacheBanner({
 
   const loadStats = useCallback(
     async (force = false) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const res = await api.getTempCacheStats(force ? { force: true } : undefined);
+        if (seq !== reqSeqRef.current) return;
         if (res.code === API_CODE.OK) {
           applyReport(res);
         }
       } catch {
         // ignore transient poll failure
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [applyReport]
@@ -90,14 +102,14 @@ export function StorageCacheBanner({
     void loadStats();
   }, [loadStats, refreshSignal]);
 
-  // 首次全量扫描在后台进行（慢 NAS 可达数分钟）：占位报告不渲染数值，定时重拉
+  // 首次或后台全量扫描进行中（慢 NAS 可达数分钟）：已有稳定报告时保持原视图不闪烁，定时静默重拉更新
   useEffect(() => {
-    if (!report?.scanning) return;
+    if (!backgroundScanning && !report?.scanning) return;
     const timer = setInterval(() => {
       void loadStats();
     }, 10_000);
     return () => clearInterval(timer);
-  }, [report?.scanning, loadStats]);
+  }, [backgroundScanning, report?.scanning, loadStats]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

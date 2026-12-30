@@ -1,4 +1,4 @@
-# 飞牛 fnOS 单容器（all-in-one，推荐）：protocol + app 同容器、版本绑定、看门狗自愈。
+# 飞牛 fnOS 单容器（all-in-one，推荐）：Go amicite-protocol 监督控制面 (:20367) + 独立协议底座 (:20365) + app (:20385) 同容器运行。
 # 数据目录与旧双容器一致（/vol1/1000/Amicite 下 data/ 与 protocol-data/），可直接沿用。
 # 回滚：改回 deploy/fnos/docker-compose.yml（双容器）即可。
 # 前置：停用飞牛原生「微备份」释放 8015/20365 端口，否则容器启动时会明确报错停止。
@@ -20,6 +20,8 @@ services:
       # 切勿将 20385 端口转发/反代到公网。设置后访问管理功能需先验证口令。
       WX_ADMIN_PASSWORD: "${WX_ADMIN_PASSWORD:-}"
       WX_ADDR: ":${WX_PORT:-20385}"
+      WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://127.0.0.1:20367}"
+      AMICITE_PROTO_ADDR: ":20367"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-FNOS}"
       DEVICE_NAME: "${WX_DEVICE_NAME:-FNOS}"
       backUpIp: "${BACKUP_IP:-}"

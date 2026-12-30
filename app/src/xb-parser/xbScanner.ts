@@ -4,6 +4,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { XbAccountLookupPort } from "../domain/ports.js";
 import {
+  findIosManifestCandidates,
+  inspectIosManifestAccounts,
+} from "./iosBackupParser.js";
+import {
   MAX_SCAN_DEPTH,
   normalizeWxBackupMediaUrl,
   normalizeWxBackupTimestamp,
@@ -70,7 +74,7 @@ function openProbeAndWrapReadOnly(uriOrPath: string): {
   db: DatabaseSync;
   close: () => void;
 } {
-  const db = new DatabaseSync(uriOrPath, { readOnly: true, readBigInts: true });
+  const db = new DatabaseSync(uriOrPath, { readOnly: true, readBigInts: true, timeout: 5000 });
   try {
     db.prepare("SELECT name FROM sqlite_master LIMIT 1").get();
   } catch (err) {
@@ -130,7 +134,7 @@ export function openWxBackupDbReadOnly(xbPath: string): {
           }
         }
       }
-      const db = new DatabaseSync(tmpXb, { readOnly: true, readBigInts: true });
+      const db = new DatabaseSync(tmpXb, { readOnly: true, readBigInts: true, timeout: 5000 });
       return {
         db,
         close: () => {
@@ -355,13 +359,23 @@ function inspectXbAccount(xbPath: string, store: XbAccountLookupPort): WxBackupS
   }
 }
 
+export function expandHomeTildePath(rawPath: string): string {
+  const trimmed = (rawPath || "").trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 export function scanWxBackupFolder(
   folderPath: string,
   store: XbAccountLookupPort
 ): WxBackupScanResult {
-  const resolved = path.resolve((folderPath || "").trim());
-  if (!folderPath || !folderPath.trim()) {
-    throw new Error("请先输入或选择微备份数据目录路径");
+  const expanded = expandHomeTildePath(folderPath);
+  const resolved = path.resolve(expanded);
+  if (!expanded) {
+    throw new Error("请先输入或选择备份数据目录路径");
   }
   if (!fs.existsSync(resolved)) {
     throw new Error(`目录不存在：${resolved}`);
@@ -392,14 +406,37 @@ export function scanWxBackupFolder(
     }
   }
 
+  const { plainManifests, encryptedManifests } = findIosManifestCandidates(resolved);
+  for (const manifestPath of plainManifests) {
+    try {
+      const iosAccounts = inspectIosManifestAccounts(manifestPath, store, openWxBackupDbReadOnly);
+      for (const acc of iosAccounts) {
+        const prev = byWxid.get(acc.wxid);
+        if (!prev || acc.messages_count > prev.messages_count) {
+          byWxid.set(acc.wxid, acc);
+        }
+      }
+    } catch (err) {
+      hints.push(
+        `跳过无法读取的 iPhone 本地备份 (${path.basename(path.dirname(manifestPath))}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+  }
+
   const accounts = [...byWxid.values()].sort((a, b) => b.messages_count - a.messages_count);
   if (accounts.length === 0) {
-    if (detectEncryptedBackupHint(resolved)) {
+    if (encryptedManifests.length > 0) {
       hints.push(
-        "检测到微信加密传输临时文件（Backup.db / BAK_0_TEXT），但未找到微备份已解析的 <wxid>.xb 数据库，请选择包含 .xb 文件的微备份账号目录或 shares 目录"
+        "检测到已加密的 iPhone 访达本地备份（Manifest.db 已加密）：请在 Mac 访达（Finder）连接 iPhone 后取消勾选「加密本地备份」并备份一次，即可免微信数据库密钥直接导入全部历史记录"
+      );
+    } else if (detectEncryptedBackupHint(resolved)) {
+      hints.push(
+        "检测到微信加密传输临时文件（Backup.db / BAK_0_TEXT），但未找到已解析的 <wxid>.xb 或未加密 iPhone 本地备份目录"
       );
     } else {
-      hints.push("该目录下未发现有效的微备份数据库（<wxid>.xb）");
+      hints.push("该目录下未发现有效的微备份数据库（<wxid>.xb）或未加密 iPhone 本地备份（Manifest.db）");
     }
   }
 

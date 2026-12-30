@@ -117,12 +117,29 @@ export function createTransportDriver(
     qrCancelledGraceMs: cfg.qrCancelledGraceMs,
   };
   if (cfg.allInOne && protocolUrl) {
+    const s6Reset = createAllInOneProtocolReset(
+      protocolUrl,
+      cfg.protocolRestartRequestFile || "/run/amicite/protocol-restart.request"
+    );
+    const fastCoreOrS6Reset = async (): Promise<boolean> => {
+      try {
+        const restartUrl = `${protocolUrl.replace(/\/+$/, "")}/api/app/restart`;
+        const res = await fetch(restartUrl, {
+          method: "GET",
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (res.ok) {
+          const body = (await res.json().catch(() => null)) as { code?: number } | null;
+          if (body?.code === 1) return true;
+        }
+      } catch {
+        // Go supervisor unreachable -> fall back to s6 service restart
+      }
+      return s6Reset();
+    };
     return new DirectProtocolDriver(protocolUrl, {
       ...timeoutOpts,
-      resetProtocolProcess: createAllInOneProtocolReset(
-        protocolUrl,
-        cfg.protocolRestartRequestFile || "/run/amicite/protocol-restart.request"
-      ),
+      resetProtocolProcess: fastCoreOrS6Reset,
     });
   }
   return new DirectProtocolDriver(protocolUrl, timeoutOpts);

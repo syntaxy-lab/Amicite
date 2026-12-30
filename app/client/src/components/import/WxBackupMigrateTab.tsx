@@ -82,7 +82,7 @@ interface WxBackupMigrateTabProps {
   autoPromptCleanupNonce?: number;
   onFolderPathChange: (value: string) => void;
   onOpenFolderPicker: () => void;
-  onScanFolder: () => void;
+  onScanFolder: (overridePath?: string) => void;
   onToggleWxid: (wxid: string, checked: boolean) => void;
   onMediaModeChange: (mode: "copy" | "reference") => void;
   onCancelWxBackup: (targetWxids?: string[]) => void;
@@ -328,9 +328,23 @@ export function WxBackupMigrateTab({
   return (
     <>
       <div className="space-y-1.5">
-        <Label htmlFor="wxbackup-folder-input" className="text-xs">
-          原微备份文件夹路径（支持 shares、WeChatFiles 或单个 wxid 目录）
-        </Label>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label htmlFor="wxbackup-folder-input" className="text-xs">
+            备份文件夹路径（支持 iPhone 访达本地备份目录 或 原微备份 WeChatFiles）
+          </Label>
+          <button
+            type="button"
+            disabled={migrating || scanning}
+            onClick={() => {
+              const iosDefault = "~/Library/Application Support/MobileSync/Backup";
+              onFolderPathChange(iosDefault);
+              onScanFolder(iosDefault);
+            }}
+            className="text-[11px] font-medium text-primary hover:underline disabled:opacity-50"
+          >
+            一键填入 Mac 默认 iPhone 备份目录
+          </button>
+        </div>
         <div className="flex items-center gap-2">
           <Input
             id="wxbackup-folder-input"
@@ -342,7 +356,7 @@ export function WxBackupMigrateTab({
                 onScanFolder();
               }
             }}
-            placeholder="/protocol-shares 或 /path/to/WeChatFiles"
+            placeholder="~/Library/Application Support/MobileSync/Backup 或 /path/to/WeChatFiles"
             className="font-mono text-xs"
             disabled={migrating || scanning}
           />
@@ -359,7 +373,7 @@ export function WxBackupMigrateTab({
             type="button"
             variant="secondary"
             disabled={migrating || scanning || !folderPath.trim()}
-            onClick={onScanFolder}
+            onClick={() => onScanFolder()}
           >
             {scanning ? (
               <>
@@ -433,6 +447,11 @@ export function WxBackupMigrateTab({
                         <span className="font-mono text-[11px] text-muted-foreground">
                           {acc.wxid}
                         </span>
+                        {acc.source_kind === "ios_backup" && (
+                          <Badge variant="outline" className="text-[10px] border-primary/40 text-primary">
+                            iPhone 本地备份 · 免密钥
+                          </Badge>
+                        )}
                         {acc.already_exists && (
                           <Badge variant="secondary" className="text-[10px]">
                             增量合并（已有 {acc.existing_messages.toLocaleString()} 条）

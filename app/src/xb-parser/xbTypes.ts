@@ -311,6 +311,8 @@ export interface WxBackupScanAccount {
   nickname: string;
   alias?: string;
   head?: string;
+  source_kind?: "wxbackup_xb" | "ios_backup";
+  ios_account_hash?: string;
   xb_path: string;
   account_dir: string;
   media_root_dir: string;

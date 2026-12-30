@@ -146,8 +146,10 @@ export class BackupCoordinator {
     const recommendedSinceTime = latestMsgTime || lastBackupTime || 0;
     const transferMode = this.getTransferMode(wxid);
     const protocolLastTime = this.lastObservedRemoteLastTime.get(wxid) ?? 0;
+    const isXWeChatPullMode = Boolean(transferMode?.startsWith("xwechat"));
     const isPushOnlyMode = transferMode === "v3.5" || transferMode === "migration";
-    const protocolHasCheckpoint = protocolLastTime > 0 && !isPushOnlyMode;
+    const protocolHasCheckpoint =
+      isXWeChatPullMode || (protocolLastTime > 0 && !isPushOnlyMode);
     return {
       latest_msg_time: latestMsgTime,
       last_backup_time: lastBackupTime,
@@ -161,6 +163,23 @@ export class BackupCoordinator {
       protocol_last_time: protocolLastTime,
       protocol_has_checkpoint: protocolHasCheckpoint,
     };
+  }
+
+  async configureAccountKey(
+    wxid: string,
+    opts: { passphrase?: string; rawKey?: string }
+  ): Promise<{ verifiedDbs: number }> {
+    const clean = (wxid || "").trim();
+    if (!clean) {
+      throw new Error("缺少账号标识");
+    }
+    if (!this.driver.isConfigured() || !this.driver.configureAccountKey) {
+      throw new Error("当前协议驱动不支持本地数据库密钥绑定");
+    }
+    const res = await this.driver.configureAccountKey(clean, opts);
+    this.suppressedAutoIngestWxids.delete(clean);
+    this.lastCheckedReadyFingerprint.delete(clean);
+    return res;
   }
 
   isAccountParsingOrFinalizing(wxid: string): boolean {
@@ -501,7 +520,7 @@ export class BackupCoordinator {
               store: this.store,
               localMediaDir: this.localMediaDir,
               wxid: canonicalWxid,
-              useCache: false,
+              useCache: true,
             });
             if (xbState.hasUnsyncedChanges) return false;
           }
@@ -747,11 +766,16 @@ export class BackupCoordinator {
       return runLocalOrganize(this.getRunnerDeps(), req, mode);
     }
 
+    const isXWeChatPullMode = Boolean(this.getTransferMode(wxid)?.startsWith("xwechat"));
     const initialStage: BackupProgressState["stage"] =
-      !req.syncExistingOnly && this.driver.prepareRemoteBackup ? "waiting_phone" : "fetching";
+      !req.syncExistingOnly && this.driver.prepareRemoteBackup && !isXWeChatPullMode
+        ? "waiting_phone"
+        : "fetching";
     const initialMsg =
       initialStage === "waiting_phone"
         ? "等待手机端发起备份：请在手机微信「我 → 设置 → 聊天 → 聊天记录迁移与备份 → 备份到电脑」中选择「全部备份」或「选择聊天备份」"
+        : isXWeChatPullMode && !req.syncExistingOnly
+        ? "正在触发容器内微信增量扫描与实时 WAL 日志合并..."
         : "正在获取待同步会话列表...";
 
     const controller = new AbortController();

@@ -6,6 +6,10 @@ export interface QrLoginStartResult {
   qrData: string;
   expiresAt: number;
   state: LoginQrState;
+  /** 是否为免扫码手机推送确认登录（status=2 且无二维码） */
+  pushLogin?: boolean;
+  /** 底层协议网关返回的定制引导提示文案 */
+  message?: string;
 }
 
 export interface QrLoginPollResult {
@@ -14,6 +18,8 @@ export interface QrLoginPollResult {
   expiresAt?: number;
   message?: string;
   accountOnline?: boolean;
+  /** 是否为免扫码手机推送确认登录 */
+  pushLogin?: boolean;
   /** 协议返回了不同目标，禁止上层按列表兜底认领。 */
   targetMismatch?: boolean;
   account?: {
@@ -112,6 +118,7 @@ export interface RemoteBackupStatus {
 export interface RemoteBackupPrepareResult {
   triggerMode: "pc_pull" | "phone_push";
   transferMode?: string;
+  keyRequired?: boolean;
   status: RemoteBackupStatus;
 }
 
@@ -131,6 +138,8 @@ export interface WeChatTransportDriver {
   isAvailable(timeoutMs?: number): Promise<boolean>;
   /** 是否有正在扫码/确认中的登录会话（看门狗重启前须让行，避免杀掉登录会话） */
   hasActiveQrLogin?(): boolean;
+  hasQrSession?(sessionId: string): boolean;
+  discardQrSession?(sessionId: string): void;
 
   startQrLogin(
     wxidHint?: string,
@@ -151,6 +160,10 @@ export interface WeChatTransportDriver {
   prepareRemoteBackup?(wxid: string, signal?: AbortSignal): Promise<RemoteBackupPrepareResult>;
   pollRemoteBackup?(wxid: string, signal?: AbortSignal): Promise<RemoteBackupStatus>;
   abortRemoteBackup?(wxid: string): Promise<void>;
+  configureAccountKey?(
+    wxid: string,
+    opts: { passphrase?: string; rawKey?: string }
+  ): Promise<{ verifiedDbs: number }>;
 
   listRemoteSessions(wxid: string): Promise<RemoteSessionDescriptor[]>;
   streamSessionMessages(

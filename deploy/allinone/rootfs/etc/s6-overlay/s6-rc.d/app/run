@@ -1,18 +1,5 @@
 #!/command/with-contenv sh
 # with-contenv 注入容器环境（WX_ADDR/AMICITE_ALLINONE 等），否则 s6 默认清环境。
-# 等待 protocol 就绪再启动 app（最长 120s）；超时仍启动进入归档模式，
-# app 内置看门狗会持续探活并自动重启挂起的 protocol。
-deadline=$(( $(date +%s) + 120 ))
-while true; do
-  remaining=$((deadline - $(date +%s)))
-  if [ "$remaining" -le 0 ]; then
-    echo "[app] WARNING: protocol gateway not ready after 120s, starting app anyway (watchdog will keep retrying)" >&2
-    break
-  fi
-  if node -e "fetch('http://127.0.0.1:20365/api/wx/list',{signal:AbortSignal.timeout(Math.min(15000, ${remaining} * 1000))}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-    echo "[app] protocol gateway ready"
-    break
-  fi
-  sleep 2
-done
+# 立即启动 app（无需阻塞等待 protocol /api/wx/list 最长 120s），
+# 使网页端与本地协议回环服务毫秒级就绪；protocol 就绪态由内置看门狗与异步同步自动接管。
 exec /entrypoint.sh

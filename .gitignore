@@ -30,3 +30,4 @@ protocol-bridge/data/
 
 # OS / editor noise
 .DS_Store
+amicite-protocol/bin/

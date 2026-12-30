@@ -3,7 +3,7 @@
 exec node <<'JS'
 const net = require("node:net");
 const dgram = require("node:dgram");
-for (const [transport, ports] of [["TCP", [20365, 8015, 8011, 9014]], ["UDP", [8011, 24011]]]) {
+for (const [transport, ports] of [["TCP", [20367, 20365, 8015, 8011, 9014]], ["UDP", [8011, 24011]]]) {
   for (const port of ports) {
     const socket = transport === "UDP" ? dgram.createSocket("udp4") : net.createServer();
     socket.once("error", err => {

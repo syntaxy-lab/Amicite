@@ -58,7 +58,7 @@ export function ImportArchiveDialog({
               导入历史备份数据
             </DialogTitle>
             <DialogDescription>
-              支持直接扫描原「微备份」文件夹自动解析迁移，或导入兰言导出的{" "}
+              支持免密钥直读 <span className="font-medium text-foreground">iPhone 访达本地未加密备份</span>、扫描原「微备份」文件夹自动迁移，或导入兰言{" "}
               <span className="font-mono text-foreground">.tar.gz</span> /{" "}
               <span className="font-mono text-foreground">.db</span> 归档文件。
             </DialogDescription>
@@ -75,7 +75,7 @@ export function ImportArchiveDialog({
                 disabled={s.uploading || s.isArchiveServerRunning || s.migrating}
               >
                 <FolderSearch className="size-3.5" />
-                微备份目录迁移
+                iPhone 备份 / 微备份目录
               </TabsTrigger>
               <TabsTrigger
                 value="archive"
@@ -117,7 +117,7 @@ export function ImportArchiveDialog({
                 autoPromptCleanupNonce={s.autoPromptCleanupNonce}
                 onFolderPathChange={s.setFolderPath}
                 onOpenFolderPicker={() => s.setFolderPickerOpen(true)}
-                onScanFolder={() => void s.handleScanFolder()}
+                onScanFolder={(overridePath) => void s.handleScanFolder(overridePath)}
                 onToggleWxid={s.toggleWxid}
                 onMediaModeChange={s.setMediaMode}
                 onCancelWxBackup={(wxids) => void s.handleCancelWxBackup(wxids)}
@@ -235,9 +235,9 @@ export function ImportArchiveDialog({
 
       <FolderPickerDialog
         open={s.folderPickerOpen}
-        initialPath={s.folderPath || "/protocol-shares"}
-        title="选择微备份数据目录"
-        description="选择原微备份保存的 WeChatFiles 或单个 wxid 账号目录"
+        initialPath={s.folderPath || "~"}
+        title="选择 iPhone 访达备份目录或微备份目录"
+        description="可选择 Mac 默认 iPhone 本地备份目录 (MobileSync/Backup) 或原微备份 WeChatFiles 目录"
         onOpenChange={s.setFolderPickerOpen}
         onSelect={(picked) => {
           s.setFolderPath(picked);

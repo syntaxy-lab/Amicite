@@ -146,6 +146,20 @@ function buildTempCacheKey(
   return parts.join("|");
 }
 
+function findLatestSettledReportForBaseKey(
+  baseKey: string
+): StorageTempCacheReport | undefined {
+  let best: { report: StorageTempCacheReport; expiresAt: number } | undefined;
+  for (const [key, entry] of tempCacheReportCache.entries()) {
+    if (key !== baseKey && !key.startsWith(`${baseKey}|`)) continue;
+    if (entry.report.scanning) continue;
+    if (!best || entry.expiresAt > best.expiresAt) {
+      best = entry;
+    }
+  }
+  return best?.report;
+}
+
 export function invalidateStorageTempCache(cfg?: AppConfig, store?: SqliteStore): void {
   if (cfg && store) {
     const baseKey = buildTempCacheBaseKey(cfg, store);
@@ -245,20 +259,52 @@ function normalizeMediaSuffixKeys(rawUrl: string): string[] {
   return [...keys];
 }
 
+const accountReferencedMediaCache = new WeakMap<
+  SqliteStore,
+  Map<string, { sig: string; keys: string[] }>
+>();
+
 async function collectAllReferencedMediaKeysAsync(store: SqliteStore): Promise<Set<string>> {
+  let perStore = accountReferencedMediaCache.get(store);
+  if (!perStore) {
+    perStore = new Map();
+    accountReferencedMediaCache.set(store, perStore);
+  }
   const keys = new Set<string>();
+  const seenWxids = new Set<string>();
   for (const u of store.listUsers()) {
+    seenWxids.add(u.wxid);
     const db = store.findAccountDb(u.wxid);
-    if (!db) continue;
+    if (!db) {
+      perStore.delete(u.wxid);
+      continue;
+    }
     using _lease = store.leaseAccountDb(u.wxid, db);
+    const summary = db.getSummary();
+    const sig = `${summary.messages_count}:${summary.sessions_count}:${summary.last_time}:${db.getMaxMessageRowid()}`;
+    const cached = perStore.get(u.wxid);
+    if (cached && cached.sig === sig) {
+      for (const k of cached.keys) {
+        keys.add(k);
+      }
+      continue;
+    }
+    const accountKeys = new Set<string>();
     for (const chunk of db.iterateReferencedMediaUrlChunks(10_000)) {
       for (const url of chunk) {
         if (!url.includes("MigrationFiles") && !url.includes("%")) continue;
         for (const k of normalizeMediaSuffixKeys(url)) {
+          accountKeys.add(k);
           keys.add(k);
         }
       }
       await yieldToEventLoop();
+    }
+    perStore.set(u.wxid, { sig, keys: [...accountKeys] });
+  }
+  for (const cachedWxid of perStore.keys()) {
+    if (!seenWxids.has(cachedWxid)) {
+      perStore.delete(cachedWxid);
     }
   }
   return keys;
@@ -748,7 +794,7 @@ function verifyXbCoverageAgainstDb(
     store,
     xbPath,
     canonicalWxid,
-    useCache: false,
+    useCache: true,
   });
   return { synced: fastSynced.synced, hasRows: fastSynced.hasRows };
 }
@@ -1048,6 +1094,11 @@ async function scanCleanupTargets(
   for (const root of scannedRoots) {
     const rootAcc = getRootAcc(root);
     const isProtocolRoot = isProtocolUploadRoot(cfg, root);
+    // 只要任一账号处于协议接收或解密写库保护期，严格跳过协议共享卷内所有 .xb 打开操作，
+    // 杜绝 SQLite WAL 读事务快照锁与 WxBackup 解密写库争用引发 backup_status=223（数据库出错）。
+    if (isProtocolRoot && activeUploadSet.size > 0) {
+      continue;
+    }
     const directXbDirs = await findDirectXbAccountDirsInRoot(root);
     for (const direct of directXbDirs) {
       const directReal = safeRealpathSync(direct.dir);
@@ -1120,7 +1171,7 @@ async function scanCleanupTargets(
         store,
         localMediaDir: root,
         wxid: canonicalWxid,
-        useCache: false,
+        useCache: true,
       });
       if (xbState.hasUnsyncedChanges) {
         const coveredByImport =
@@ -1267,7 +1318,7 @@ async function scanCleanupTargets(
         isProtocolUploadRoot(cfg, r) &&
         (recReal === r || recReal.startsWith(`${r}${path.sep}`))
     );
-    if (isUnderProtocol && isAccountDirActiveUpload(store, rec.raw_wxid, activeUploadSet)) {
+    if (isUnderProtocol && activeUploadSet.size > 0) {
       continue;
     }
     const evalRes = await evaluateRedundantSourceDir({
@@ -1344,6 +1395,7 @@ export async function inspectStorageTempCache(params: {
       if (clean) activeImportSet.add(clean);
     }
   }
+  const baseKey = buildTempCacheBaseKey(cfg, store);
   const cacheKey = buildTempCacheKey(cfg, store, activeUploadSet, minEncryptedAgeMs);
 
   const scanningReport = (): StorageTempCacheReport => ({
@@ -1364,6 +1416,15 @@ export async function inspectStorageTempCache(params: {
   const staleReport = !bypassCache
     ? tempCacheReportCache.get(cacheKey)?.report
     : undefined;
+  const settledFallback =
+    !bypassCache && !staleReport && params.backgroundFirstScan
+      ? findLatestSettledReportForBaseKey(baseKey)
+      : undefined;
+  const nonBlockingFallback = staleReport
+    ? staleReport
+    : settledFallback
+    ? { ...settledFallback, active_upload: activeUploadSet.size > 0 }
+    : undefined;
   // force 刷新先递增代际，使此前启动的后台扫描完成时不得覆盖 force 结果；
   // 普通扫描记录启动代际，invalidate/清理写回后旧扫描不得复活旧报告。
   const scanGeneration = bypassCache
@@ -1377,11 +1438,11 @@ export async function inspectStorageTempCache(params: {
     const pending = tempCacheInFlight.get(cacheKey);
     if (pending) {
       // 已有扫描在跑：有旧报告就先返回旧的，不让轮询请求排队等全量扫描。
-      return staleReport ?? (params.backgroundFirstScan ? scanningReport() : pending);
+      return nonBlockingFallback ?? (params.backgroundFirstScan ? scanningReport() : pending);
     }
     if (params.backgroundFirstScan && scanQueue) {
       // 不同缓存键也不堆积后台任务，下一次轮询再尝试。
-      return staleReport ?? scanningReport();
+      return nonBlockingFallback ?? scanningReport();
     }
   }
 
@@ -1486,15 +1547,15 @@ export async function inspectStorageTempCache(params: {
     }
     if (params.backgroundFirstScan) {
       // 首次扫描在慢 NAS/大账号上可达数分钟（实测 480s），同步等待会堵住
-      // 页面轮询并与扫码登录抢 IO。后台扫描，先返回 scanning 占位，
-      // 前端下一轮轮询即可拿到真实报告（扫描结果会写回缓存）。
+      // 页面轮询并与扫码登录抢 IO。后台扫描，若同库已有已就绪报告则平滑返回（不回退至空占位），
+      // 否则返回 scanning 占位由前端下一轮轮询获取。
       task.catch((err: unknown) => {
         appLogStore.warn(
           "app",
           `存储缓存后台扫描失败：${err instanceof Error ? err.message : String(err)}`
         );
       });
-      return scanningReport();
+      return nonBlockingFallback ?? scanningReport();
     }
   }
   return task;

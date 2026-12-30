@@ -1,6 +1,17 @@
 #!/command/with-contenv sh
-# with-contenv 注入容器环境（backUpIp 等），否则 s6 默认清环境。
-# 微信协议网关（闭源二进制，root 运行，与双容器模式一致）
-cd /var/apps/WxBackup/var || exit 1
-echo "[protocol] starting WxBackup..."
-exec ./WxBackup
+# with-contenv 注入容器环境（WX_DEVICE_NAME / AMICITE_PROTO_* / backUpIp 等），s6 监督常驻运行。
+# Go amicite-protocol 控制面 (:20367) 托管并守护底层 Mac 微信协议扫码 & 滑块验证内核 (:20365)
+PROTO_DATA="${AMICITE_PROTO_DATA:-/data/protocol}"
+mkdir -p "$PROTO_DATA"
+if [ -d /var/apps/WxBackup/var ]; then
+  cd /var/apps/WxBackup/var || exit 1
+else
+  cd "$PROTO_DATA" || exit 1
+fi
+echo "[protocol] starting Go amicite-protocol supervisor (addr=${AMICITE_PROTO_ADDR:-:20367}, data=${PROTO_DATA})..."
+exec /usr/local/bin/amicite-protocol \
+  -addr "${AMICITE_PROTO_ADDR:-:20367}" \
+  -mode "${AMICITE_PROTO_MODE:-auto}" \
+  -data-dir "$PROTO_DATA" \
+  -bakchat-tcp "${AMICITE_BAKCHAT_TCP:-:8011}" \
+  -bakchat-udp "${AMICITE_BAKCHAT_UDP:-:24011}"

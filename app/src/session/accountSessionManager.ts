@@ -1,3 +1,4 @@
+import { isQrPrewarmDisabled } from "../core/config.js";
 import { appLogStore } from "../core/logger.js";
 import type { SqliteStore } from "../db/sqliteStore.js";
 import type { AppEventBus } from "../events/eventBus.js";
@@ -29,6 +30,9 @@ export interface LoginSessionSnapshot {
   state: LoginQrState;
   qrData: string;
   qrChanged?: boolean;
+  pushLogin?: boolean;
+  passedCaptcha?: boolean;
+  confirmingSince?: number;
   accountOnline?: boolean;
   expiresAt: number;
   nextRefreshAt?: number;
@@ -39,6 +43,7 @@ export interface LoginSessionSnapshot {
     alias?: string;
     head: string;
   };
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -54,6 +59,7 @@ export class AccountSessionManager {
   private readonly activeQrByTarget = new Map<string, string>();
   private readonly cooldownUntilByTarget = new Map<string, number>();
   private readonly inFlightQrByTarget = new Map<string, Promise<LoginSessionSnapshot>>();
+  private readonly lastPrewarmAtByTarget = new Map<string, number>();
   private readonly deletedWxids = new Set<string>();
   private readonly manualLoggedOutWxids = new Set<string>();
   private logoutEpoch = 0;
@@ -65,7 +71,18 @@ export class AccountSessionManager {
   private syncVersion = 0;
   private lastAccountSyncAt = 0;
   private lastRemoteAccounts: RemoteAccountDescriptor[] = [];
+  private pendingRemoteMutations = 0;
+  private remoteMutationTail: Promise<void> = Promise.resolve();
+  private fastWatchUntil = 0;
   private onRemoteAccounts?: (accounts: RemoteAccountDescriptor[]) => void;
+
+  hasPendingRemoteMutations(): boolean {
+    return this.pendingRemoteMutations > 0;
+  }
+
+  isInFastWatchWindow(now = Date.now()): boolean {
+    return now < this.fastWatchUntil;
+  }
 
   setRemoteAccountsObserver(observer: (accounts: RemoteAccountDescriptor[]) => void): void {
     this.onRemoteAccounts = observer;
@@ -183,16 +200,22 @@ export class AccountSessionManager {
     await this.driver.stopCaptcha?.(sessionId, opts);
   }
 
+  private discardSession(id: string): void {
+    this.clearActiveQrForSession(id);
+    this.loginSessions.delete(id);
+    this.driver.discardQrSession?.(id);
+  }
+
   private pruneExpiredSessions(now = Date.now()): void {
     for (const [id, sess] of this.loginSessions) {
-      if (now - sess.updatedAt > LOGIN_SESSION_TTL_MS) {
-        this.loginSessions.delete(id);
+      if (now - sess.createdAt > LOGIN_SESSION_TTL_MS && !this.polls.has(id)) {
+        this.discardSession(id);
       }
     }
     while (this.loginSessions.size >= MAX_LOGIN_SESSIONS) {
-      const oldestKey = this.loginSessions.keys().next().value as string | undefined;
+      const oldestKey = [...this.loginSessions.keys()].find((id) => !this.polls.has(id));
       if (!oldestKey) break;
-      this.loginSessions.delete(oldestKey);
+      this.discardSession(oldestKey);
     }
   }
 
@@ -209,23 +232,22 @@ export class AccountSessionManager {
     for (const key of targetKeys) {
       const sid = this.activeQrByTarget.get(key);
       if (sid) {
-        this.loginSessions.delete(sid);
-        this.activeQrByTarget.delete(key);
+        this.discardSession(sid);
       }
       this.cooldownUntilByTarget.delete(key);
     }
     if (wxid) {
       for (const [sid, sess] of this.loginSessions) {
         if (!sess.targetWxid || sess.targetWxid === wxid || sess.account?.wxid === wxid) {
-          this.loginSessions.delete(sid);
+          this.discardSession(sid);
         }
       }
     }
   }
 
   private isDeleted(wxid: string): boolean {
-    return this.collectIdentityGroup(wxid).some((id) =>
-      this.deletedWxids.has(id) || this.store.getKV(`deleted_account:${id}`) === "1"
+    return this.collectIdentityGroup(wxid).some(
+      (id) => this.deletedWxids.has(id) || this.store.getKV(`deleted_account:${id}`) === "1"
     );
   }
 
@@ -248,11 +270,20 @@ export class AccountSessionManager {
     const requestedAt = Date.now();
     try {
       const users = await this.driver.listRemoteAccounts();
-      if (!Array.isArray(users) || Date.now() - requestedAt > RAW_LIST_MAX_AGE_MS ||
-          users.some((u) => !u?.wxid?.trim() || !Number.isFinite(u.status))) return undefined;
+      if (
+        !Array.isArray(users) ||
+        Date.now() - requestedAt > RAW_LIST_MAX_AGE_MS ||
+        users.some((u) => !u?.wxid?.trim() || !Number.isFinite(u.status))
+      ) {
+        return undefined;
+      }
       return { requestedAt, users };
     } catch (err) {
-      appLogStore.warn("app", "读取协议账号列表失败", err instanceof Error ? err.message : undefined);
+      appLogStore.warn(
+        "app",
+        "读取协议账号列表失败",
+        err instanceof Error ? err.message : undefined
+      );
       return undefined;
     }
   }
@@ -263,8 +294,11 @@ export class AccountSessionManager {
     if (!raw || Date.now() - raw.requestedAt > RAW_LIST_MAX_AGE_MS) return undefined;
     const online = raw.users.filter((u) => u.status === 1);
     const ids = target && this.collectIdentityGroup(target);
-    const match = ids ? online.find((u) => ids.includes(u.wxid)) :
-      online.length === 1 ? online[0] : undefined;
+    const match = ids
+      ? online.find((u) => ids.includes(u.wxid))
+      : online.length === 1
+      ? online[0]
+      : undefined;
     if (!match || this.isDeleted(match.wxid)) return undefined;
     const wxid = this.store.resolveCanonicalWxid(match.wxid);
     const user = this.store.getUser(wxid);
@@ -281,17 +315,26 @@ export class AccountSessionManager {
     this.store.upsertAccountProfile({ ...acc, status: 1 });
     for (const id of this.collectIdentityGroup(acc.wxid)) {
       this.deletedWxids.delete(id);
-      if (this.store.getKV(`deleted_account:${id}`)) this.store.setKV(`deleted_account:${id}`, "");
+      if (this.store.getKV(`deleted_account:${id}`)) {
+        this.store.setKV(`deleted_account:${id}`, "");
+      }
     }
     this.setManuallyLoggedOut(acc.wxid, false);
     this.syncVersion++;
     this.inFlightSync = null;
-    this.lastAccountSyncAt = Date.now();
-    this.connStates.set(acc.wxid, { state: "online", checkedAt: Date.now() });
-    appLogStore.info("app", `${isRelogin ? "账号重登成功" : "新账号接入成功"}：${acc.nickname || acc.wxid} (${acc.wxid})`);
+    const now = Date.now();
+    this.lastAccountSyncAt = now;
+    this.fastWatchUntil = Math.max(this.fastWatchUntil, now + 30_000);
+    this.connStates.set(acc.wxid, { state: "online", checkedAt: now });
+    appLogStore.info(
+      "app",
+      `${isRelogin ? "账号重登成功" : "新账号接入成功"}：${acc.nickname || acc.wxid} (${acc.wxid})`
+    );
     this.events.emit({
-      type: "account_changed", wxid: acc.wxid,
-      reason: isRelogin ? "relogin" : "onboarded", status: 1,
+      type: "account_changed",
+      wxid: acc.wxid,
+      reason: isRelogin ? "relogin" : "onboarded",
+      status: 1,
     });
     return isRelogin ? "已重新连接账号" : "扫码接入成功";
   }
@@ -307,11 +350,11 @@ export class AccountSessionManager {
     }
     const now = Date.now();
     const hasLocalUsers = this.store.listUsers().length > 0;
-    if (!opts?.force && !opts?.blocking && hasLocalUsers) {
+    if (!opts?.force && !opts?.blocking && (hasLocalUsers || this.lastAccountSyncAt > 0)) {
       if (now - this.lastAccountSyncAt < ACCOUNT_SYNC_THROTTLE_MS) {
         return this.lastRemoteAccounts;
       }
-      // 本地已有账号时采用后台非阻塞同步（SWR），避免首页/列表每次等待协议端往返，同时保留掉线冷却保护
+      // 本地已有账号或已完成首轮同步时采用后台非阻塞同步（SWR），避免首页/列表每次等待协议端往返
       void this.syncAccountsWithDriver({
         blocking: true,
         respectRecentDisconnect: true,
@@ -455,6 +498,11 @@ export class AccountSessionManager {
       throw new BridgeUnavailableError();
     }
 
+    const existingInFlight = this.inFlightQrByTarget.get(targetKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
     const cooldownUntil = this.cooldownUntilByTarget.get(targetKey) ?? 0;
 
     // 优先复用尚未过期且仍处于扫码等待状态的二维码，避免开关弹窗或冷却期内重复请求微信接口触发 1104 限流
@@ -463,6 +511,8 @@ export class AccountSessionManager {
       const cached = this.loginSessions.get(cachedSid);
       if (
         cached &&
+        this.driver.hasQrSession?.(cachedSid) !== false &&
+        now - cached.createdAt < LOGIN_SESSION_TTL_MS &&
         cached.state === "qr_ready" &&
         cached.qrData &&
         cached.expiresAt - now > 5000 &&
@@ -472,14 +522,7 @@ export class AccountSessionManager {
         cached.nextRefreshAt = Math.max(cached.nextRefreshAt ?? 0, cooldownUntil);
         return cached;
       }
-      if (!cached || cached.state !== "qr_ready" || cached.expiresAt - now <= 5000) {
-        this.activeQrByTarget.delete(targetKey);
-      }
-    }
-
-    const existingInFlight = this.inFlightQrByTarget.get(targetKey);
-    if (existingInFlight) {
-      return existingInFlight;
+      this.discardSession(cachedSid);
     }
 
     const epoch = this.logoutEpoch;
@@ -487,14 +530,19 @@ export class AccountSessionManager {
       const prevTargetConn = targetWxid ? this.connStates.get(targetWxid)?.state : undefined;
       const forceFreshQr = Boolean(
         targetWxid
-          ? this.isDeleted(targetWxid) || this.isManuallyLoggedOut(targetWxid) || prevTargetConn === "reauth_required"
+          ? this.isDeleted(targetWxid) ||
+              this.isManuallyLoggedOut(targetWxid) ||
+              prevTargetConn === "reauth_required"
           : this.manualLoggedOutWxids.size > 0
       );
       const res = await this.driver.startQrLogin(targetWxid, cleanDeviceName, {
         forceFreshQr,
       });
 
-      this.checkLoginEpoch(epoch);
+      if (epoch !== this.logoutEpoch) {
+        this.driver.discardQrSession?.(res.sessionId);
+        throw new LoginSessionMissingError();
+      }
       let state = res.state;
       let immediateAccount: LoginSessionSnapshot["account"];
       if (state === "already_online" || state === "confirmed") {
@@ -507,6 +555,7 @@ export class AccountSessionManager {
       const issuedAt = Date.now();
       const nextRefreshAt = issuedAt + MIN_QR_REFRESH_COOLDOWN_MS;
       this.cooldownUntilByTarget.set(targetKey, nextRefreshAt);
+      const isPushLogin = Boolean(res.pushLogin);
 
       const snapshot: LoginSessionSnapshot = {
         sessionId: res.sessionId,
@@ -515,17 +564,30 @@ export class AccountSessionManager {
         state,
         qrData: res.qrData,
         qrChanged: true,
+        pushLogin: isPushLogin,
+        passedCaptcha: false,
         expiresAt: res.expiresAt,
         nextRefreshAt,
         message:
           immediateAccount
             ? "账号已在线，正在接入..."
+            : res.message
+            ? res.message
+            : state === "scanned"
+            ? isPushLogin
+              ? "已向手机微信发送登录确认通知，请在手机端点击确认登录"
+              : "已扫码，请在手机微信上点击确认登录"
             : state === "confirming"
-            ? "正在确认登录结果"
+            ? "手机端已确认，正在同步登录状态..."
+            : state === "captcha_required"
+            ? "请在下方实时投屏画面中完成滑块安全验证"
+            : state === "lan_verify"
+            ? "请在手机微信上点击「开始验证」完成局域网确认"
             : targetWxid
             ? "请使用手机微信扫码确认重新登录"
             : "请使用手机微信扫描二维码接入账号",
         ...(immediateAccount ? { account: immediateAccount } : {}),
+        createdAt: issuedAt,
         updatedAt: issuedAt,
       };
       this.loginSessions.set(snapshot.sessionId, snapshot);
@@ -583,7 +645,11 @@ export class AccountSessionManager {
       return existing;
     }
 
-    if (existing.expiresAt > 0 && Date.now() > existing.expiresAt && existing.state === "qr_ready") {
+    if (
+      existing.expiresAt > 0 &&
+      Date.now() > existing.expiresAt &&
+      existing.state === "qr_ready"
+    ) {
       this.clearActiveQrForSession(existing.sessionId);
       existing.state = "expired";
       existing.qrChanged = false;
@@ -597,10 +663,14 @@ export class AccountSessionManager {
     const polled = await this.driver.pollQrLogin(sessionId);
     this.checkLoginEpoch(epoch);
     const reported = polled.account?.wxid;
-    if (polled.targetMismatch || (reported && (
-      (existing.targetWxid && !this.collectIdentityGroup(existing.targetWxid).includes(reported)) ||
-      (this.isDeleted(reported) && (polled.state !== "confirmed" || polled.accountOnline !== true))
-    ))) {
+    if (
+      polled.targetMismatch ||
+      (reported &&
+        ((existing.targetWxid &&
+          !this.collectIdentityGroup(existing.targetWxid).includes(reported)) ||
+          (this.isDeleted(reported) &&
+            (polled.state !== "confirmed" || polled.accountOnline !== true))))
+    ) {
       this.clearActiveQrForSession(sessionId);
       existing.state = "error";
       existing.account = undefined;
@@ -610,8 +680,11 @@ export class AccountSessionManager {
       return existing;
     }
     if (wasCaptcha && polled.state !== "captcha_required") {
-      // 安全验证通过或状态流转后主动停止协议端投屏进程，避免继续挂起 Chromium
+      existing.passedCaptcha = true;
       void this.driver.stopCaptcha?.(sessionId, { aborted: false }).catch(() => undefined);
+    }
+    if (polled.pushLogin) {
+      existing.pushLogin = true;
     }
     existing.state = polled.state;
     if (polled.state !== "qr_ready") {
@@ -630,8 +703,10 @@ export class AccountSessionManager {
     }
 
     existing.accountOnline = polled.account ? polled.accountOnline : undefined;
-    if ((polled.state === "confirmed" || polled.state === "already_online") &&
-        existing.accountOnline !== false) {
+    if (
+      (polled.state === "confirmed" || polled.state === "already_online") &&
+      existing.accountOnline !== false
+    ) {
       const acc = polled.account?.wxid
         ? { ...polled.account, wxid: this.store.resolveCanonicalWxid(polled.account.wxid) }
         : await this.resolveOnlineAccount(existing.targetWxid, epoch);
@@ -641,7 +716,6 @@ export class AccountSessionManager {
         existing.account = acc;
         existing.accountOnline = true;
       } else {
-        // 协议端刚确认但账号列表尚未落盘，退回 confirming 等下一次轮询重试，避免前端误判成功并丢号
         existing.state = "confirming";
         existing.message = "登录已确认，正在同步账号信息...";
       }
@@ -681,7 +755,11 @@ export class AccountSessionManager {
           ? "请使用手机微信扫码确认重新登录"
           : "请使用手机微信扫描二维码接入账号");
     } else if (polled.state === "scanned") {
-      existing.message = cleanPolledMsg || "已扫码，请在手机微信上点击确认登录";
+      existing.message =
+        cleanPolledMsg ||
+        (existing.pushLogin
+          ? "已向手机微信发送登录确认通知，请在手机端点击确认登录"
+          : "已扫码，请在手机微信上点击确认登录");
     } else if (polled.state === "cancelled") {
       existing.message = cleanPolledMsg || "已在手机端取消登录";
     } else if (polled.state === "expired") {
@@ -691,9 +769,25 @@ export class AccountSessionManager {
     } else if (polled.state === "captcha_required") {
       existing.message = cleanPolledMsg || "请在下方实时投屏画面中完成滑块安全验证";
     } else if (polled.state === "confirming") {
-      existing.message = cleanPolledMsg || "安全验证已通过，正在完成登录...";
+      existing.confirmingSince ??= Date.now();
+      const confirmingElapsed = Date.now() - existing.confirmingSince;
+      existing.message =
+        cleanPolledMsg ||
+        (existing.passedCaptcha
+          ? "安全验证已通过，正在完成登录..."
+          : confirmingElapsed >= 10_000
+          ? "正在同步通讯录与会话索引，请稍候..."
+          : confirmingElapsed >= 4_000
+          ? "正在与微信服务器建立加密连接..."
+          : "手机端已确认，正在同步登录状态...");
     } else if (polled.state === "lan_verify") {
       existing.message = cleanPolledMsg || "请在手机微信上点击「开始验证」完成局域网确认";
+    } else if (polled.state === "error") {
+      existing.message = cleanPolledMsg || "登录未完成，请点击刷新重试";
+    }
+
+    if (existing.state !== "confirming") {
+      existing.confirmingSince = undefined;
     }
 
     this.events.emit({
@@ -716,7 +810,9 @@ export class AccountSessionManager {
     return { state: u?.status ? "online" : "offline" };
   }
 
-  async refreshAccountConnection(wxid: string): Promise<{ state: AccountConnState; reason?: string }> {
+  async refreshAccountConnection(
+    wxid: string
+  ): Promise<{ state: AccountConnState; reason?: string }> {
     const user = this.store.getUser(wxid);
     if (!user) return { state: "offline", reason: "账号不存在" };
     if (this.isManuallyLoggedOut(wxid)) {
@@ -758,7 +854,11 @@ export class AccountSessionManager {
           // ignore disk-full error
         }
         if (next.state !== "online" && prev === "online") {
-          appLogStore.warn("app", `账号 ${user.nickname || wxid} 已掉线，请扫码重登`, next.reason);
+          appLogStore.warn(
+            "app",
+            `账号 ${user.nickname || wxid} 已掉线，请扫码重登`,
+            next.reason
+          );
         }
         this.events.emit({
           type: "account_changed",
@@ -804,6 +904,63 @@ export class AccountSessionManager {
     await this.driver.deleteAccount(wxid);
   }
 
+  enqueueRemoteAccountDelete(wxid: string, onSettled?: () => void): void {
+    if (!this.driver.isConfigured() || !this.driver.deleteAccount || !wxid) {
+      onSettled?.();
+      return;
+    }
+    this.pendingRemoteMutations += 1;
+    const runDelete = async () => {
+      try {
+        await this.deleteRemoteAccount(wxid);
+      } catch (err) {
+        appLogStore.warn(
+          "app",
+          `后台通知协议端清理账号 ${wxid} 失败，本地账号与备份已移除`,
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        this.pendingRemoteMutations = Math.max(0, this.pendingRemoteMutations - 1);
+        onSettled?.();
+      }
+    };
+    if (this.pendingRemoteMutations === 1) {
+      this.remoteMutationTail = runDelete();
+    } else {
+      this.remoteMutationTail = this.remoteMutationTail.then(runDelete, runDelete);
+    }
+  }
+
+  prewarmQrLogin(deviceName?: string, wxidHint?: string): boolean {
+    if (isQrPrewarmDisabled()) return false;
+    if (!this.driver.isConfigured()) return false;
+    if (this.hasPendingRemoteMutations()) return false;
+    const targetWxid = wxidHint?.trim() || undefined;
+    const cleanDeviceName = deviceName?.trim() || undefined;
+    const targetKey = targetWxid || "__new__";
+    const now = Date.now();
+    if (this.inFlightQrByTarget.has(targetKey)) return false;
+    const cachedSid = this.activeQrByTarget.get(targetKey);
+    if (cachedSid) {
+      const cached = this.loginSessions.get(cachedSid);
+      if (
+        cached &&
+        this.driver.hasQrSession?.(cachedSid) !== false &&
+        cached.state === "qr_ready" &&
+        cached.qrData &&
+        cached.expiresAt - now > 30_000
+      ) {
+        return false;
+      }
+    }
+    if (this.driver.hasActiveQrLogin?.()) return false;
+    if (now < (this.cooldownUntilByTarget.get(targetKey) ?? 0)) return false;
+    if (now - (this.lastPrewarmAtByTarget.get(targetKey) ?? 0) < 45_000) return false;
+    this.lastPrewarmAtByTarget.set(targetKey, now);
+    void this.startQrLogin(targetWxid, cleanDeviceName).catch(() => undefined);
+    return true;
+  }
+
   clearAccountRuntimeState(wxid: string): void {
     if (!wxid) return;
     this.clearQrSessionsForTarget(wxid);
@@ -813,9 +970,15 @@ export class AccountSessionManager {
 
   markAccountDeleted(wxid: string): void {
     if (!wxid) return;
-    this.invalidateAccountRequests();
-    // 路由清理映射前持久化整组 ID，协议端的旧在线记录不能恢复已删除的账号。
-    for (const id of this.collectIdentityGroup(wxid)) {
+    const deletedGroup = this.collectIdentityGroup(wxid);
+    const deletedSet = new Set(deletedGroup);
+    this.logoutEpoch++;
+    this.syncVersion++;
+    this.inFlightSync = null;
+    this.inFlightQrByTarget.clear();
+    this.lastRemoteAccounts = this.lastRemoteAccounts.filter((u) => !deletedSet.has(u.wxid));
+    this.lastAccountSyncAt = Date.now();
+    for (const id of deletedGroup) {
       this.store.setKV(`deleted_account:${id}`, "1");
       this.deletedWxids.add(id);
       this.clearAccountRuntimeState(id);
@@ -870,15 +1033,26 @@ export class AccountSessionManager {
       status: 0,
     });
     if (this.driver.isConfigured()) {
-      try {
-        await this.driver.logout(targetWxid);
-      } catch (err) {
-        appLogStore.warn(
-          "app",
-          `通知驱动退出账号 ${targetWxid} 失败，已切回本地离线状态`,
-          err instanceof Error ? err.message : undefined
-        );
-      }
+      this.pendingRemoteMutations += 1;
+      const logoutTask = Promise.resolve()
+        .then(() => this.driver.logout(targetWxid))
+        .catch((err) => {
+          appLogStore.warn(
+            "app",
+            `通知驱动退出账号 ${targetWxid} 失败，已切回本地离线状态`,
+            err instanceof Error ? err.message : undefined
+          );
+        })
+        .finally(() => {
+          this.pendingRemoteMutations = Math.max(0, this.pendingRemoteMutations - 1);
+        });
+      await Promise.race([
+        logoutTask,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 10_000);
+          t.unref?.();
+        }),
+      ]);
     }
     return true;
   }

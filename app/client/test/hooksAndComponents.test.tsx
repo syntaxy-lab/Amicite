@@ -795,26 +795,29 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
 
       const headerEl = document.querySelector("header");
       assert.ok(headerEl);
-      assert.ok(headerEl.className.includes("sticky"));
-      assert.ok(headerEl.className.includes("top-0"));
+      assert.equal(headerEl.className.includes("sticky"), false);
+      assert.ok(headerEl.className.includes("shrink-0"));
+      assert.ok(headerEl.className.includes("touch-none"));
+      assert.ok(headerEl.className.includes("overscroll-none"));
       const insetEl = document.querySelector('[data-slot="sidebar-inset"]');
       assert.ok(insetEl);
       assert.ok(insetEl.className.includes("min-h-0"));
-      assert.ok(insetEl.className.includes("h-dvh"));
+      assert.ok(insetEl.className.includes("h-full"));
+      assert.ok(insetEl.className.includes("max-h-dvh"));
       assert.ok(insetEl.className.includes("overflow-hidden"));
       const wrapperEl = document.querySelector('[data-slot="sidebar-wrapper"]');
       assert.ok(wrapperEl);
+      assert.ok(wrapperEl.className.includes("fixed"));
+      assert.ok(wrapperEl.className.includes("inset-0"));
       assert.ok(wrapperEl.className.includes("h-dvh"));
       assert.ok(wrapperEl.className.includes("overflow-hidden"));
+      assert.equal(document.querySelector('[data-sidebar="rail"]'), null);
 
       const desktopTrigger = document.querySelector('[data-sidebar="trigger"]') as HTMLElement | null;
       assert.ok(desktopTrigger);
       fireEvent.click(desktopTrigger);
       assert.equal(sidebarEl.getAttribute("data-state"), "collapsed");
-
-      const desktopRail = document.querySelector('[data-sidebar="rail"]') as HTMLElement | null;
-      assert.ok(desktopRail);
-      fireEvent.click(desktopRail);
+      fireEvent.click(desktopTrigger);
       assert.equal(sidebarEl.getAttribute("data-state"), "expanded");
 
       fireEvent.keyDown(window, { key: "b", metaKey: true });
@@ -2446,6 +2449,124 @@ describe("Frontend components, shadcn Button usage & accessibility attributes", 
       });
     } finally {
       api.getTempCacheStats = origGetTempCacheStats;
+    }
+  });
+
+  it("SelectiveBackupDialog supports active xwechat-4.0 one-click incremental trigger, 64-hex key binding, and LAN 8015 explanation", async () => {
+    const origGetBackupStatus = api.getBackupStatus;
+    const origSetAccountDbKey = api.setAccountDbKey;
+    const origStartBackup = api.startBackup;
+
+    const account: WxAccount = {
+      wxid: "wxid_xwechat_ui",
+      nickname: "容器增量测试",
+      head: "",
+      status: 1,
+      conn_state: "online",
+      backup_sessions_count: 12,
+      backup_messages_count: 360,
+      last_time: 1797171545,
+    };
+
+    let boundKey = "";
+    let startedSyncExistingOnly: boolean | undefined;
+
+    api.getBackupStatus = async () => ({
+      code: API_CODE.OK,
+      msg: "ok",
+      wxid: account.wxid,
+      status: TASK_STATUS.IDLE,
+      stage: "completed",
+      proc: 1,
+      transfer_mode: "xwechat-4.0",
+      incremental_anchor: {
+        latest_msg_time: 1797171545,
+        last_backup_time: 1797171545,
+        recommended_since_time: 1797171545,
+        recommended_start_date: "2026-12-13",
+        archived_sessions: 12,
+        archived_messages: 360,
+        transfer_mode: "xwechat-4.0",
+        protocol_last_time: 1797171545,
+        protocol_has_checkpoint: true,
+      },
+      sessions: [],
+      history: [],
+    });
+    api.setAccountDbKey = async (params) => {
+      boundKey = params.passphrase || params.rawKey || "";
+      return { code: API_CODE.OK, msg: "ok", verified_dbs: 3 };
+    };
+    api.startBackup = async (params) => {
+      startedSyncExistingOnly = params.syncExistingOnly;
+      return {
+        code: API_CODE.OK,
+        msg: "ok",
+        started: true,
+        state: {
+          wxid: account.wxid,
+          status: TASK_STATUS.COMPLETED,
+          stage: "completed",
+          proc: 1,
+          stage_fetch_proc: 1,
+          stage_sync_proc: 1,
+          stage_index_proc: 1,
+          msg: "备份完成：新增 5 条，累计 365 条",
+          session_count: 12,
+          sessions_done: 12,
+          message_count: 365,
+          added_messages: 5,
+          size_bytes: 20480,
+          speed_bps: 0,
+          eta_ms: 0,
+          updated_at: 1797171900,
+        },
+      };
+    };
+
+    try {
+      const { getByText, getByLabelText, queryByText } = render(
+        <TooltipProvider>
+          <SelectiveBackupDialog
+            open={true}
+            account={account}
+            onOpenChange={() => undefined}
+            onBackupCompleted={() => undefined}
+            onOpenChat={() => undefined}
+          />
+        </TooltipProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(getByText("增量断点已就绪"));
+        assert.ok(getByText("一键触发容器内微信增量同步（含实时 WAL 日志）"));
+        assert.ok(getByText("立即触发增量备份"));
+        assert.equal(queryByText(/移动端当前读不到本地归档断点/), null);
+      });
+
+      fireEvent.click(getByText(/手机「导出聊天记录」提示“暂无法连接另一台设备”/));
+      await waitFor(() => {
+        assert.ok(getByText(/8015/));
+      });
+
+      fireEvent.click(getByText("配置数据库解密密钥（微信 4.1+ 加密库解锁）"));
+      const keyInput = await waitFor(() => getByLabelText("数据库解密密钥"));
+      const validHex = "b2".repeat(32);
+      fireEvent.change(keyInput, { target: { value: validHex } });
+      fireEvent.click(getByText("验证并绑定"));
+      await waitFor(() => {
+        assert.equal(boundKey, validHex);
+      });
+
+      fireEvent.click(getByText("立即触发增量备份"));
+      await waitFor(() => {
+        assert.equal(startedSyncExistingOnly, false);
+        assert.ok(getByText("备份已完成"));
+      });
+    } finally {
+      api.getBackupStatus = origGetBackupStatus;
+      api.setAccountDbKey = origSetAccountDbKey;
+      api.startBackup = origStartBackup;
     }
   });
 });

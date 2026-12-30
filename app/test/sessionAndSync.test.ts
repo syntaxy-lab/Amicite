@@ -2220,4 +2220,135 @@ describe("Account lifecycle, incremental backup watermarks & phone restore", () 
       upstream.close();
     }
   });
+
+  it("triggers active xwechat-4.0 pc_pull incremental sync immediately without waiting_phone and supports set_db_key", async () => {
+    const root = makeTempDir("amicite-pc-pull-");
+    const cfg = makeConfig(root);
+    const store = SqliteStore.open(cfg.dataDir);
+    const wxid = "wxid_xwechat_1";
+    store.upsertAccountProfile({ wxid, nickname: "XWeChatUser", status: 1 });
+
+    let keyUnlocked = false;
+    let boundPassphrase = "";
+    const driver = new MockWeChatTransportDriver();
+    driver.getAccountConnection = async () => ({ state: "online" });
+    driver.listRemoteAccounts = async () => [
+      {
+        wxid,
+        nickname: "XWeChatUser",
+        head: "",
+        status: 1,
+        transfer_mode: "xwechat-4.0",
+        have_chat: keyUnlocked,
+      },
+    ];
+    driver.configureAccountKey = async (_w, opts) => {
+      boundPassphrase = opts.passphrase || opts.rawKey || "";
+      keyUnlocked = true;
+      return { verifiedDbs: 2 };
+    };
+    driver.prepareRemoteBackup = async () => ({
+      triggerMode: "pc_pull",
+      transferMode: "xwechat-4.0",
+      keyRequired: !keyUnlocked,
+      status: {
+        phase: "idle",
+        proc: keyUnlocked ? 1 : 0,
+        proc1: 0,
+        proc2: 0,
+        proc3: 0,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 0,
+        totalCount: 0,
+        msg: keyUnlocked
+          ? "增量扫描完成：1 个会话（含实时 WAL 帧）"
+          : "检测到微信 4.1+ 加密数据库已落盘，尚未提取到解密密钥",
+        transferMode: "xwechat-4.0",
+        haveChat: keyUnlocked,
+      },
+    });
+    driver.pollRemoteBackup = async () => ({
+      phase: "idle",
+      proc: 0,
+      proc1: 0,
+      proc2: 0,
+      proc3: 0,
+      speedBps: 0,
+      etaMs: 0,
+      transferredCount: 0,
+      totalCount: 0,
+      msg: "实时自动归档已同步",
+      transferMode: "xwechat-4.0",
+      haveChat: keyUnlocked,
+    });
+    driver.remoteMessagesBySess.set("peer_wal_1", [
+      {
+        id: "wal_msg_1",
+        msg_type: 1,
+        create_time: 1781000100,
+        speak: "peer_wal_1",
+        speak_name: "Peer WAL",
+        content: "来自 WAL 帧的新消息",
+      },
+    ]);
+
+    const app = await buildServer(cfg, store, { enableAccessLog: false, transportDriver: driver });
+    try {
+      const anchorRes = (
+        await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })
+      ).json();
+      assert.equal(anchorRes.transfer_mode, "xwechat-4.0");
+      assert.equal(anchorRes.incremental_anchor.protocol_has_checkpoint, true);
+
+      // 1. Before key is configured -> fails immediately with explicit key guidance instead of hanging 180s
+      const startLocked = (
+        await app.inject({ method: "POST", url: "/api/wx/backup", payload: { w: wxid } })
+      ).json();
+      assert.equal(startLocked.state.stage, "fetching");
+      await waitUntil(async () => {
+        const st = (await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })).json();
+        return st.status === 4;
+      });
+      const lockedSt = (await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })).json();
+      assert.match(lockedSt.msg, /加密数据库|解密密钥/);
+
+      // 2. Bind 64-hex passphrase via POST /api/wx/backup action=set_db_key
+      const fakeHexKey = "a1".repeat(32);
+      const bindRes = (
+        await app.inject({
+          method: "POST",
+          url: "/api/wx/backup",
+          payload: { w: wxid, action: "set_db_key", passphrase: fakeHexKey },
+        })
+      ).json();
+      assert.equal(bindRes.code, API_CODE.OK);
+      assert.equal(bindRes.verified_dbs, 2);
+      assert.equal(boundPassphrase, fakeHexKey);
+
+      // 3. Trigger pc_pull incremental backup -> completes immediately with 1 WAL message
+      const startUnlocked = (
+        await app.inject({ method: "POST", url: "/api/wx/backup", payload: { w: wxid } })
+      ).json();
+      assert.equal(startUnlocked.code, API_CODE.OK);
+      assert.notEqual(startUnlocked.state.stage, "waiting_phone");
+      await waitUntil(async () => {
+        const st = (await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })).json();
+        return st.status === 2;
+      });
+      const doneSt = (await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })).json();
+      assert.equal(doneSt.added_messages, 1);
+      assert.equal(doneSt.message_count, 1);
+
+      // 4. Trigger again when 0 new messages -> still completes immediately without waiting_phone
+      await app.inject({ method: "POST", url: "/api/wx/backup", payload: { w: wxid } });
+      await waitUntil(async () => {
+        const st = (await app.inject({ method: "GET", url: `/api/wx/backup?w=${wxid}` })).json();
+        return st.status === 2 && st.added_messages === 0;
+      });
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
 });

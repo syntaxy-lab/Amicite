@@ -1,5 +1,15 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+export function expandUserTilde(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AccountAuthManager } from "../../auth/accountAuth.js";
 import type { ArchiveImportCoordinator } from "../../backup/archiveImportCoordinator.js";
@@ -33,6 +43,7 @@ export interface RouteContext {
   sessionManager: AccountSessionManager;
   backupCoordinator: BackupCoordinator;
   restoreCoordinator: RestoreCoordinator;
+  hasActiveUiClients?: () => boolean;
   onRestartRequested?: (exitCode: number) => void;
   toLocalAccountDto: (u: User, req?: FastifyRequest) => Record<string, unknown>;
 }
@@ -358,7 +369,7 @@ export async function isDisallowedStoragePathAsync(
     extraConfiguredDirs?: string[];
   }
 ): Promise<boolean> {
-  const trimmed = rawPath.trim();
+  const trimmed = expandUserTilde(rawPath);
   if (!trimmed || trimmed.includes("\0")) return true;
 
   const absCandidate = path.resolve(trimmed);

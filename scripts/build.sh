@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e
+export PATH="/Applications/Docker.app/Contents/Resources/bin:$HOME/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd "$(dirname "$0")"
 REPO_ROOT="$(cd .. && pwd)"
 source "${REPO_ROOT}/scripts/version.sh"
@@ -19,8 +20,15 @@ docker build \
   --build-arg "IMAGE_SOURCE=${IMAGE_SOURCE}" \
   "${EXTRA_BUILD_ARGS[@]}" \
   -t amicite:app "${REPO_ROOT}/app"
-if docker image inspect amicite:protocol >/dev/null 2>&1; then
-  echo '[build] 检测到基础协议镜像 amicite:protocol，同步构建内置网关镜像 amicite:protocol-ready'
-  docker build --platform linux/amd64 -t amicite:protocol-ready "${REPO_ROOT}/protocol-bridge"
+
+PROTO_BUILD_ARGS=()
+if [ -n "${APT_MIRROR:-}" ]; then
+  PROTO_BUILD_ARGS+=(--build-arg "APT_MIRROR=${APT_MIRROR}")
 fi
+echo "[build] 构建 Go 监督控制面 + Mac 微信协议网关镜像 amicite:protocol-ready"
+docker build \
+  --platform linux/amd64 \
+  -f "${REPO_ROOT}/protocol-bridge/Dockerfile" \
+  "${PROTO_BUILD_ARGS[@]}" \
+  -t amicite:protocol-ready "${REPO_ROOT}"
 echo '[build] 完成'

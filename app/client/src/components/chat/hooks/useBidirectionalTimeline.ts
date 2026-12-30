@@ -283,7 +283,19 @@ export function useBidirectionalTimelineScroll({
       const el = document.getElementById(`${elementIdPrefix}${highlightMsgId}`);
       if (el) {
         scrolledHighlightIdRef.current = highlightMsgId;
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        const viewport = msgViewportElRef.current;
+        if (viewport) {
+          const viewportRect = viewport.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const targetTop =
+            viewport.scrollTop +
+            (elRect.top - viewportRect.top) -
+            Math.max(0, (viewportRect.height - elRect.height) / 2);
+          viewport.scrollTo({
+            top: Math.max(0, targetTop),
+            behavior: "smooth",
+          });
+        }
         settleTimer = window.setTimeout(() => {
           pendingLocateScrollRef.current = false;
         }, 450);

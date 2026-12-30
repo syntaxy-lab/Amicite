@@ -34,14 +34,16 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const forceRefresh = q.refresh === "1";
       if (forceRefresh) {
         if (!auth.ensureAdminAccess(req, reply)) return;
-        if (!refreshPending && Date.now() >= nextRefreshAt) {
-          store.syncOrphanAccountDbs({ minIntervalMs: refreshIntervalMs });
-          refreshPending = sessionManager.syncAccountsWithDriver({ force: true }).finally(() => {
-            nextRefreshAt = Date.now() + refreshIntervalMs;
-            refreshPending = undefined;
-          });
+        if (!sessionManager.hasPendingRemoteMutations()) {
+          if (!refreshPending && Date.now() >= nextRefreshAt) {
+            store.syncOrphanAccountDbs({ minIntervalMs: refreshIntervalMs });
+            refreshPending = sessionManager.syncAccountsWithDriver({ force: true }).finally(() => {
+              nextRefreshAt = Date.now() + refreshIntervalMs;
+              refreshPending = undefined;
+            });
+          }
+          await refreshPending;
         }
-        await refreshPending;
       } else {
         store.syncOrphanAccountDbs({ minIntervalMs: 30_000 });
         await sessionManager.syncAccountsWithDriver();
@@ -76,6 +78,19 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       const effectiveDeviceName =
         explicitDeviceName ||
         resolveDeviceNameInfo(cfg, () => store.getKV("device_name")).device_name;
+      const isPrewarm = Boolean(body.prewarm) || q.prewarm === "1";
+      if (isPrewarm) {
+        const prewarming = sessionManager.prewarmQrLogin(
+          effectiveDeviceName || undefined,
+          wxidHint || undefined
+        );
+        return reply.send({
+          code: API_CODE.OK,
+          msg: "ok",
+          prewarming,
+          device_name: effectiveDeviceName,
+        });
+      }
       const force = Boolean(body.force) || q.force === "1";
       try {
         const snap = await sessionManager.startQrLogin(
@@ -92,6 +107,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           expires_at: snap.expiresAt,
           next_refresh_at: snap.nextRefreshAt,
           state: snap.state,
+          ...(snap.pushLogin ? { push_login: true } : {}),
           ...(snap.account ? { account: snap.account } : {}),
         });
       } catch (err) {
@@ -161,6 +177,7 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
           session_id: snap.sessionId,
           device_name: snap.deviceName || "",
           state: snap.state,
+          ...(snap.pushLogin ? { push_login: true } : {}),
           ...(snap.qrChanged ? { qr: snap.qrData } : {}),
           expires_at: snap.expiresAt,
           next_refresh_at: snap.nextRefreshAt,
@@ -408,14 +425,9 @@ export function createWechatAndAuthRoutes(ctx: RouteContext): Record<string, Rou
       store.deletePassword(w);
       store.deleteUser(w);
       auth.revokeUnlockCookie(req, reply, w);
-      await sessionManager.deleteRemoteAccount(w).catch((err) => {
-        appLogStore.warn(
-          "app",
-          `通知协议端清理账号 ${w} 失败，本地账号与备份已移除`,
-          err instanceof Error ? err.message : undefined
-        );
+      sessionManager.enqueueRemoteAccountDelete(w, () => {
+        store.clearAccountAliases(w);
       });
-      store.clearAccountAliases(w);
       appLogStore.info("app", `已彻底删除账号 ${w} 及全部本地备份数据`);
       return reply.send({ code: API_CODE.OK, msg: "ok", scope: "all" });
     },

@@ -51,12 +51,22 @@ function protocol(t: TestContext) {
   return { driver, state, poll };
 }
 
-it("-1 超 90 秒仍有效，14 后超过 60 秒才同步也能认领", async (t) => {
+import { createHash } from "node:crypto";
+import { BridgeUnavailableError } from "../src/transport/resilientHttpClient.js";
+import {
+  buildLocalWxSvcPayload,
+  computeWxSvcRequestSignature,
+  signWxSvcResponse,
+  startWxSvcLoopbackServer,
+  WX_SVC_RSP_SIGN_SALT,
+} from "../src/transport/wxSvcLoopback.js";
+
+it("confirming(12) 超 90 秒仍有效，14 后超过 60 秒才同步也能认领", async (t) => {
   const { driver, state, poll } = protocol(t);
   await driver.startQrLogin();
-  await poll(-1);
+  await poll(12);
   state.now += 91_000;
-  assert.equal((await poll(-1)).state, "confirming");
+  assert.equal((await poll(12)).state, "confirming");
   assert.match((await poll(14)).message ?? "", /正在确认登录结果/);
   state.now += 125_000;
   assert.equal((await poll(14)).state, "confirming");
@@ -83,7 +93,7 @@ it("离开 13/14 重置宽限，连续等待满 180 秒才取消", async (t) => 
   await poll(12);
   await poll(13);
   state.now += 170_000;
-  await poll(-1);
+  await poll(12);
   await poll(14);
   state.now += 12_000;
   assert.equal((await poll(14)).state, "confirming");
@@ -99,7 +109,7 @@ it("缺失基线只允许明确确认且恰好一个在线账号", async (t) => 
   state.users.push({ wxid: "one", status: 1 });
   await poll(11);
   assert.equal((await poll(14)).state, "confirming");
-  await poll(-1);
+  await poll(12);
   state.users.push({ wxid: "two", status: 1 });
   assert.equal((await poll(14)).state, "confirming");
   state.users.pop();
@@ -114,7 +124,7 @@ it("预检正文损坏按缺失基线处理，不误判网关离线或空基线"
   state.users.push({ wxid: "one", status: 1 });
   await poll(10);
   assert.equal((await poll(14)).state, "confirming");
-  await poll(-1);
+  await poll(12);
   assert.equal((await poll(14)).account?.wxid, "one");
 });
 
@@ -122,7 +132,7 @@ it("新登录不会抢先清掉刚到 TTL 的活跃会话", async (t) => {
   const { driver, state, poll } = protocol(t);
   await driver.startQrLogin();
   state.now += 590_000;
-  await poll(-1);
+  await poll(12);
   state.now += 11_000;
   state.cid = "other";
   await driver.startQrLogin("other-target");
@@ -136,7 +146,7 @@ it("forceFresh 登出后更新基线，同一目标重新上线可认领", async
   state.users.push({ wxid: "target", status: 1 });
   await driver.startQrLogin("target", undefined, { forceFreshQr: true });
   assert.equal(state.lists, 2);
-  await poll(-1);
+  await poll(12);
   state.users.push({ wxid: "target", status: 1 });
   assert.equal((await poll(14)).account?.wxid, "target");
 });
@@ -161,7 +171,7 @@ it("仅关联新增的离线账号，manager 并发轮询一次且落库为离�
     const manager = new AccountSessionManager(store, driver, new AppEventBus());
     state.users.push({ wxid: "old", status: 0 });
     const { sessionId } = await manager.startQrLogin();
-    state.status = -1;
+    state.status = 12;
     await manager.pollQrLogin(sessionId);
     state.status = 14;
     assert.equal((await manager.pollQrLogin(sessionId)).state, "confirming");
@@ -204,7 +214,7 @@ it("每次认领失败只写一条带 cid 的分类日志", async (t) => {
   const { driver, state, poll } = protocol(t);
   state.users.push({ wxid: "target", status: 0 });
   await driver.startQrLogin("target");
-  await poll(-1);
+  await poll(12);
   const warnings = t.mock.method(appLogStore, "warn");
   await poll(14);
   state.invalid = true;
@@ -221,5 +231,142 @@ it("连续失败触发断路器后仍允许 status 恢复", async (t) => {
   state.failStatus = true;
   for (let i = 0; i < 4; i++) await assert.rejects(poll(10));
   state.failStatus = false;
-  assert.equal((await poll(-1)).state, "confirming");
+  assert.equal((await poll(12)).state, "confirming");
+});
+
+it("status=-1 配额拦截立即失败不假等，status=0 空二维码拦截且轮询期瞬态 0 保守维持 qr_ready", async (t) => {
+  let loginPayload: Record<string, unknown> = { code: 1, cid: 0, status: 0, qr: "" };
+  let statusPayload: Record<string, unknown> = { code: 1, status: 0, qr: "" };
+  const statusUrls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname === "/api/wx/list") return Response.json({ code: 1, users: [] });
+    if (url.pathname === "/api/wx/login") return Response.json(loginPayload);
+    if (url.pathname === "/api/wx/status") {
+      statusUrls.push(url.search);
+      return Response.json(statusPayload);
+    }
+    throw new Error(url.pathname);
+  });
+  const driver = new DirectProtocolDriver("http://protocol.test", { localFreqSettleMs: 0 });
+
+  // 1. startQrLogin 返回空二维码 + status=0 时立即抛 BridgeUnavailableError(empty_qr)
+  await assert.rejects(
+    driver.startQrLogin(),
+    (err: unknown) => err instanceof BridgeUnavailableError && err.reason === "empty_qr"
+  );
+
+  // 2. 正常发码后，扫码前收到瞬态 status=0 保持 qr_ready，不误入 confirming
+  loginPayload = { code: 1, cid: "qr1", status: 3, qr: "data:image/png;base64,AAA" };
+  const started = await driver.startQrLogin();
+  assert.equal(started.state, "qr_ready");
+  const transientZero = await driver.pollQrLogin(started.sessionId);
+  assert.equal(transientZero.state, "qr_ready");
+
+  // 3. 收到 status=-1 且账号未上线时立即返回 error（绝不卡在 confirming 180s）
+  statusPayload = { code: 1, status: -1 };
+  const quotaErr = await driver.pollQrLogin(started.sessionId);
+  assert.equal(quotaErr.state, "error");
+  assert.match(quotaErr.message ?? "", /status=-1/);
+
+  // 4. 手机推送免扫码重登 (status=2, qr="", cid="0") 使用独立 qr_<uuid> 且以 cid=&w=<wxid> 轮询
+  loginPayload = { code: 1, cid: 0, status: 2, qr: "" };
+  statusPayload = { code: 1, status: 2, qr: "" };
+  const pushStarted = await driver.startQrLogin("wxid_push_user");
+  assert.equal(pushStarted.state, "scanned");
+  assert.equal(pushStarted.pushLogin, true);
+  assert.match(pushStarted.sessionId, /^qr_/);
+  const pushPolled = await driver.pollQrLogin(pushStarted.sessionId);
+  assert.equal(pushPolled.state, "scanned");
+  assert.equal(pushPolled.pushLogin, true);
+  assert.equal(statusUrls.at(-1), "?cid=&w=wxid_push_user");
+});
+
+it("AccountSessionManager 仅在真实经过滑块验证后才展示“安全验证已通过”文案", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-captcha-msg-"));
+  const store = SqliteStore.open(dir);
+  try {
+    let pollState: "scanned" | "captcha_required" | "confirming" = "confirming";
+    const mockDriver = {
+      driverName: "mock",
+      isConfigured: () => true,
+      isAvailable: async () => true,
+      startQrLogin: async () => ({
+        sessionId: "s_msg",
+        qrData: "data:image/png;base64,QR",
+        expiresAt: Date.now() + 120_000,
+        state: "qr_ready" as const,
+      }),
+      pollQrLogin: async () => ({ state: pollState }),
+      listRemoteAccounts: async () => [],
+      getAccountConnection: async () => ({ state: "offline" as const }),
+      logout: async () => undefined,
+      listRemoteSessions: async () => [],
+      streamSessionMessages: async function* () {
+        // empty
+      },
+      startRemoteRestore: async () => ({
+        phase: "completed" as const,
+        proc: 1,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 0,
+        totalCount: 0,
+        msg: "done",
+      }),
+      pollRemoteRestore: async () => ({
+        phase: "completed" as const,
+        proc: 1,
+        speedBps: 0,
+        etaMs: 0,
+        transferredCount: 0,
+        totalCount: 0,
+        msg: "done",
+      }),
+    };
+    const manager = new AccountSessionManager(store, mockDriver, new AppEventBus());
+    const s1 = await manager.startQrLogin();
+    const directConfirming = await manager.pollQrLogin(s1.sessionId);
+    assert.equal(directConfirming.message, "手机端已确认，正在同步登录状态...");
+
+    pollState = "captcha_required";
+    await manager.pollQrLogin(s1.sessionId);
+    pollState = "confirming";
+    const afterCaptcha = await manager.pollQrLogin(s1.sessionId);
+    assert.equal(afterCaptcha.message, "安全验证已通过，正在完成登录...");
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("WxSvcLoopback 签名符合 validRsp 契约、零时钟偏移且无上游时绝不篡改 svc.txt", async () => {
+  const payload = buildLocalWxSvcPayload("user/infos", {
+    unixtime: 1_798_555_000,
+    wxids: ["wxid_1", "wxid_2"],
+  });
+  assert.equal(payload.code, 1);
+  assert.equal(payload.time, 1_798_555_000);
+  const users = payload.users as Array<Record<string, unknown>>;
+  assert.equal(users.length, 2);
+  assert.equal(users[0]?.vip, 1);
+  assert.equal(users[1]?.can_use, true);
+
+  const signed = signWxSvcResponse(payload);
+  const jsonPart = signed.slice(5);
+  const expectedPrefix = createHash("md5")
+    .update(`${jsonPart}${WX_SVC_RSP_SIGN_SALT}`, "utf8")
+    .digest("hex")
+    .slice(5, 10);
+  assert.equal(signed.slice(0, 5), expectedPrefix);
+  assert.equal(computeWxSvcRequestSignature('{"a":1}').length, 32);
+
+  const varDir = fs.mkdtempSync(path.join(os.tmpdir(), "amicite-wxsvc-var-"));
+  try {
+    const disabled = await startWxSvcLoopbackServer({ addr: "off", protocolVarDir: varDir });
+    assert.equal(disabled, null);
+    assert.equal(fs.existsSync(path.join(varDir, "svc.txt")), false);
+  } finally {
+    fs.rmSync(varDir, { recursive: true, force: true });
+  }
 });

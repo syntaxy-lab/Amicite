@@ -1,9 +1,10 @@
 name: amicite
 services:
   protocol:
+    platform: linux/amd64
     build:
-      context: ../../protocol-bridge
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: protocol-bridge/Dockerfile
     image: amicite:protocol-ready
     container_name: amicite-protocol
     logging:
@@ -11,21 +12,25 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    platform: linux/amd64
     shm_size: "512m"
     hostname: "${PROTOCOL_HOSTNAME:-amicite-host}"
     environment:
       backUpIp: "${BACKUP_IP:-}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
       DEVICE_NAME: "${WX_DEVICE_NAME:-}"
+      AMICITE_PROTO_ADDR: ":20367"
+      AMICITE_PROTO_MODE: "auto"
+      AMICITE_PROTO_DATA: "/data"
+      AMICITE_PREWARM_QR: "1"
     ports:
-      - "127.0.0.1:20390:20365"
+      - "127.0.0.1:20390:20367"
       - "8015:8015"
       - "8011:8011"
       - "8011:8011/udp"
       - "9014:9014"
       - "24011:24011/udp"
     volumes:
+      - ../../protocol-bridge/data:/data
       - ../../protocol-bridge/data/dbs:/var/apps/WxBackup/var/dbs
       - ../../protocol-bridge/data/shares:/var/apps/WxBackup/shares
       - ../../protocol-bridge/data/log2:/var/apps/WxBackup/var/log2
@@ -50,7 +55,7 @@ services:
       - ../data:/data
       - ../../protocol-bridge/data/shares:/protocol-shares
     environment:
-      WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://protocol:20365}"
+      WX_PROTOCOL_URL: "${WX_PROTOCOL_URL:-http://protocol:20367}"
       WX_DEVICE_NAME: "${WX_DEVICE_NAME:-}"
       WX_ALLOWED_STORAGE_ROOTS: "${WX_ALLOWED_STORAGE_ROOTS:-/data,/protocol-shares}"
     restart: unless-stopped

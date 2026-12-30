@@ -41,6 +41,8 @@ export interface ProtocolQrMeta {
   wxidHint: string;
   statusWxid?: string;
   deviceName?: string;
+  /** 免扫码手机推送重登会话（status=2 无二维码） */
+  pushLogin?: boolean;
   updatedAt: number;
   /** 会话绝对创建时间，poll 刷新 updatedAt 不得延长其寿命。 */
   createdAt?: number;
@@ -65,11 +67,16 @@ export interface ProtocolQrMeta {
   forceFreshQrRequested?: boolean;
   /** 首次在已确认后收到 cancelled/timeout 的时间，宽限期内继续认领而非判取消 */
   cancelledGraceSince?: number;
+  /** 首次进入 confirming 状态的时间戳，用于后台并发预探测账号列表加速认领 */
+  confirmingSince?: number;
+  /** 上次在 confirming 阶段触发后台账号列表刷新的时间戳 */
+  lastConfirmingProbeAt?: number;
 }
 
 export interface ProtocolLoginResponse {
   code?: number;
   msg?: string;
+  wxid?: string;
   cid?: string | number;
   qr?: string;
   qr_expired?: number | string;
@@ -190,21 +197,23 @@ export function mapProtocolRestorePhase(statusNum: unknown): RemoteRestorePhase 
 
 /**
  * 将协议容器数字状态码映射为语义化扫码状态。
+ * 注意：在底层 WxBackup 中，status=-1 代表 expire.Map 命中 `<cid>:expire`（多账号试用配额拒绝并终止握手），
+ * 绝非“手机已确认（12）”；将其误映射为 confirming 会导致前端白等 180 秒后误报取消。
  */
 export function mapProtocolQrState(statusNum: unknown): LoginQrState {
+  if (statusNum === undefined || statusNum === null || statusNum === "") {
+    return "confirming";
+  }
   const s = Number(statusNum);
   if (s === 1) return "confirmed";
   if (s === 2 || s === 3 || s === 10) return "qr_ready";
   if (s === 11 || s === -2) return "scanned";
-  if (s === 12 || s === -1) return "confirming";
+  if (s === 12) return "confirming";
   if (s === 13) return "timeout";
   if (s === 14) return "cancelled";
-  if (s === 15 || s === 17 || s === 18) return "error";
+  if (s === -1 || s === 15 || s === 17 || s === 18) return "error";
   if (s === 16) return "captcha_required";
   if (s === 30) return "lan_verify";
-  // 未知状态码不能伪装成 qr_ready：那会让前端以为又回到了扫码阶段，
-  // 掩盖协议端的新状态并诱发重复扫码。映射为 confirming 继续等待，
-  // 原始状态码由调用方记录日志（见 directProtocolDriver.pollQrLogin）。
   return "confirming";
 }
 

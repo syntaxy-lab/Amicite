@@ -17,7 +17,9 @@ interface LoginStatusContentProps {
   target: LoginModalTarget | null;
   state: LoginQrState;
   qrSrc: string;
+  pushLogin?: boolean;
   resolvedDeviceName: string;
+  deviceResolvedOnce?: boolean;
   statusMsg: string;
   bridgeMissing: boolean;
   scannedProfile: { nickname?: string; head?: string } | null;
@@ -33,7 +35,9 @@ export function LoginStatusContent({
   target,
   state,
   qrSrc,
+  pushLogin = false,
   resolvedDeviceName,
+  deviceResolvedOnce = true,
   statusMsg,
   bridgeMissing,
   scannedProfile,
@@ -55,8 +59,10 @@ export function LoginStatusContent({
           <Badge variant="secondary" className="max-w-[230px] font-normal">
             <span className="truncate">{resolvedDeviceName}</span>
           </Badge>
+        ) : !deviceResolvedOnce || loading ? (
+          <span className="text-muted-foreground">正在读取设备名称...</span>
         ) : (
-          <span className="text-muted-foreground">未检测到本地设备名（可在设置中配置）</span>
+          <span className="text-muted-foreground">未配置自定义设备名（可在系统设置中修改）</span>
         )}
       </div>
 
@@ -132,7 +138,9 @@ export function LoginStatusContent({
             <Smartphone className="size-7" />
           </div>
           <div className="space-y-1">
-            <p className="text-sm font-semibold">扫码成功，请在手机端确认</p>
+            <p className="text-sm font-semibold">
+              {pushLogin ? "请在手机微信确认登录" : "扫码成功，请在手机端确认"}
+            </p>
             <p className="text-xs text-muted-foreground">{statusMsg}</p>
           </div>
         </div>
@@ -153,15 +161,24 @@ export function LoginStatusContent({
                   : "最短刷新冷却已结束，请点击下方「刷新二维码」重新获取。"}
               </AlertDescription>
             </Alert>
+          ) : state === "error" && !qrSrc && !loading ? (
+            <Alert variant="destructive" className="w-full">
+              <AlertCircle className="size-4" />
+              <AlertTitle>登录未能完成</AlertTitle>
+              <AlertDescription className="text-xs leading-relaxed">
+                {statusMsg}
+              </AlertDescription>
+            </Alert>
           ) : (
-            <div className="relative flex size-52 items-center justify-center rounded-2xl border bg-white p-3 shadow-2xs">
-              {loading ? (
+            <div className="relative flex size-56 items-center justify-center rounded-2xl border border-neutral-200 bg-white p-2.5 shadow-xs">
+              {loading || state === "init" ? (
                 <Loader2 className="size-7 animate-spin text-primary" />
               ) : qrSrc ? (
                 <img
                   src={qrSrc}
                   alt="微信登录二维码"
-                  className={`size-full object-contain transition-opacity ${
+                  draggable={false}
+                  className={`size-full bg-white object-contain select-none [image-rendering:pixelated] transition-opacity ${
                     isTerminalRetryable ? "opacity-25" : "opacity-100"
                   }`}
                 />
@@ -174,14 +191,16 @@ export function LoginStatusContent({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground text-center">
-            {state === "qr_ready" && (
-              <Badge variant="info" className="text-[11px]">
-                等待扫码
-              </Badge>
-            )}
-            <span>{statusMsg}</span>
-          </div>
+          {!(state === "error" && !qrSrc && !loading) && (
+            <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground text-center">
+              {state === "qr_ready" && (
+                <Badge variant="info" className="text-[11px]">
+                  等待扫码
+                </Badge>
+              )}
+              <span>{statusMsg}</span>
+            </div>
+          )}
 
           {qrSrc && state === "qr_ready" && (expiresAt > 0 || refreshRemainingSec > 0) && (
             <p className="text-[11px] text-muted-foreground tabular-nums text-center">

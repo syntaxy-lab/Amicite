@@ -65,6 +65,7 @@ export interface WxLoginResponse extends ApiBaseResponse {
   device_name?: string;
   state: LoginQrState;
   qr?: string;
+  push_login?: boolean;
   expires_at?: number;
   next_refresh_at?: number;
   rate_limited?: boolean;
@@ -747,6 +748,8 @@ export interface WxBackupScanAccount {
   nickname: string;
   alias?: string;
   head?: string;
+  source_kind?: "wxbackup_xb" | "ios_backup";
+  ios_account_hash?: string;
   xb_path: string;
   account_dir: string;
   media_root_dir: string;

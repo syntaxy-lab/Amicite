@@ -491,6 +491,10 @@ export class RestoreCoordinator {
     this.remoteSessionsCache.delete(wxid);
   }
 
+  hasActiveRestore(): boolean {
+    return this.activeJobs.size > 0;
+  }
+
   cancelRestore(wxid: string): RestoreProgressState {
     void this.driver.abortRemoteRestore?.(wxid).catch(() => null);
     const running = this.activeJobs.get(wxid);

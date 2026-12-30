@@ -139,11 +139,12 @@ async function withProtocolServer(
 }
 
 describe("issue #2 审查修复: 登录状态机", () => {
-  it("未知码 0/负数/缺失映射 confirming 且不算已知码", () => {
+  it("未知码 0/负数/缺失映射 confirming 且不算已知码，-1 配额终止映射为 error", () => {
     for (const raw of [0, -99, undefined, null, ""]) {
       assert.equal(mapProtocolQrState(raw), "confirming");
       assert.equal(isKnownProtocolQrStatus(raw), false);
     }
+    assert.equal(mapProtocolQrState(-1), "error");
     assert.equal(isKnownProtocolQrStatus(-1), true);
     assert.equal(mapProtocolQrState(12), "confirming");
     assert.equal(isKnownProtocolQrStatus(12), true);

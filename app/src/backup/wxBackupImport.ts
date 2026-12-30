@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { importBudget } from "./importLimits.js";
+import { importIosBackupAccount } from "./iosBackupIngest.js";
 import path from "node:path";
 import type { AppConfig } from "../core/config.js";
 import { appLogStore } from "../core/logger.js";
@@ -98,6 +99,20 @@ export async function importWxBackupFolder(
 
   for (const target of targets) {
     throwIfImportAborted(opts.signal);
+    if (target.source_kind === "ios_backup") {
+      const iosRes = await importIosBackupAccount({
+        cfg,
+        store,
+        target,
+        mediaMode,
+        signal: opts.signal,
+        onProgress: opts.onProgress,
+      });
+      totalAddedMessages += iosRes.added_messages;
+      totalMediaCopied += iosRes.media_files_copied;
+      importedAccounts.push(iosRes);
+      continue;
+    }
     const totalMessagesEstimate = Math.max(target.messages_count || 0, 0);
     const totalSessionsEstimate = Math.max(target.sessions_count || 0, 0);
     const msgPhaseEnd = mediaMode === "copy" ? 0.45 : 0.78;
