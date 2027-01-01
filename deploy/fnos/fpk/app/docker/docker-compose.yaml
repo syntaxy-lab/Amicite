@@ -1,7 +1,7 @@
 # 单容器（all-in-one）：Go amicite-protocol 监督控制面 (:20367) + 独立 Mac 微信协议扫码/滑块底座 (:20365) + app (:20385) 同容器运行。
 services:
   amicite:
-    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.38
+    image: ${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.39
     container_name: amicite
     logging:
       driver: json-file
@@ -22,7 +22,7 @@ services:
       backUpIp: "${wizard_backup_ip:-}"
       WX_HOST_ROOTS: "${wizard_user_dir:-/vol1/1000}"
       WX_ALLOWED_STORAGE_ROOTS: "/data,/protocol-shares,${wizard_user_dir:-/vol1/1000}"
-      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.38"
+      AMICITE_IMAGE: "${wizard_image_registry:-ghcr.1ms.run/syntaxy-lab}/amicite-allinone:1.1.39"
     volumes:
       - "${wizard_data_dir:-/vol1/1000/Amicite}/data:/data"
       - "${wizard_data_dir:-/vol1/1000/Amicite}/protocol-data/dbs:/var/apps/WxBackup/var/dbs"

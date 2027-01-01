@@ -14,6 +14,29 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.1.39",
+    date: "2027-01-01",
+    summary: "全新独立 Go 协议守护进程，支持 iOS 备份导入与收尾卡顿自动恢复",
+    changes: [
+      {
+        kind: "feat",
+        text: "全新独立 Go 协议守护模块（amicite-protocol）：容器内置完整协议引擎与看门狗守护，支持高清晰度扫码登录、内置滑块验证与局域网直连，无需依赖本地桌面客户端。",
+      },
+      {
+        kind: "feat",
+        text: "新增 iOS 备份导入支持：支持直接解析并导入 iOS 微信备份数据。",
+      },
+      {
+        kind: "fix",
+        text: "修复传输收尾阶段（finalizing）偶发卡顿与停滞问题，新增异常检测与自动恢复机制。",
+      },
+      {
+        kind: "improve",
+        text: "优化扫码登录与部署体验：新增登录原理说明弹窗，完善选择性备份与缓存提示，同步更新一体化 Docker 与飞牛 fnOS 部署配置。",
+      },
+    ],
+  },
+  {
     version: "1.1.38",
     date: "2026-12-28",
     summary: "修复扫码登录认领窗口过窄，并加固账号安全",
