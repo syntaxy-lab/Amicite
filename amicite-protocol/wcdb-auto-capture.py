@@ -4,6 +4,16 @@ Dynamically locates the WCDB CipherConfig hook via ELF64 .rodata/.text analysis,
 attaches GDB briefly to capture the 32-byte passphrase, detaches immediately,
 verifies via PBKDF2-HMAC-SHA512 + page-1 HMAC-SHA512, and binds via /api/wx/db_key.
 Never logs secret key material.
+
+Compliance & Disclaimer / 合规与免责声明:
+- Intended strictly for backing up and archiving the user's OWN local chat history
+  (personal data portability & educational/interoperability research only).
+- Does NOT modify client behavior, automate messaging, bypass authentication, or
+  redistribute any proprietary binaries.
+- Strictly prohibited for unauthorized access to third-party data, privacy violations,
+  or commercial use. Any risk or liability arising from misuse is solely the user's.
+- Notice & Takedown: If any rights holder believes this script raises compliance
+  concerns, please contact the author/maintainer for prompt removal.
 """
 import argparse
 import hashlib
