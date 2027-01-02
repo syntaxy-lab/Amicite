@@ -20,6 +20,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       ca-certificates curl dbus-x11 xvfb x11-apps xdotool fonts-noto-cjk \
+      gdb python3 libcap2-bin \
       libglib2.0-0 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
       libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
       libasound2 libpango-1.0-0 libcairo2 libxss1 libxcb-icccm4 libxcb-image0 \
@@ -35,7 +36,10 @@ RUN set -eux; \
     chown -R amicite:amicite /data; \
     rm -rf /var/lib/apt/lists/*
 
+COPY wcdb-auto-capture.py /usr/local/bin/wcdb-auto-capture.py
+RUN chmod 0755 /usr/local/bin/wcdb-auto-capture.py
 COPY --from=build /out/amicite-protocol /usr/local/bin/amicite-protocol
+RUN setcap cap_sys_ptrace=ep /usr/bin/gdb && setcap cap_sys_ptrace=ep /usr/local/bin/amicite-protocol
 USER amicite
 WORKDIR /data
 ENV AMICITE_PROTO_ADDR=":20365" \
