@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -124,6 +125,14 @@ func (h *Host) candidateKeysForDB(slot *accountSlot, wxid string, relPath string
 func (h *Host) openAccountSQLiteDB(slot *accountSlot, wxid, storageDir, relPath string) (*sqlite3read.DB, int64, error) {
 	fullPath := filepath.Join(storageDir, filepath.FromSlash(relPath))
 	st, err := os.Stat(fullPath)
+	if (err != nil || st.Size() < 100) && wxid != "" {
+		decPath := filepath.Join(h.cfg.DataDir, "decrypted", filepath.Base(wxid), filepath.FromSlash(relPath))
+		if dst, derr := os.Stat(decPath); derr == nil && dst.Size() >= 100 {
+			fullPath = decPath
+			st = dst
+			err = nil
+		}
+	}
 	if err != nil || st.Size() < 100 {
 		return nil, 0, errors.New("db missing or empty")
 	}
@@ -143,10 +152,28 @@ func (h *Host) openAccountSQLiteDB(slot *accountSlot, wxid, storageDir, relPath 
 		cached.size == st.Size() &&
 		cached.walMtimeNano == walMtimeNano &&
 		cached.walSize == walSize {
+		cached.lastUsed = time.Now()
+		h.dbCache[fullPath] = cached
 		h.cacheMu.Unlock()
 		return cached.db, effectiveBytes, nil
 	}
 	h.cacheMu.Unlock()
+
+	const largeShardThreshold = 32 * 1024 * 1024
+	if st.Size() > largeShardThreshold {
+		evictedLarge := 0
+		h.cacheMu.Lock()
+		for k, entry := range h.dbCache {
+			if k != fullPath && entry.size > largeShardThreshold {
+				delete(h.dbCache, k)
+				evictedLarge++
+			}
+		}
+		h.cacheMu.Unlock()
+		if evictedLarge > 0 {
+			debug.FreeOSMemory()
+		}
+	}
 
 	rawBytes, err := os.ReadFile(fullPath)
 	if err != nil {
@@ -221,8 +248,21 @@ func (h *Host) openAccountSQLiteDB(slot *accountSlot, wxid, storageDir, relPath 
 		}
 		if len(plainBytes) > 0 {
 			decTarget := filepath.Join(h.cfg.DataDir, "decrypted", filepath.Base(wxid), filepath.FromSlash(relPath))
-			_ = os.MkdirAll(filepath.Dir(decTarget), 0o700)
-			_ = os.WriteFile(decTarget, plainBytes, 0o600)
+			shouldWrite := true
+			if est, eerr := os.Stat(decTarget); eerr == nil && est.Size() > int64(len(plainBytes))*2 {
+				shouldWrite = false
+			}
+			if shouldWrite {
+				_ = os.MkdirAll(filepath.Dir(decTarget), 0o700)
+				_ = os.WriteFile(decTarget, plainBytes, 0o600)
+			}
+		}
+	}
+	if len(plainBytes) == 0 && wxid != "" {
+		decFallback := filepath.Join(h.cfg.DataDir, "decrypted", filepath.Base(wxid), filepath.FromSlash(relPath))
+		if fb, ferr := os.ReadFile(decFallback); ferr == nil && len(fb) >= 16 && bytes.Equal(fb[:16], sqlcipher4.SQLiteHeaderMagic) {
+			plainBytes = fb
+			effectiveBytes = int64(len(fb))
 		}
 	}
 	if len(plainBytes) == 0 {
@@ -252,6 +292,7 @@ func (h *Host) openAccountSQLiteDB(slot *accountSlot, wxid, storageDir, relPath 
 		walMtimeNano: walMtimeNano,
 		walSize:      walSize,
 		db:           parsedDB,
+		lastUsed:     time.Now(),
 	}
 	h.cacheMu.Unlock()
 
@@ -522,6 +563,28 @@ func listMessageShardRelPaths(storageDir string) []string {
 	return rels
 }
 
+func (h *Host) listAccountMessageShards(wxid, storageDir string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, rel := range listMessageShardRelPaths(storageDir) {
+		if !seen[rel] {
+			seen[rel] = true
+			out = append(out, rel)
+		}
+	}
+	if wxid != "" {
+		decDir := filepath.Join(h.cfg.DataDir, "decrypted", filepath.Base(wxid))
+		for _, rel := range listMessageShardRelPaths(decDir) {
+			if !seen[rel] {
+				seen[rel] = true
+				out = append(out, rel)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func talkerTableMD5Name(talker string) string {
 	sum := md5.Sum([]byte(talker))
 	return "Msg_" + hex.EncodeToString(sum[:])
@@ -568,14 +631,16 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 	}
 
 	type aggStat struct {
-		total   int
-		endTime int64
-		preview string
-		bytes   int64
+		total     int
+		endTime   int64
+		preview   string
+		bytes     int64
+		latestRaw any
+		isGroup   bool
 	}
 	stats := make(map[string]*aggStat)
 
-	for _, rel := range listMessageShardRelPaths(storageDir) {
+	for _, rel := range h.listAccountMessageShards(wxid, storageDir) {
 		db, dbSize, err := h.openAccountSQLiteDB(slot, wxid, storageDir, rel)
 		if err != nil {
 			continue
@@ -601,17 +666,20 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 					stats[talker] = st
 				}
 				isGroup := strings.HasSuffix(talker, "@chatroom")
+				st.isGroup = isGroup
 				_ = db.ScanTable(tbl, func(_ int64, row sqlite3read.Row) bool {
 					st.total++
 					ct := sqlite3read.AsInt64(row["create_time"])
-					rawTxt := sqlite3read.AsString(row["message_content"])
-					_, _, cleanTxt := cleanGroupMessageSpeaker(isGroup, wxid, "", rawTxt)
-					st.bytes += int64(len(cleanTxt))
+					mc := row["message_content"]
+					switch x := mc.(type) {
+					case string:
+						st.bytes += int64(len(x))
+					case []byte:
+						st.bytes += int64(len(x))
+					}
 					if ct >= st.endTime {
 						st.endTime = ct
-						if cleanTxt != "" {
-							st.preview = truncateRunes(cleanTxt, 80)
-						}
+						st.latestRaw = mc
 					}
 					return true
 				})
@@ -660,6 +728,13 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 		if talker == "" || st.total <= 0 {
 			continue
 		}
+		if st.preview == "" && st.latestRaw != nil {
+			rawTxt := sqlite3read.AsString(st.latestRaw)
+			_, _, cleanTxt := cleanGroupMessageSpeaker(st.isGroup, wxid, "", rawTxt)
+			if cleanTxt != "" {
+				st.preview = truncateRunes(cleanTxt, 80)
+			}
+		}
 		prof := contacts[talker]
 		isGroup := strings.HasSuffix(talker, "@chatroom")
 		ctype := prof.ContactType
@@ -705,6 +780,10 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 
 // QueryArchiveMessages decrypts and queries paginated chat messages for a single conversation (sorted ascending by CreateTime).
 func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer.ArchiveMessage, int) {
+	return h.QueryArchiveMessagesFiltered(wxid, sess, page, size, "", 0)
+}
+
+func (h *Host) QueryArchiveMessagesFiltered(wxid, sess string, page, size int, onlyShard string, minTime int64) ([]signer.ArchiveMessage, int) {
 	slot, storageDir := h.lookupSlotAndStorage(wxid)
 	if storageDir == "" || sess == "" {
 		return nil, 0
@@ -715,7 +794,10 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 
 	var all []signer.ArchiveMessage
 
-	for _, rel := range listMessageShardRelPaths(storageDir) {
+	for _, rel := range h.listAccountMessageShards(wxid, storageDir) {
+		if onlyShard != "" && filepath.Base(rel) != onlyShard && rel != onlyShard {
+			continue
+		}
 		db, _, err := h.openAccountSQLiteDB(slot, wxid, storageDir, rel)
 		if err != nil {
 			continue
@@ -744,6 +826,9 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 					msgType = int32(uint32(msgType) & 0xffff)
 				}
 				createTime := sqlite3read.AsInt64(row["create_time"])
+				if minTime > 0 && createTime < minTime {
+					return true
+				}
 				senderID := sqlite3read.AsInt64(row["real_sender_id"])
 				senderWxid := idToUser[senderID]
 				rawContent := sqlite3read.AsString(row["message_content"])

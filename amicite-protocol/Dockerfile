@@ -14,6 +14,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM debian:bookworm-slim
 ARG WECHAT_DEB_URL=""
+ARG DISABLE_HEADLESS_SUBPROCS="1"
 
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
@@ -29,6 +30,11 @@ RUN set -eux; \
       curl -fsSL "${WECHAT_DEB_URL}" -o /tmp/wechat.deb; \
       apt-get install -y --no-install-recommends /tmp/wechat.deb || (dpkg -i /tmp/wechat.deb || apt-get install -f -y --no-install-recommends); \
       rm -f /tmp/wechat.deb; \
+      if [ "${DISABLE_HEADLESS_SUBPROCS}" = "1" ]; then \
+        for b in /opt/wechat/RadiumWMPF/runtime/WeChatAppEx /opt/wechat/wxocr /opt/wechat/wxplayer; do \
+          [ -f "$b" ] && chmod a-x "$b" || true; \
+        done; \
+      fi; \
     fi; \
     useradd -m -u 1000 -s /bin/sh amicite; \
     mkdir -p /data; \

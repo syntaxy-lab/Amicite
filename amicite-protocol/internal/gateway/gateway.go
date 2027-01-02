@@ -1000,7 +1000,17 @@ func (s *Server) handleSessChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ar, ok := s.signer.(signer.ArchiveReader); ok && wxid != "" && sess != "" {
-		chats, total := ar.QueryArchiveMessages(wxid, sess, page, size)
+		shardFilter := strings.TrimSpace(q.Get("shard"))
+		sinceTS, _ := strconv.ParseInt(strings.TrimSpace(q.Get("since")), 10, 64)
+		var chats []signer.ArchiveMessage
+		var total int
+		if far, okF := s.signer.(interface {
+			QueryArchiveMessagesFiltered(wxid, sess string, page, size int, onlyShard string, minTime int64) ([]signer.ArchiveMessage, int)
+		}); okF && (shardFilter != "" || sinceTS > 0) {
+			chats, total = far.QueryArchiveMessagesFiltered(wxid, sess, page, size, shardFilter, sinceTS)
+		} else {
+			chats, total = ar.QueryArchiveMessages(wxid, sess, page, size)
+		}
 		if total > 0 || s.proxy == nil {
 			if chats == nil {
 				chats = []signer.ArchiveMessage{}
