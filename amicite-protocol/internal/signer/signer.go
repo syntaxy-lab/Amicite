@@ -190,8 +190,20 @@ type ArchiveMessage struct {
 	IsSelf     bool   `json:"is_self"`
 	MsgType    int32  `json:"msg_type"`
 	CreateTime int64  `json:"create_time"`
-	Content    string `json:"content"`
-	MediaURL   string `json:"src,omitempty"`
+	Content     string `json:"content"`
+	MediaURL    string `json:"src,omitempty"`
+	ThumbURL    string `json:"thumb,omitempty"`
+	MediaWidth  int    `json:"media_width,omitempty"`
+	MediaHeight int    `json:"media_height,omitempty"`
+	Duration    int    `json:"duration,omitempty"`
+	VoiceSrc    string `json:"voice_src,omitempty"`
+}
+
+// MediaProvider is an optional interface implemented by signers that serve decrypted
+// WeChat 4.x images (V2/V1/legacy .dat & WXGF), SILK voices (media_*.db), videos, and files.
+type MediaProvider interface {
+	ResolveMedia(wxid, relPath string) (data []byte, contentType string, err error)
+	ResolveVoice(wxid, msgID string) (data []byte, contentType string, err error)
 }
 
 // ArchiveReader is an optional interface implemented by signers that directly decrypt local

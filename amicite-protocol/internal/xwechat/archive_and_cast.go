@@ -604,7 +604,7 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 				_ = db.ScanTable(tbl, func(_ int64, row sqlite3read.Row) bool {
 					st.total++
 					ct := sqlite3read.AsInt64(row["create_time"])
-					rawTxt := sqlite3read.AsString(row["message_content"])
+					rawTxt := decodeMessageContent(row["message_content"])
 					_, _, cleanTxt := cleanGroupMessageSpeaker(isGroup, wxid, "", rawTxt)
 					st.bytes += int64(len(cleanTxt))
 					if ct >= st.endTime {
@@ -710,6 +710,16 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 		return nil, 0
 	}
 	contacts := h.readContactsMap(slot, wxid, storageDir)
+	accountRoots := h.listAccountRoots(wxid, storageDir)
+	var voiceIDs map[string]struct{}
+	voiceLoaded := false
+	getVoiceIDs := func() map[string]struct{} {
+		if !voiceLoaded {
+			voiceIDs = h.loadVoiceIDSet(slot, wxid, storageDir)
+			voiceLoaded = true
+		}
+		return voiceIDs
+	}
 	isGroup := strings.HasSuffix(sess, "@chatroom")
 	targetTbl := talkerTableMD5Name(sess)
 
@@ -746,7 +756,7 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 				createTime := sqlite3read.AsInt64(row["create_time"])
 				senderID := sqlite3read.AsInt64(row["real_sender_id"])
 				senderWxid := idToUser[senderID]
-				rawContent := sqlite3read.AsString(row["message_content"])
+				rawContent := decodeMessageContent(row["message_content"])
 
 				speak, isSelf, cleanContent := cleanGroupMessageSpeaker(isGroup, wxid, senderWxid, rawContent)
 				if !isGroup && speak == "" {
@@ -766,7 +776,8 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 					newMsgID = strconv.FormatInt(svrID, 10)
 					msgID = newMsgID
 				}
-				all = append(all, signer.ArchiveMessage{
+				packedInfo := sqlite3read.AsBytes(row["packed_info_data"])
+				msg := signer.ArchiveMessage{
 					ID:         msgID,
 					NewMsgID:   newMsgID,
 					Session:    sess,
@@ -776,7 +787,13 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 					MsgType:    msgType,
 					CreateTime: createTime,
 					Content:    cleanContent,
-				})
+				}
+				var vset map[string]struct{}
+				if msgType == 34 {
+					vset = getVoiceIDs()
+				}
+				attachMediaMetadata(&msg, wxid, accountRoots, vset, svrID, localID, packedInfo)
+				all = append(all, msg)
 				return true
 			})
 		}

@@ -6,7 +6,7 @@ FROM --platform=$BUILDPLATFORM golang:1.22-bookworm AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
@@ -19,7 +19,7 @@ RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl dbus-x11 xvfb x11-apps xdotool fonts-noto-cjk \
+      ca-certificates curl dbus-x11 xvfb x11-apps xdotool fonts-noto-cjk ffmpeg \
       libglib2.0-0 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
       libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
       libasound2 libpango-1.0-0 libcairo2 libxss1 libxcb-icccm4 libxcb-image0 \

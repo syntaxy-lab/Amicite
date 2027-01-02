@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -369,6 +371,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/app/restart", s.handleAppRestart)
 	mux.HandleFunc("/api/msg/sess_list", s.handleSessList)
 	mux.HandleFunc("/api/msg/sess_chat", s.handleSessChat)
+	mux.HandleFunc("/api/msg/convert_voice", s.handleConvertVoice)
+	mux.HandleFunc("/WeChatFiles/", s.handleWeChatFiles)
 	mux.HandleFunc("/svc/", s.handleLocalSvc)
 	mux.HandleFunc("/", s.handleFallbackProxy)
 	return mux
@@ -1056,4 +1060,53 @@ func (s *Server) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"code": 404, "msg": "not found"})
+}
+
+func (s *Server) handleWeChatFiles(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/WeChatFiles/")
+	slash := strings.IndexByte(trimmed, '/')
+	if slash > 0 {
+		wxid := trimmed[:slash]
+		rel := trimmed[slash+1:]
+		if strings.HasPrefix(rel, "xwechat/") {
+			if mp, ok := s.signer.(signer.MediaProvider); ok {
+				data, ct, err := mp.ResolveMedia(wxid, rel)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				if ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				http.ServeContent(w, r, filepath.Base(rel), time.Time{}, bytes.NewReader(data))
+				return
+			}
+		}
+	}
+	s.handleFallbackProxy(w, r)
+}
+
+func (s *Server) handleConvertVoice(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	wxid := strings.TrimSpace(q.Get("w"))
+	msgID := strings.TrimSpace(q.Get("id"))
+	if mp, ok := s.signer.(signer.MediaProvider); ok && wxid != "" && msgID != "" {
+		data, ct, err := mp.ResolveVoice(wxid, msgID)
+		if err == nil && len(data) > 0 {
+			if ct == "" {
+				ct = "audio/silk"
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+	}
+	if s.proxy != nil {
+		s.proxy.ServeHTTP(w, r)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"code": 0, "msg": "voice not found"})
 }
