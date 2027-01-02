@@ -1215,6 +1215,8 @@ type persistedKeysDoc struct {
 	PassphraseHex string            `json:"passphrase_hex,omitempty"`
 	RawKeyHex     string            `json:"raw_key_hex,omitempty"`
 	DBKeys        map[string]string `json:"db_keys,omitempty"`
+	ImgAESKeyHex  string            `json:"img_aes_key_hex,omitempty"`
+	ImgXorKey     int               `json:"img_xor_key,omitempty"`
 	UpdatedAt     int64             `json:"updated_at"`
 }
 
@@ -1232,6 +1234,29 @@ func (h *Host) loadCachedKeys(wxid string) (string, string, map[string]string) {
 		return strings.ToLower(strings.TrimSpace(doc.PassphraseHex)), strings.ToLower(strings.TrimSpace(doc.RawKeyHex)), doc.DBKeys
 	}
 	return "", "", make(map[string]string)
+}
+
+func (h *Host) loadCachedImgKeys(wxid string) ([]byte, byte) {
+	p := filepath.Join(h.cfg.DataDir, "keys", filepath.Base(wxid)+".json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, 0
+	}
+	var doc persistedKeysDoc
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil, 0
+	}
+	var aesKey []byte
+	if hexStr := strings.TrimSpace(doc.ImgAESKeyHex); hexStr != "" {
+		if b, err := hex.DecodeString(hexStr); err == nil && len(b) == 16 {
+			aesKey = b
+		}
+	}
+	var xorKey byte
+	if doc.ImgXorKey > 0 && doc.ImgXorKey <= 255 {
+		xorKey = byte(doc.ImgXorKey)
+	}
+	return aesKey, xorKey
 }
 
 func (h *Host) saveCachedKeys(wxid string, passphraseHex string, rawKeyHex string, dbKeys map[string]string) {
