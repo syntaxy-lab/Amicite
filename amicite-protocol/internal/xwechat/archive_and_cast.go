@@ -609,8 +609,12 @@ func (h *Host) ListArchiveSessions(wxid string) []signer.ArchiveSession {
 					st.bytes += int64(len(cleanTxt))
 					if ct >= st.endTime {
 						st.endTime = ct
-						if cleanTxt != "" {
-							st.preview = truncateRunes(cleanTxt, 80)
+						mt := int32(sqlite3read.AsInt64(row["local_type"]))
+						if mt > 65535 {
+							mt = int32(uint32(mt) & 0xffff)
+						}
+						if prev := formatSessionPreview(mt, cleanTxt); prev != "" {
+							st.preview = prev
 						}
 					}
 					return true
@@ -766,7 +770,7 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 					newMsgID = strconv.FormatInt(svrID, 10)
 					msgID = newMsgID
 				}
-				all = append(all, signer.ArchiveMessage{
+				msg := signer.ArchiveMessage{
 					ID:         msgID,
 					NewMsgID:   newMsgID,
 					Session:    sess,
@@ -776,7 +780,9 @@ func (h *Host) QueryArchiveMessages(wxid, sess string, page, size int) ([]signer
 					MsgType:    msgType,
 					CreateTime: createTime,
 					Content:    cleanContent,
-				})
+				}
+				parseStructuredMessageXML(&msg)
+				all = append(all, msg)
 				return true
 			})
 		}
