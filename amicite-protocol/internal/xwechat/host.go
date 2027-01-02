@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,6 +83,7 @@ type cachedSQLiteEntry struct {
 	walMtimeNano int64
 	walSize      int64
 	db           *sqlite3read.DB
+	lastUsed     time.Time
 }
 
 // Host implements signer.AuthSigner, signer.ArchiveReader, signer.BackupTriggerProvider, and signer.ScreencastProvider
@@ -96,8 +98,10 @@ type Host struct {
 	slotsByWxid map[string]*accountSlot
 	usedDisplay map[int]bool
 
-	cacheMu sync.Mutex
-	dbCache map[string]cachedSQLiteEntry
+	cacheMu       sync.Mutex
+	dbCache       map[string]cachedSQLiteEntry
+	stopCh        chan struct{}
+	stopEvictOnce sync.Once
 }
 
 func resolveDefaultWeChatBin(configured string) string {
@@ -141,8 +145,10 @@ func NewHost(cfg HostConfig) *Host {
 		slotsByWxid: make(map[string]*accountSlot),
 		usedDisplay: make(map[int]bool),
 		dbCache:     make(map[string]cachedSQLiteEntry),
+		stopCh:      make(chan struct{}),
 	}
 	h.discoverPersistedSlots()
+	go h.evictIdleDBCacheLoop()
 	return h
 }
 
@@ -150,7 +156,41 @@ func (h *Host) Name() string                { return "open-xwechat4-headless" }
 func (h *Host) UpstreamBaseURL() string     { return "" }
 func (h *Host) DefaultTransferMode() string { return "xwechat-4.0" }
 
+func (h *Host) evictIdleDBCache(now time.Time, maxIdle time.Duration) int {
+	evicted := 0
+	h.cacheMu.Lock()
+	for k, entry := range h.dbCache {
+		if entry.lastUsed.IsZero() || now.Sub(entry.lastUsed) > maxIdle {
+			delete(h.dbCache, k)
+			evicted++
+		}
+	}
+	h.cacheMu.Unlock()
+	return evicted
+}
+
+func (h *Host) evictIdleDBCacheLoop() {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	const maxIdle = 3 * time.Minute
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case now := <-ticker.C:
+			if h.evictIdleDBCache(now, maxIdle) > 0 {
+				debug.FreeOSMemory()
+			}
+		}
+	}
+}
+
 func (h *Host) Close() {
+	h.stopEvictOnce.Do(func() {
+		if h.stopCh != nil {
+			close(h.stopCh)
+		}
+	})
 	h.mu.Lock()
 	slots := make([]*accountSlot, 0, len(h.slotsByCID)+len(h.slotsByWxid))
 	seen := make(map[*accountSlot]bool)
@@ -199,6 +239,13 @@ func (h *Host) discoverPersistedSlots() {
 			PassphraseHex: passHex,
 			RawKeyHex:     rawKey,
 			DBKeys:        dbKeys,
+		}
+		if prev, exists := h.slotsByWxid[wxid]; exists && prev != nil {
+			_, prevDir := findAccountStorageDir(prev.HomeDir, wxid)
+			_, curDir := findAccountStorageDir(homeDir, wxid)
+			if prevDir != "" && curDir != "" && LatestStorageModTime(prevDir).After(LatestStorageModTime(curDir)) {
+				continue
+			}
 		}
 		h.slotsByWxid[wxid] = slot
 		h.enrichSlotProfileFromContacts(slot, wxid)
