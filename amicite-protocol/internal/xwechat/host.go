@@ -72,8 +72,10 @@ type accountSlot struct {
 	LastSyncMsgs  int64
 	KeyRequired   bool
 
-	xvfbCmd   *exec.Cmd
-	wechatCmd *exec.Cmd
+	xvfbCmd     *exec.Cmd
+	wechatCmd   *exec.Cmd
+	captureCmd  *exec.Cmd
+	lastKeyScan time.Time
 }
 
 type cachedSQLiteEntry struct {
@@ -199,6 +201,13 @@ func (h *Host) discoverPersistedSlots() {
 			PassphraseHex: passHex,
 			RawKeyHex:     rawKey,
 			DBKeys:        dbKeys,
+		}
+		if prev, exists := h.slotsByWxid[wxid]; exists && prev != nil {
+			_, prevDir := findAccountStorageDir(prev.HomeDir, wxid)
+			_, curDir := findAccountStorageDir(homeDir, wxid)
+			if prevDir != "" && curDir != "" && LatestStorageModTime(prevDir).After(LatestStorageModTime(curDir)) {
+				continue
+			}
 		}
 		h.slotsByWxid[wxid] = slot
 		h.enrichSlotProfileFromContacts(slot, wxid)
@@ -640,8 +649,81 @@ func (h *Host) ensureSlotProcesses(slot *accountSlot) error {
 			_ = logFile.Close()
 		}
 		slot.wechatCmd = cmd
+		go h.startAutoKeyCapture(slot)
 	}
 	return nil
+}
+
+func (h *Host) startAutoKeyCapture(slot *accountSlot) {
+	if slot == nil {
+		return
+	}
+	h.mu.Lock()
+	alreadyHasPass := slot.PassphraseHex != ""
+	bound := slot.BoundWxid
+	homeDir := slot.HomeDir
+	h.mu.Unlock()
+	if alreadyHasPass {
+		return
+	}
+	if bound != "" {
+		if passHex, _, _ := h.loadCachedKeys(bound); passHex != "" {
+			return
+		}
+	}
+	scriptPath := os.Getenv("AMICITE_KEY_CAPTURE_SCRIPT")
+	if scriptPath == "" {
+		scriptPath = "/usr/local/bin/wcdb-auto-capture.py"
+	}
+	if _, err := os.Stat(scriptPath); err != nil {
+		return
+	}
+	var targetPID int
+	for i := 0; i < 30; i++ {
+		time.Sleep(300 * time.Millisecond)
+		h.mu.Lock()
+	if slot.PassphraseHex != "" {
+		h.mu.Unlock()
+		return
+	}
+	if !slot.lastKeyScan.IsZero() && time.Since(slot.lastKeyScan) < 60*time.Second {
+		h.mu.Unlock()
+		return
+	}
+	slot.lastKeyScan = time.Now()
+	h.mu.Unlock()
+
+	pids := findSlotWeChatPIDs(slot)
+		if len(pids) > 0 {
+			targetPID = pids[0]
+			break
+		}
+	}
+	if targetPID <= 0 {
+		return
+	}
+	protoAddr := os.Getenv("AMICITE_PROTO_ADDR")
+	if protoAddr == "" {
+		protoAddr = ":20365"
+	}
+	if strings.HasPrefix(protoAddr, ":") {
+		protoAddr = "127.0.0.1" + protoAddr
+	}
+	apiURL := "http://" + protoAddr + "/api/wx/db_key"
+	capCmd := exec.Command("python3", scriptPath,
+		"--pid", strconv.Itoa(targetPID),
+		"--home", homeDir,
+		"--api", apiURL,
+	)
+	capCmd.Stdout = os.Stderr
+	capCmd.Stderr = os.Stderr
+	h.mu.Lock()
+	if slot.captureCmd != nil && slot.captureCmd.Process != nil {
+		_ = slot.captureCmd.Process.Kill()
+	}
+	slot.captureCmd = capCmd
+	h.mu.Unlock()
+	_ = capCmd.Run()
 }
 
 func (h *Host) stopSlotProcesses(slot *accountSlot) {
@@ -649,6 +731,10 @@ func (h *Host) stopSlotProcesses(slot *accountSlot) {
 		pgid := slot.wechatCmd.Process.Pid
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 		_ = slot.wechatCmd.Process.Signal(syscall.SIGTERM)
+	}
+	if slot.captureCmd != nil && slot.captureCmd.Process != nil {
+		_ = slot.captureCmd.Process.Kill()
+		slot.captureCmd = nil
 	}
 	for _, cmd := range []*exec.Cmd{slot.wechatCmd, slot.xvfbCmd} {
 		if cmd != nil && cmd.Process != nil {
@@ -1213,9 +1299,12 @@ func (h *Host) waitAndCaptureQR(ctx context.Context, slot *accountSlot) (string,
 type persistedKeysDoc struct {
 	Wxid          string            `json:"wxid"`
 	PassphraseHex string            `json:"passphrase_hex,omitempty"`
-	RawKeyHex     string            `json:"raw_key_hex,omitempty"`
-	DBKeys        map[string]string `json:"db_keys,omitempty"`
-	UpdatedAt     int64             `json:"updated_at"`
+	RawKeyHex         string            `json:"raw_key_hex,omitempty"`
+	DBKeys            map[string]string `json:"db_keys,omitempty"`
+	ImgAESKeyHex      string            `json:"img_aes_key_hex,omitempty"`
+	ImgXorKey         int               `json:"img_xor_key,omitempty"`
+	PassphraseHistory []string          `json:"passphrase_history,omitempty"`
+	UpdatedAt         int64             `json:"updated_at"`
 }
 
 func (h *Host) loadCachedKeys(wxid string) (string, string, map[string]string) {
@@ -1234,16 +1323,56 @@ func (h *Host) loadCachedKeys(wxid string) (string, string, map[string]string) {
 	return "", "", make(map[string]string)
 }
 
+func (h *Host) loadCachedImgKeys(wxid string) ([]byte, byte) {
+	p := filepath.Join(h.cfg.DataDir, "keys", filepath.Base(wxid)+".json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, 0
+	}
+	var doc persistedKeysDoc
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil, 0
+	}
+	var aesKey []byte
+	if hexStr := strings.TrimSpace(doc.ImgAESKeyHex); hexStr != "" {
+		if b, err := hex.DecodeString(hexStr); err == nil && len(b) == 16 {
+			aesKey = b
+		}
+	}
+	var xorKey byte
+	if doc.ImgXorKey > 0 && doc.ImgXorKey <= 255 {
+		xorKey = byte(doc.ImgXorKey)
+	}
+	return aesKey, xorKey
+}
+
 func (h *Host) saveCachedKeys(wxid string, passphraseHex string, rawKeyHex string, dbKeys map[string]string) {
-	doc, err := json.Marshal(persistedKeysDoc{
-		Wxid:          wxid,
-		PassphraseHex: strings.ToLower(strings.TrimSpace(passphraseHex)),
-		RawKeyHex:     strings.ToLower(strings.TrimSpace(rawKeyHex)),
-		DBKeys:        dbKeys,
-		UpdatedAt:     time.Now().Unix(),
-	})
+	p := filepath.Join(h.cfg.DataDir, "keys", filepath.Base(wxid)+".json")
+	var prev persistedKeysDoc
+	if raw, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(raw, &prev)
+	}
+	passNorm := strings.ToLower(strings.TrimSpace(passphraseHex))
+	mergedDBKeys := make(map[string]string, len(prev.DBKeys)+len(dbKeys))
+	for k, v := range prev.DBKeys {
+		mergedDBKeys[k] = v
+	}
+	for k, v := range dbKeys {
+		mergedDBKeys[k] = v
+	}
+	merged := persistedKeysDoc{
+		Wxid:              wxid,
+		PassphraseHex:     passNorm,
+		RawKeyHex:         strings.ToLower(strings.TrimSpace(rawKeyHex)),
+		DBKeys:            mergedDBKeys,
+		ImgAESKeyHex:      prev.ImgAESKeyHex,
+		ImgXorKey:         prev.ImgXorKey,
+		PassphraseHistory: appendUniqueStr(prev.PassphraseHistory, passNorm),
+		UpdatedAt:         time.Now().Unix(),
+	}
+	doc, err := json.MarshalIndent(merged, "", "  ")
 	if err == nil {
-		_ = os.WriteFile(filepath.Join(h.cfg.DataDir, "keys", filepath.Base(wxid)+".json"), doc, 0o600)
+		_ = os.WriteFile(p, doc, 0o600)
 	}
 }
 
@@ -1485,4 +1614,16 @@ func DecodeXWDToJPEG(xwd []byte, quality int) ([]byte, int, int, error) {
 		return nil, 0, 0, err
 	}
 	return buf.Bytes(), img.Bounds().Dx(), img.Bounds().Dy(), nil
+}
+
+func appendUniqueStr(list []string, val string) []string {
+	if val == "" {
+		return list
+	}
+	for _, s := range list {
+		if s == val {
+			return list
+		}
+	}
+	return append(list, val)
 }
