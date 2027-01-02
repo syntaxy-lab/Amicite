@@ -188,10 +188,29 @@ type ArchiveMessage struct {
 	Speak      string `json:"speak"`
 	SpeakName  string `json:"speak_name,omitempty"`
 	IsSelf     bool   `json:"is_self"`
-	MsgType    int32  `json:"msg_type"`
-	CreateTime int64  `json:"create_time"`
-	Content    string `json:"content"`
-	MediaURL   string `json:"src,omitempty"`
+	MsgType         int32    `json:"msg_type"`
+	SubType         string   `json:"sub_type,omitempty"`
+	CreateTime      int64    `json:"create_time"`
+	Content         string   `json:"content"`
+	MediaURL        string   `json:"src,omitempty"`
+	MediaWidth      int      `json:"media_width,omitempty"`
+	MediaHeight     int      `json:"media_height,omitempty"`
+	Duration        int      `json:"duration,omitempty"`
+	FileName        string   `json:"file_name,omitempty"`
+	FileSize        int64    `json:"file_size,omitempty"`
+	FileExt         string   `json:"file_ext,omitempty"`
+	LinkTitle       string   `json:"link_title,omitempty"`
+	LinkDesc        string   `json:"link_desc,omitempty"`
+	LinkURL         string   `json:"link_url,omitempty"`
+	LinkSource      string   `json:"link_source,omitempty"`
+	QuoteSender     string   `json:"quote_sender,omitempty"`
+	QuoteContent    string   `json:"quote_content,omitempty"`
+	LocationLabel   string   `json:"location_label,omitempty"`
+	LocationAddress string   `json:"location_address,omitempty"`
+	LocationLat     *float64 `json:"location_lat,omitempty"`
+	LocationLng     *float64 `json:"location_lng,omitempty"`
+	Amount          string   `json:"amount,omitempty"`
+	TransferStatus  string   `json:"transfer_status,omitempty"`
 }
 
 // ArchiveReader is an optional interface implemented by signers that directly decrypt local
